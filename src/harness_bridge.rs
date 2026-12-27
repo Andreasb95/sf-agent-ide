@@ -1,4 +1,5 @@
 use crate::search::ProjectSearchMatch;
+use crate::sf_devtools::SfOrgEntry;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -50,15 +51,34 @@ pub struct IdePersistedState {
 }
 
 #[derive(Clone, Debug)]
+pub struct SoqlResultData {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub total_size: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SObjectFieldInfo {
+    pub name: String,
+    pub label: String,
+    pub field_type: String,
+    pub custom: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum BridgeEvent {
     LogLine(String),
-    OrgsLoaded(Vec<String>),
+    OrgsLoaded(Vec<SfOrgEntry>),
     WorkspacePicked(PathBuf),
     GitRefreshed,
     FilesChanged,
     DiffLoaded { path: String, diff: String },
     SearchResults(Vec<ProjectSearchMatch>),
     ApexTestsLoaded(Vec<ApexTestResult>),
+    DeployValidated(String),
+    SoqlLoaded(SoqlResultData),
+    SObjectDescribed { sobject: String, fields: Vec<SObjectFieldInfo> },
+    AnonApexOutput(String),
     AgentStep(AgentStepTelemetry),
     CommandFinished,
 }
@@ -151,16 +171,30 @@ pub fn spawn_sf_org_list(tx: Sender<BridgeEvent>) {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&stdout) {
                     let mut orgs = Vec::new();
-                    for key in ["nonScratchOrgs", "scratchOrgs", "sandboxes"] {
+                    for (key, default_type) in [
+                        ("nonScratchOrgs", "Sandbox"),
+                        ("scratchOrgs", "Scratch"),
+                        ("sandboxes", "Sandbox"),
+                    ] {
                         if let Some(arr) = json.pointer(&format!("/result/{key}")).and_then(|v| v.as_array()) {
                             for item in arr {
-                                if let Some(alias) = item
-                                    .get("alias")
-                                    .and_then(|v| v.as_str())
-                                    .or_else(|| item.get("username").and_then(|v| v.as_str()))
-                                {
-                                    orgs.push(alias.to_string());
+                                let alias = item.get("alias").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let username = item.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                if alias.is_empty() && username.is_empty() {
+                                    continue;
                                 }
+                                let is_dev_hub = item.get("isDevHub").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let org_type = if is_dev_hub {
+                                    "Production".to_string()
+                                } else {
+                                    default_type.to_string()
+                                };
+                                orgs.push(SfOrgEntry {
+                                    alias,
+                                    username,
+                                    org_type,
+                                    is_dev_hub,
+                                });
                             }
                         }
                     }
@@ -180,14 +214,24 @@ pub fn spawn_sf_org_list(tx: Sender<BridgeEvent>) {
     });
 }
 
-pub fn spawn_sf_deploy(tx: Sender<BridgeEvent>, root: PathBuf, org: String, dry_run: bool) {
+pub fn spawn_sf_deploy(
+    tx: Sender<BridgeEvent>,
+    root: PathBuf,
+    org: String,
+    source_path: String,
+    test_level: String,
+    dry_run: bool,
+) {
     thread::spawn(move || {
         let mut args = vec![
             "project".to_string(),
             "deploy".to_string(),
             "start".to_string(),
             "--source-dir".to_string(),
-            "force-app".to_string(),
+            if source_path.is_empty() { "force-app".to_string() } else { source_path },
+            "--test-level".to_string(),
+            test_level,
+            "--json".to_string(),
         ];
         if !org.is_empty() && org != "No Org" {
             args.push("--target-org".to_string());
@@ -200,15 +244,243 @@ pub fn spawn_sf_deploy(tx: Sender<BridgeEvent>, root: PathBuf, org: String, dry_
         match Command::new("sf").args(&args).current_dir(&root).output() {
             Ok(out) => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&stdout) {
+                    let status = json.get("status").and_then(|v| v.as_i64()).unwrap_or(1);
+                    let job_id = json
+                        .pointer("/result/id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let _ = tx.send(BridgeEvent::LogLine(format!(
+                        "[sf] Deploy {} (status={status}, jobId={job_id})",
+                        if dry_run { "validate" } else { "complete" }
+                    )));
+                    if dry_run && status == 0 && job_id.starts_with("0Af") {
+                        let _ = tx.send(BridgeEvent::DeployValidated(job_id));
+                    }
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    for line in stdout.lines().chain(stderr.lines()).take(20) {
+                        if !line.trim().is_empty() {
+                            let _ = tx.send(BridgeEvent::LogLine(format!("[sf] {line}")));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(BridgeEvent::LogLine(format!("[sf] Deploy error: {err}")));
+            }
+        }
+        let _ = tx.send(BridgeEvent::CommandFinished);
+    });
+}
+
+pub fn spawn_sf_quick_deploy(tx: Sender<BridgeEvent>, root: PathBuf, org: String, job_id: String) {
+    thread::spawn(move || {
+        let mut args = vec![
+            "project".to_string(),
+            "deploy".to_string(),
+            "quick".to_string(),
+            "--job-id".to_string(),
+            job_id,
+        ];
+        if !org.is_empty() && org != "No Org" {
+            args.push("--target-org".to_string());
+            args.push(org);
+        }
+        let _ = tx.send(BridgeEvent::LogLine(format!("[sf] sf {}", args.join(" "))));
+        match Command::new("sf").args(&args).current_dir(&root).output() {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                for line in stdout.lines().chain(stderr.lines()).take(30) {
+                for line in stdout.lines().chain(stderr.lines()).take(20) {
                     if !line.trim().is_empty() {
                         let _ = tx.send(BridgeEvent::LogLine(format!("[sf] {line}")));
                     }
                 }
             }
             Err(err) => {
-                let _ = tx.send(BridgeEvent::LogLine(format!("[sf] Deploy error: {err}")));
+                let _ = tx.send(BridgeEvent::LogLine(format!("[sf] Quick deploy error: {err}")));
+            }
+        }
+        let _ = tx.send(BridgeEvent::CommandFinished);
+    });
+}
+
+pub fn spawn_sf_retrieve(tx: Sender<BridgeEvent>, root: PathBuf, org: String, source_path: String) {
+    thread::spawn(move || {
+        let mut args = vec![
+            "project".to_string(),
+            "retrieve".to_string(),
+            "start".to_string(),
+            "--source-dir".to_string(),
+            if source_path.is_empty() { "force-app".to_string() } else { source_path },
+        ];
+        if !org.is_empty() && org != "No Org" {
+            args.push("--target-org".to_string());
+            args.push(org);
+        }
+        let _ = tx.send(BridgeEvent::LogLine(format!("[sf] sf {}", args.join(" "))));
+        match Command::new("sf").args(&args).current_dir(&root).output() {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                for line in stdout.lines().chain(stderr.lines()).take(20) {
+                    if !line.trim().is_empty() {
+                        let _ = tx.send(BridgeEvent::LogLine(format!("[sf] {line}")));
+                    }
+                }
+                let _ = tx.send(BridgeEvent::FilesChanged);
+            }
+            Err(err) => {
+                let _ = tx.send(BridgeEvent::LogLine(format!("[sf] Retrieve error: {err}")));
+            }
+        }
+        let _ = tx.send(BridgeEvent::CommandFinished);
+    });
+}
+
+pub fn spawn_sf_soql_query(tx: Sender<BridgeEvent>, root: PathBuf, org: String, query: String) {
+    thread::spawn(move || {
+        let mut args = vec![
+            "data".to_string(),
+            "query".to_string(),
+            "--query".to_string(),
+            query.clone(),
+            "--result-format".to_string(),
+            "json".to_string(),
+        ];
+        if !org.is_empty() && org != "No Org" {
+            args.push("--target-org".to_string());
+            args.push(org);
+        }
+        let _ = tx.send(BridgeEvent::LogLine(format!("[sf] SOQL: {query}")));
+        match Command::new("sf").args(&args).current_dir(&root).output() {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&stdout) {
+                    let total_size = json.pointer("/result/totalSize").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let records = json.pointer("/result/records").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    let mut columns = Vec::new();
+                    if let Some(first) = records.first().and_then(|r| r.as_object()) {
+                        for k in first.keys() {
+                            if k != "attributes" {
+                                columns.push(k.clone());
+                            }
+                        }
+                    }
+                    let rows = records
+                        .iter()
+                        .take(100)
+                        .map(|r| {
+                            columns
+                                .iter()
+                                .map(|c| {
+                                    r.get(c)
+                                        .map(|v| match v {
+                                            serde_json::Value::String(s) => s.clone(),
+                                            serde_json::Value::Null => "null".to_string(),
+                                            other => other.to_string(),
+                                        })
+                                        .unwrap_or_default()
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>();
+                    let _ = tx.send(BridgeEvent::SoqlLoaded(SoqlResultData {
+                        columns,
+                        rows,
+                        total_size,
+                    }));
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let _ = tx.send(BridgeEvent::LogLine(format!("[sf] SOQL error: {stdout} {stderr}")));
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(BridgeEvent::LogLine(format!("[sf] SOQL launch error: {err}")));
+            }
+        }
+        let _ = tx.send(BridgeEvent::CommandFinished);
+    });
+}
+
+pub fn spawn_sf_describe_sobject(tx: Sender<BridgeEvent>, root: PathBuf, org: String, sobject: String) {
+    thread::spawn(move || {
+        let mut args = vec![
+            "sobject".to_string(),
+            "describe".to_string(),
+            "--sobject".to_string(),
+            sobject.clone(),
+            "--json".to_string(),
+        ];
+        if !org.is_empty() && org != "No Org" {
+            args.push("--target-org".to_string());
+            args.push(org);
+        }
+        let _ = tx.send(BridgeEvent::LogLine(format!("[sf] Describing SObject: {sobject}")));
+        match Command::new("sf").args(&args).current_dir(&root).output() {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&stdout) {
+                    let fields = json
+                        .pointer("/result/fields")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|f| SObjectFieldInfo {
+                                    name: f.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                    label: f.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                    field_type: f.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                    custom: f.get("custom").and_then(|v| v.as_bool()).unwrap_or(false),
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let _ = tx.send(BridgeEvent::SObjectDescribed { sobject, fields });
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let _ = tx.send(BridgeEvent::LogLine(format!("[sf] Describe error: {stdout} {stderr}")));
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(BridgeEvent::LogLine(format!("[sf] Describe launch error: {err}")));
+            }
+        }
+        let _ = tx.send(BridgeEvent::CommandFinished);
+    });
+}
+
+pub fn spawn_sf_anon_apex(tx: Sender<BridgeEvent>, root: PathBuf, org: String, apex_code: String) {
+    thread::spawn(move || {
+        let tmp_dir = root.join(".billes-ide");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let tmp_file = tmp_dir.join("anon_exec.apex");
+        if let Err(err) = fs::write(&tmp_file, &apex_code) {
+            let _ = tx.send(BridgeEvent::AnonApexOutput(format!("Failed to write temp apex: {err}")));
+            let _ = tx.send(BridgeEvent::CommandFinished);
+            return;
+        }
+        let mut args = vec![
+            "apex".to_string(),
+            "run".to_string(),
+            "--file".to_string(),
+            tmp_file.to_string_lossy().to_string(),
+        ];
+        if !org.is_empty() && org != "No Org" {
+            args.push("--target-org".to_string());
+            args.push(org);
+        }
+        let _ = tx.send(BridgeEvent::LogLine("[sf] Executing Anonymous Apex...".to_string()));
+        match Command::new("sf").args(&args).current_dir(&root).output() {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let combined = format!("{stdout}\n{stderr}").trim().to_string();
+                let _ = tx.send(BridgeEvent::AnonApexOutput(combined));
+            }
+            Err(err) => {
+                let _ = tx.send(BridgeEvent::AnonApexOutput(format!("Failed to run `sf apex run`: {err}")));
             }
         }
         let _ = tx.send(BridgeEvent::CommandFinished);

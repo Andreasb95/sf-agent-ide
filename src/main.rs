@@ -4,6 +4,7 @@ mod editor;
 mod harness_bridge;
 mod lsp_dap;
 mod search;
+mod sf_devtools;
 mod terminal;
 mod theme;
 mod workspace;

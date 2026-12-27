@@ -5,12 +5,17 @@ use crate::editor::{
 };
 use crate::harness_bridge::{
     AgentStepTelemetry, ApexTestResult, BridgeEvent, IdePersistedState, RoutingConfigSummary,
-    load_ide_state, load_routing_config, save_ide_state, spawn_git_command, spawn_git_diff,
-    spawn_harness_run, spawn_pick_workspace_folder, spawn_sf_apex_tests, spawn_sf_deploy,
-    spawn_sf_org_list, start_file_watcher,
+    SObjectFieldInfo, SoqlResultData, load_ide_state, load_routing_config, save_ide_state,
+    spawn_git_command, spawn_git_diff, spawn_harness_run, spawn_pick_workspace_folder,
+    spawn_sf_anon_apex, spawn_sf_apex_tests, spawn_sf_deploy, spawn_sf_describe_sobject,
+    spawn_sf_org_list, spawn_sf_quick_deploy, spawn_sf_retrieve, spawn_sf_soql_query,
+    start_file_watcher,
 };
 use crate::lsp_dap::{DapState, DiagnosticItem, run_local_diagnostics};
 use crate::search::{ProjectSearchMatch, spawn_project_search};
+use crate::sf_devtools::{
+    SfOrgEntry, is_production_org, run_local_metadata_preflight, scaffold_salesforce_component,
+};
 use crate::terminal::PtyTerminalSession;
 use crate::theme::{CobaltForgePalette, apply_cobalt_forge_visuals};
 use crate::workspace::{
@@ -40,7 +45,15 @@ enum BottomTab {
     Terminal,
     Problems,
     Tests,
+    SfDevTools,
     Debugger,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SfDevToolTab {
+    Soql,
+    Describe,
+    AnonApex,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,8 +103,20 @@ pub struct SfAgentIdeApp {
     agent_prompt: String,
     agent_live_cli: bool,
     agent_steps: Vec<AgentStepTelemetry>,
-    orgs: Vec<String>,
+    orgs: Vec<SfOrgEntry>,
     selected_org: String,
+    validated_job_id: Option<String>,
+    deploy_test_level: String,
+
+    // SF DevTools state
+    sf_devtool_tab: SfDevToolTab,
+    soql_query: String,
+    soql_result: Option<SoqlResultData>,
+    describe_sobject: String,
+    describe_filter: String,
+    describe_fields: Vec<SObjectFieldInfo>,
+    anon_apex_code: String,
+    anon_apex_output: String,
 
     // Bottom PTY / Problems / Tests / Debugger
     logs: Vec<String>,
@@ -183,6 +208,16 @@ impl SfAgentIdeApp {
             agent_steps: Vec::new(),
             orgs: Vec::new(),
             selected_org: String::new(),
+            validated_job_id: None,
+            deploy_test_level: "RunLocalTests".to_string(),
+            sf_devtool_tab: SfDevToolTab::Soql,
+            soql_query: "SELECT Id, Name, Industry FROM Account LIMIT 10".to_string(),
+            soql_result: None,
+            describe_sobject: "Account".to_string(),
+            describe_filter: String::new(),
+            describe_fields: Vec::new(),
+            anon_apex_code: "System.debug('Hello from Bille\\'s IDE');".to_string(),
+            anon_apex_output: String::new(),
             logs,
             pty_sessions,
             active_pty: 0,
@@ -238,7 +273,8 @@ impl SfAgentIdeApp {
                 let mut buf = RopeBuffer::from_text(&content);
                 buf.refresh_git_gutter(&self.workspace_root, &file.rel_path);
                 let symbols = extract_symbols(&buf.text_cache, &file.kind);
-                let diagnostics = run_local_diagnostics(&file.rel_path, &buf.text_cache);
+                let mut diagnostics = run_local_diagnostics(&file.rel_path, &buf.text_cache);
+                diagnostics.extend(run_local_metadata_preflight(&self.workspace_root, &file.rel_path, &buf.text_cache));
                 let is_flow = file.kind == SfFileKind::FlowMetadata;
                 let flow_nodes = if is_flow { parse_flow_nodes(&buf.text_cache) } else { Vec::new() };
 
@@ -309,6 +345,11 @@ impl SfAgentIdeApp {
                     buf.buf.refresh_git_gutter(&self.workspace_root, &buf.file.rel_path);
                     buf.symbols = extract_symbols(&buf.buf.text_cache, &buf.file.kind);
                     buf.diagnostics = run_local_diagnostics(&buf.file.rel_path, &buf.buf.text_cache);
+                    buf.diagnostics.extend(run_local_metadata_preflight(
+                        &self.workspace_root,
+                        &buf.file.rel_path,
+                        &buf.buf.text_cache,
+                    ));
                     if buf.file.kind == SfFileKind::FlowMetadata {
                         buf.flow_nodes = parse_flow_nodes(&buf.buf.text_cache);
                     }
@@ -352,10 +393,28 @@ impl SfAgentIdeApp {
                 BridgeEvent::OrgsLoaded(orgs) => {
                     if self.selected_org.is_empty() {
                         if let Some(first) = orgs.first() {
-                            self.selected_org = first.clone();
+                            self.selected_org = first.display_name().to_string();
                         }
                     }
                     self.orgs = orgs;
+                }
+                BridgeEvent::DeployValidated(job_id) => {
+                    self.validated_job_id = Some(job_id);
+                }
+                BridgeEvent::SoqlLoaded(res) => {
+                    self.soql_result = Some(res);
+                    self.bottom_tab = BottomTab::SfDevTools;
+                    self.show_terminal = true;
+                }
+                BridgeEvent::SObjectDescribed { sobject: _, fields } => {
+                    self.describe_fields = fields;
+                    self.bottom_tab = BottomTab::SfDevTools;
+                    self.show_terminal = true;
+                }
+                BridgeEvent::AnonApexOutput(out) => {
+                    self.anon_apex_output = out;
+                    self.bottom_tab = BottomTab::SfDevTools;
+                    self.show_terminal = true;
                 }
                 BridgeEvent::WorkspacePicked(path) => {
                     self.switch_workspace(path);
@@ -443,11 +502,53 @@ impl SfAgentIdeApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let is_prod = is_production_org(&self.selected_org, &self.orgs);
                         let deploy_btn = egui::Button::new(
-                            RichText::new("Deploy Org").color(p.on_primary).strong().size(12.0),
+                            RichText::new("Deploy").color(p.on_primary).strong().size(12.0),
                         )
-                        .fill(p.primary);
-                        if ui.add_enabled(self.busy_task.is_none(), deploy_btn).clicked() {
+                        .fill(if is_prod { p.error } else { p.primary });
+                        if ui.add_enabled(self.busy_task.is_none() && !is_prod, deploy_btn)
+                            .on_hover_text(if is_prod {
+                                "BLOKERET: Production/DevHub orgs kan ikke deployes direkte fra IDE"
+                            } else {
+                                "Deploy force-app til valgt org"
+                            })
+                            .clicked()
+                        {
+                            self.busy_task = Some("sf deploy".to_string());
+                            self.bottom_tab = BottomTab::Terminal;
+                            self.show_terminal = true;
+                            spawn_sf_deploy(
+                                self.tx.clone(),
+                                self.workspace_root.clone(),
+                                self.selected_org.clone(),
+                                "force-app".to_string(),
+                                self.deploy_test_level.clone(),
+                                false,
+                            );
+                        }
+
+                        if let Some(job_id) = self.validated_job_id.clone() {
+                            let qd_btn = egui::Button::new(
+                                RichText::new(format!("Quick Deploy ({})", &job_id[..job_id.len().min(10)]))
+                                    .color(p.on_primary)
+                                    .size(11.0),
+                            )
+                            .fill(p.success);
+                            if ui.add_enabled(self.busy_task.is_none() && !is_prod, qd_btn).clicked() {
+                                self.busy_task = Some(format!("sf quick-deploy {job_id}"));
+                                self.bottom_tab = BottomTab::Terminal;
+                                self.show_terminal = true;
+                                spawn_sf_quick_deploy(
+                                    self.tx.clone(),
+                                    self.workspace_root.clone(),
+                                    self.selected_org.clone(),
+                                    job_id,
+                                );
+                            }
+                        }
+
+                        if ui.add_enabled(self.busy_task.is_none(), egui::Button::new("Validate")).clicked() {
                             self.busy_task = Some("sf deploy --dry-run".to_string());
                             self.bottom_tab = BottomTab::Terminal;
                             self.show_terminal = true;
@@ -455,7 +556,21 @@ impl SfAgentIdeApp {
                                 self.tx.clone(),
                                 self.workspace_root.clone(),
                                 self.selected_org.clone(),
+                                "force-app".to_string(),
+                                self.deploy_test_level.clone(),
                                 true,
+                            );
+                        }
+
+                        if ui.add_enabled(self.busy_task.is_none(), egui::Button::new("Retrieve")).clicked() {
+                            self.busy_task = Some("sf retrieve".to_string());
+                            self.bottom_tab = BottomTab::Terminal;
+                            self.show_terminal = true;
+                            spawn_sf_retrieve(
+                                self.tx.clone(),
+                                self.workspace_root.clone(),
+                                self.selected_org.clone(),
+                                "force-app".to_string(),
                             );
                         }
 
@@ -480,22 +595,28 @@ impl SfAgentIdeApp {
                                 ui.monospace(RichText::new(&self.selected_profile).color(p.secondary).size(12.0));
                             });
 
-                        // Org status chip
-                        let org_name = if self.selected_org.is_empty() {
-                            if self.is_sfdx { "DevSandbox" } else { "No Org" }
+                        // Interactive Org selector ComboBox
+                        let org_label = if self.selected_org.is_empty() {
+                            if self.is_sfdx { "DevSandbox".to_string() } else { "No Org".to_string() }
+                        } else if is_prod {
+                            format!("{} [PROD]", self.selected_org)
                         } else {
-                            self.selected_org.as_str()
+                            self.selected_org.clone()
                         };
-                        egui::Frame::new()
-                            .fill(p.surface_container)
-                            .stroke(Stroke::new(1.0_f32, p.outline_variant))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("●").color(p.success).size(10.0));
-                                    ui.monospace(RichText::new(org_name).color(p.on_surface).size(12.0));
-                                });
+                        egui::ComboBox::from_id_salt("top_org_selector")
+                            .selected_text(RichText::new(&org_label).color(if is_prod { p.error } else { p.success }).size(12.0))
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                if self.orgs.is_empty() {
+                                    ui.label("Ingen orgs hentet (klik SF Orgs)");
+                                } else {
+                                    for org in self.orgs.clone() {
+                                        let name = org.display_name().to_string();
+                                        let prod_mark = if is_production_org(&name, &self.orgs) { " [PROD]" } else { "" };
+                                        let label = format!("{name}{prod_mark}");
+                                        ui.selectable_value(&mut self.selected_org, name, label);
+                                    }
+                                }
                             });
                     });
                 });
@@ -680,7 +801,14 @@ impl SfAgentIdeApp {
                 "deploy_dry" => {
                     if self.busy_task.is_none() {
                         self.busy_task = Some("sf deploy --dry-run".to_string());
-                        spawn_sf_deploy(self.tx.clone(), self.workspace_root.clone(), self.selected_org.clone(), true);
+                        spawn_sf_deploy(
+                            self.tx.clone(),
+                            self.workspace_root.clone(),
+                            self.selected_org.clone(),
+                            "force-app".to_string(),
+                            self.deploy_test_level.clone(),
+                            true,
+                        );
                     }
                 }
                 "apex_tests" => {
@@ -990,6 +1118,11 @@ impl SfAgentIdeApp {
                             write_wal(workspace_root, &buf.file.rel_path, &buf.buf.text_cache);
                             buf.symbols = extract_symbols(&buf.buf.text_cache, &buf.file.kind);
                             buf.diagnostics = run_local_diagnostics(&buf.file.rel_path, &buf.buf.text_cache);
+                            buf.diagnostics.extend(run_local_metadata_preflight(
+                                workspace_root,
+                                &buf.file.rel_path,
+                                &buf.buf.text_cache,
+                            ));
                             logs.truncate(500);
                         }
                     });
@@ -1134,6 +1267,36 @@ impl eframe::App for SfAgentIdeApp {
                                 self.expanded_dirs.clear();
                             }
                         });
+                        if self.is_sfdx {
+                            ui.horizontal(|ui| {
+                                for (btn, kind) in [
+                                    ("+ Class", "apex-class"),
+                                    ("+ Trigger", "apex-trigger"),
+                                    ("+ LWC", "lwc"),
+                                ] {
+                                    if ui.small_button(btn).clicked() && !self.new_item_name.trim().is_empty() {
+                                        let name = self.new_item_name.trim().to_string();
+                                        match scaffold_salesforce_component(
+                                            &self.workspace_root,
+                                            kind,
+                                            &name,
+                                            Some("Account"),
+                                        ) {
+                                            Ok(rel_created) => {
+                                                self.logs.push(format!("[sf-scaffold] Oprettet {rel_created}"));
+                                                self.new_item_name.clear();
+                                                self.files = scan_workspace_files(&self.workspace_root, 600);
+                                                self.explorer_tree = build_explorer_tree(&self.files, &self.file_filter);
+                                                if let Some(entry) = self.files.iter().find(|f| f.rel_path == rel_created).cloned() {
+                                                    self.open_file(entry);
+                                                }
+                                            }
+                                            Err(e) => self.logs.push(format!("[sf-scaffold] Fejl: {e}")),
+                                        }
+                                    }
+                                }
+                            });
+                        }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_item_name)
                                 .desired_width(f32::INFINITY)
@@ -1547,6 +1710,7 @@ impl eframe::App for SfAgentIdeApp {
                                     (BottomTab::Problems, format!("Problems ({probs})")),
                                     (BottomTab::Tests, format!("Test Explorer ({})", self.apex_tests.len())),
                                     (BottomTab::Debugger, "Debugger (DAP)".to_string()),
+                                    (BottomTab::SfDevTools, "SF DevTools".to_string()),
                                 ] {
                                     let active = self.bottom_tab == tab;
                                     if ui
@@ -1676,6 +1840,114 @@ impl eframe::App for SfAgentIdeApp {
                                             let mut bps: Vec<usize> = buf.buf.breakpoints.iter().copied().collect();
                                             bps.sort();
                                             ui.monospace(format!("{}: lines {:?}", buf.file.rel_path, bps));
+                                        }
+                                    }
+                                }
+                                BottomTab::SfDevTools => {
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(&mut self.sf_devtool_tab, SfDevToolTab::Soql, "SOQL Runner");
+                                        ui.selectable_value(&mut self.sf_devtool_tab, SfDevToolTab::Describe, "SObject Describe");
+                                        ui.selectable_value(&mut self.sf_devtool_tab, SfDevToolTab::AnonApex, "Anonymous Apex");
+                                        ui.separator();
+                                        ui.label("TestLevel:");
+                                        egui::ComboBox::from_id_salt("deploy_test_level")
+                                            .selected_text(&self.deploy_test_level)
+                                            .width(140.0)
+                                            .show_ui(ui, |ui| {
+                                                for lvl in ["NoTestRun", "RunLocalTests", "RunAllTestsInOrg"] {
+                                                    ui.selectable_value(&mut self.deploy_test_level, lvl.to_string(), lvl);
+                                                }
+                                            });
+                                    });
+                                    ui.separator();
+                                    match self.sf_devtool_tab {
+                                        SfDevToolTab::Soql => {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.soql_query)
+                                                        .desired_width(520.0)
+                                                        .font(egui::TextStyle::Monospace),
+                                                );
+                                                if ui.add_enabled(self.busy_task.is_none(), egui::Button::new("Run SOQL")).clicked() {
+                                                    self.busy_task = Some("sf data query".to_string());
+                                                    spawn_sf_soql_query(
+                                                        self.tx.clone(),
+                                                        self.workspace_root.clone(),
+                                                        self.selected_org.clone(),
+                                                        self.soql_query.clone(),
+                                                    );
+                                                }
+                                            });
+                                            if let Some(res) = &self.soql_result {
+                                                ui.label(RichText::new(format!("Total records: {}", res.total_size)).color(p.secondary).size(11.0));
+                                                egui::ScrollArea::both().max_height(130.0).show(ui, |ui| {
+                                                    egui::Grid::new("soql_result_grid").striped(true).show(ui, |ui| {
+                                                        for col in &res.columns {
+                                                            ui.strong(col);
+                                                        }
+                                                        ui.end_row();
+                                                        for row in &res.rows {
+                                                            for cell in row {
+                                                                ui.monospace(cell);
+                                                            }
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                                });
+                                            }
+                                        }
+                                        SfDevToolTab::Describe => {
+                                            ui.horizontal(|ui| {
+                                                ui.label("SObject:");
+                                                ui.add(egui::TextEdit::singleline(&mut self.describe_sobject).desired_width(140.0));
+                                                if ui.add_enabled(self.busy_task.is_none(), egui::Button::new("Describe")).clicked() {
+                                                    self.busy_task = Some(format!("describe {}", self.describe_sobject));
+                                                    spawn_sf_describe_sobject(
+                                                        self.tx.clone(),
+                                                        self.workspace_root.clone(),
+                                                        self.selected_org.clone(),
+                                                        self.describe_sobject.clone(),
+                                                    );
+                                                }
+                                                ui.label("Filter:");
+                                                ui.add(egui::TextEdit::singleline(&mut self.describe_filter).desired_width(160.0));
+                                            });
+                                            let filter_lower = self.describe_filter.to_lowercase();
+                                            egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                                                for f in &self.describe_fields {
+                                                    if !filter_lower.is_empty()
+                                                        && !f.name.to_lowercase().contains(&filter_lower)
+                                                        && !f.label.to_lowercase().contains(&filter_lower)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    ui.monospace(format!("{} ({}) : {} [{}]", f.name, f.label, f.field_type, if f.custom { "custom" } else { "std" }));
+                                                }
+                                            });
+                                        }
+                                        SfDevToolTab::AnonApex => {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::multiline(&mut self.anon_apex_code)
+                                                        .desired_rows(4)
+                                                        .desired_width(480.0)
+                                                        .font(egui::TextStyle::Monospace),
+                                                );
+                                                if ui.add_enabled(self.busy_task.is_none(), egui::Button::new("Execute Apex")).clicked() {
+                                                    self.busy_task = Some("sf apex run".to_string());
+                                                    spawn_sf_anon_apex(
+                                                        self.tx.clone(),
+                                                        self.workspace_root.clone(),
+                                                        self.selected_org.clone(),
+                                                        self.anon_apex_code.clone(),
+                                                    );
+                                                }
+                                            });
+                                            if !self.anon_apex_output.is_empty() {
+                                                egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
+                                                    ui.monospace(&self.anon_apex_output);
+                                                });
+                                            }
                                         }
                                     }
                                 }
