@@ -6,6 +6,7 @@ mod lsp_dap;
 mod search;
 mod sf_devtools;
 mod terminal;
+mod test_suite;
 mod theme;
 mod workspace;
 

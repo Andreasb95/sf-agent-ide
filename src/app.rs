@@ -7,9 +7,9 @@ use crate::harness_bridge::{
     AgentStepTelemetry, ApexTestResult, BridgeEvent, IdePersistedState, RoutingConfigSummary,
     SObjectFieldInfo, SoqlResultData, load_ide_state, load_routing_config, save_ide_state,
     spawn_git_command, spawn_git_diff, spawn_harness_run, spawn_pick_workspace_folder,
-    spawn_sf_anon_apex, spawn_sf_apex_tests, spawn_sf_deploy, spawn_sf_describe_sobject,
-    spawn_sf_org_list, spawn_sf_quick_deploy, spawn_sf_retrieve, spawn_sf_soql_query,
-    start_file_watcher,
+    spawn_run_unit_tests, spawn_sf_anon_apex, spawn_sf_apex_tests, spawn_sf_deploy,
+    spawn_sf_describe_sobject, spawn_sf_org_list, spawn_sf_quick_deploy, spawn_sf_retrieve,
+    spawn_sf_soql_query, start_file_watcher,
 };
 use crate::lsp_dap::{DapState, DiagnosticItem, run_local_diagnostics};
 use crate::search::{ProjectSearchMatch, spawn_project_search};
@@ -17,6 +17,9 @@ use crate::sf_devtools::{
     SfOrgEntry, is_production_org, run_local_metadata_preflight, scaffold_salesforce_component,
 };
 use crate::terminal::PtyTerminalSession;
+use crate::test_suite::{
+    CoverageEntry, TestFramework, TestStatus, TestSuiteGroup, discover_workspace_tests,
+};
 use crate::theme::{CobaltForgePalette, apply_cobalt_forge_visuals};
 use crate::workspace::{
     ExplorerNode, FlowNodeSummary, GitSummary, SfFileKind, WorkspaceFile, build_explorer_tree,
@@ -130,6 +133,11 @@ pub struct SfAgentIdeApp {
     new_branch_name: String,
     active_diff: Option<(String, String)>,
     apex_tests: Vec<ApexTestResult>,
+    test_suites: Vec<TestSuiteGroup>,
+    test_coverage: Vec<CoverageEntry>,
+    test_filter_text: String,
+    test_status_filter: Option<TestStatus>,
+    selected_test_id: Option<String>,
     dap_state: DapState,
     busy_task: Option<String>,
 
@@ -153,6 +161,7 @@ impl SfAgentIdeApp {
 
         let files = scan_workspace_files(&workspace_root, 600);
         let explorer_tree = build_explorer_tree(&files, "");
+        let test_suites = discover_workspace_tests(&workspace_root, &files);
         let expanded_dirs = default_expanded_dirs(&explorer_tree);
         let git_summary = load_git_summary(&workspace_root);
         let is_sfdx = is_sfdx_project(&workspace_root);
@@ -229,6 +238,11 @@ impl SfAgentIdeApp {
             new_branch_name: String::new(),
             active_diff: None,
             apex_tests: Vec::new(),
+            test_suites,
+            test_coverage: Vec::new(),
+            test_filter_text: String::new(),
+            test_status_filter: None,
+            selected_test_id: None,
             dap_state: DapState::default(),
             busy_task: None,
             cmd_palette_open: false,
@@ -317,6 +331,9 @@ impl SfAgentIdeApp {
         self.active_diff = None;
         self.global_results.clear();
         self.apex_tests.clear();
+        self.test_suites = discover_workspace_tests(&next_root, &self.files);
+        self.test_coverage.clear();
+        self.selected_test_id = None;
         self.logs.push(format!("[ide] Switched workspace to {}", next_root.display()));
 
         if let Ok(pty) = PtyTerminalSession::spawn("pwsh-1", &next_root) {
@@ -423,6 +440,26 @@ impl SfAgentIdeApp {
                     self.git_summary = load_git_summary(&self.workspace_root);
                     self.files = scan_workspace_files(&self.workspace_root, 600);
                     self.explorer_tree = build_explorer_tree(&self.files, &self.file_filter);
+                    let discovered = discover_workspace_tests(&self.workspace_root, &self.files);
+                    // Preserve existing statuses on matching test IDs
+                    let prev_status: std::collections::HashMap<String, (TestStatus, u64, String, String)> = self
+                        .test_suites
+                        .iter()
+                        .flat_map(|s| s.tests.iter())
+                        .map(|t| (t.id.clone(), (t.status, t.duration_ms, t.message.clone(), t.stack_trace.clone())))
+                        .collect();
+                    let mut next_suites = discovered;
+                    for s in &mut next_suites {
+                        for t in &mut s.tests {
+                            if let Some((st, dur, msg, stack)) = prev_status.get(&t.id) {
+                                t.status = *st;
+                                t.duration_ms = *dur;
+                                t.message = msg.clone();
+                                t.stack_trace = stack.clone();
+                            }
+                        }
+                    }
+                    self.test_suites = next_suites;
                 }
                 BridgeEvent::DiffLoaded { path, diff } => {
                     self.active_diff = Some((path, diff));
@@ -432,6 +469,45 @@ impl SfAgentIdeApp {
                 }
                 BridgeEvent::ApexTestsLoaded(tests) => {
                     self.apex_tests = tests;
+                    self.bottom_tab = BottomTab::Tests;
+                    self.show_terminal = true;
+                }
+                BridgeEvent::TestSuiteUpdated { framework, results, coverage } => {
+                    for res in results {
+                        let mut matched = false;
+                        for suite in &mut self.test_suites {
+                            if suite.framework != framework {
+                                continue;
+                            }
+                            if let Some(node) = suite.tests.iter_mut().find(|t| {
+                                t.id.eq_ignore_ascii_case(&res.id)
+                                    || (t.name.eq_ignore_ascii_case(&res.name)
+                                        && (suite.name.eq_ignore_ascii_case(&res.suite_name) || res.rel_path.ends_with(&suite.rel_path)))
+                            }) {
+                                node.status = res.status;
+                                node.duration_ms = res.duration_ms;
+                                node.message = res.message.clone();
+                                node.stack_trace = res.stack_trace.clone();
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if !matched {
+                            if let Some(suite) = self.test_suites.iter_mut().find(|s| s.name == res.suite_name && s.framework == framework) {
+                                suite.tests.push(res);
+                            } else {
+                                self.test_suites.push(TestSuiteGroup {
+                                    name: res.suite_name.clone(),
+                                    rel_path: res.rel_path.clone(),
+                                    framework,
+                                    tests: vec![res],
+                                });
+                            }
+                        }
+                    }
+                    if !coverage.is_empty() {
+                        self.test_coverage = coverage;
+                    }
                     self.bottom_tab = BottomTab::Tests;
                     self.show_terminal = true;
                 }
@@ -1705,10 +1781,22 @@ impl eframe::App for SfAgentIdeApp {
                         .show_inside(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let probs = self.total_problem_count();
-                                for (tab, label) in [
+                                    let total_discovered: usize = self.test_suites.iter().map(|s| s.tests.len()).sum();
+                                    let failed_discovered: usize = self
+                                        .test_suites
+                                        .iter()
+                                        .flat_map(|s| s.tests.iter())
+                                        .filter(|t| t.status == TestStatus::Failed)
+                                        .count();
+                                    let test_tab_label = if failed_discovered > 0 {
+                                        format!("Test Suite ({total_discovered}, {failed_discovered} fail)")
+                                    } else {
+                                        format!("Test Suite ({total_discovered})")
+                                    };
+                                    for (tab, label) in [
                                     (BottomTab::Terminal, "PTY Terminal".to_string()),
                                     (BottomTab::Problems, format!("Problems ({probs})")),
-                                    (BottomTab::Tests, format!("Test Explorer ({})", self.apex_tests.len())),
+                                    (BottomTab::Tests, test_tab_label),
                                     (BottomTab::Debugger, "Debugger (DAP)".to_string()),
                                     (BottomTab::SfDevTools, "SF DevTools".to_string()),
                                 ] {
@@ -1819,19 +1907,164 @@ impl eframe::App for SfAgentIdeApp {
                                     });
                                 }
                                 BottomTab::Tests => {
-                                    egui::ScrollArea::vertical().show(ui, |ui| {
-                                        if self.apex_tests.is_empty() {
-                                            ui.monospace(RichText::new("Click 'Run Local Tests' to execute `sf apex run test --code-coverage`.").color(p.on_surface_variant).size(12.0));
+                                    let all_tests: Vec<_> = self.test_suites.iter().flat_map(|s| s.tests.iter()).collect();
+                                    let passed_n = all_tests.iter().filter(|t| t.status == TestStatus::Passed).count();
+                                    let failed_n = all_tests.iter().filter(|t| t.status == TestStatus::Failed).count();
+                                    let pending_n = all_tests.iter().filter(|t| t.status == TestStatus::Pending).count();
+
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Discover").clicked() {
+                                            self.test_suites = discover_workspace_tests(&self.workspace_root, &self.files);
                                         }
-                                        for t in &self.apex_tests {
-                                            let col = if t.outcome == "Pass" { p.success } else { p.error };
-                                            ui.monospace(
-                                                RichText::new(format!("[{}] {} ({} ms) {}", t.outcome, t.name, t.duration_ms, t.message))
-                                                    .color(col)
-                                                    .size(11.5),
-                                            );
+                                        if ui.add_enabled(self.busy_task.is_none(), egui::Button::new("▶ Run All").small()).clicked() {
+                                            let fw = self
+                                                .test_suites
+                                                .first()
+                                                .map(|s| s.framework)
+                                                .unwrap_or(if self.is_sfdx { TestFramework::Apex } else { TestFramework::VitestJest });
+                                            for s in &mut self.test_suites {
+                                                if s.framework == fw {
+                                                    for t in &mut s.tests {
+                                                        t.status = TestStatus::Running;
+                                                    }
+                                                }
+                                            }
+                                            self.busy_task = Some(format!("Run {} tests", fw.label()));
+                                            spawn_run_unit_tests(self.tx.clone(), self.workspace_root.clone(), self.selected_org.clone(), fw, None);
                                         }
+                                        if ui.add_enabled(self.busy_task.is_none() && failed_n > 0, egui::Button::new("↻ Run Failed").small()).clicked() {
+                                            if let Some(failed_suite) = self.test_suites.iter().find(|s| s.tests.iter().any(|t| t.status == TestStatus::Failed)) {
+                                                let fw = failed_suite.framework;
+                                                let filter = if fw == TestFramework::Apex {
+                                                    Some(failed_suite.name.clone())
+                                                } else {
+                                                    Some(failed_suite.rel_path.clone())
+                                                };
+                                                self.busy_task = Some(format!("Re-run {}", failed_suite.name));
+                                                spawn_run_unit_tests(self.tx.clone(), self.workspace_root.clone(), self.selected_org.clone(), fw, filter);
+                                            }
+                                        }
+                                        ui.separator();
+                                        ui.label(RichText::new(format!("✓ {passed_n}")).color(p.success).size(11.5));
+                                        ui.label(RichText::new(format!("✕ {failed_n}")).color(if failed_n > 0 { p.error } else { p.on_surface_variant }).size(11.5));
+                                        ui.label(RichText::new(format!("○ {pending_n}")).color(p.on_surface_variant).size(11.5));
+                                        ui.separator();
+                                        ui.selectable_value(&mut self.test_status_filter, None, "All");
+                                        ui.selectable_value(&mut self.test_status_filter, Some(TestStatus::Failed), "Failed");
+                                        ui.selectable_value(&mut self.test_status_filter, Some(TestStatus::Passed), "Passed");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.test_filter_text)
+                                                .hint_text("Filter tests...")
+                                                .desired_width(140.0),
+                                        );
                                     });
+                                    ui.separator();
+
+                                    let mut jump_to: Option<(String, usize)> = None;
+                                    let mut run_target: Option<(TestFramework, String, String)> = None;
+                                    let filter_q = self.test_filter_text.to_lowercase();
+
+                                    ui.columns(2, |cols| {
+                                        cols[0].vertical(|ui| {
+                                            egui::ScrollArea::vertical().id_salt("test_tree_scroll").max_height(150.0).show(ui, |ui| {
+                                                if self.test_suites.is_empty() {
+                                                    ui.monospace(RichText::new("Ingen unit tests fundet i workspace (@isTest, *.test.ts/js, #[test]).").color(p.on_surface_variant).size(11.5));
+                                                }
+                                                for suite in &self.test_suites {
+                                                    let (sp, sf, st) = suite.counts();
+                                                    let header = format!("[{}] {} ({}/{})", suite.framework.label(), suite.name, sp, st);
+                                                    let suite_col = if sf > 0 { p.error } else if sp == st && st > 0 { p.success } else { p.on_surface };
+                                                    ui.horizontal(|ui| {
+                                                        if ui.add_enabled(self.busy_task.is_none(), egui::Button::new("▶").small()).clicked() {
+                                                            let target = if suite.framework == TestFramework::Apex {
+                                                                suite.name.clone()
+                                                            } else if suite.framework == TestFramework::Cargo {
+                                                                suite.name.clone()
+                                                            } else {
+                                                                suite.rel_path.clone()
+                                                            };
+                                                            run_target = Some((suite.framework, target, suite.name.clone()));
+                                                        }
+                                                        egui::CollapsingHeader::new(RichText::new(header).color(suite_col).strong().size(11.5))
+                                                            .id_salt(format!("suite_{}", suite.rel_path))
+                                                            .default_open(sf > 0 || self.test_suites.len() <= 8)
+                                                            .show(ui, |ui| {
+                                                                for t in &suite.tests {
+                                                                    if let Some(st_filter) = self.test_status_filter {
+                                                                        if t.status != st_filter {
+                                                                            continue;
+                                                                        }
+                                                                    }
+                                                                    if !filter_q.is_empty() && !t.name.to_lowercase().contains(&filter_q) {
+                                                                        continue;
+                                                                    }
+                                                                    let t_col = match t.status {
+                                                                        TestStatus::Passed => p.success,
+                                                                        TestStatus::Failed => p.error,
+                                                                        TestStatus::Running => p.secondary,
+                                                                        TestStatus::Skipped | TestStatus::Pending => p.on_surface_variant,
+                                                                    };
+                                                                    ui.horizontal(|ui| {
+                                                                        if t.framework == TestFramework::Apex {
+                                                                            if ui.add_enabled(self.busy_task.is_none(), egui::Button::new("▶").small()).clicked() {
+                                                                                run_target = Some((t.framework, format!("{}.{}", suite.name, t.name), t.id.clone()));
+                                                                            }
+                                                                        }
+                                                                        let selected = self.selected_test_id.as_deref() == Some(t.id.as_str());
+                                                                        let dur = if t.duration_ms > 0 { format!(" ({} ms)", t.duration_ms) } else { String::new() };
+                                                                        let lbl = format!("{} {}{}", t.status.icon(), t.name, dur);
+                                                                        if ui.selectable_label(selected, RichText::new(lbl).color(t_col).size(11.5)).clicked() {
+                                                                            self.selected_test_id = Some(t.id.clone());
+                                                                            if !t.rel_path.is_empty() {
+                                                                                jump_to = Some((t.rel_path.clone(), t.line));
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                }
+                                                            });
+                                                    });
+                                                }
+                                            });
+                                        });
+
+                                        cols[1].vertical(|ui| {
+                                            egui::ScrollArea::vertical().id_salt("test_detail_scroll").max_height(150.0).show(ui, |ui| {
+                                                if let Some(sel_id) = &self.selected_test_id {
+                                                    if let Some(node) = self.test_suites.iter().flat_map(|s| s.tests.iter()).find(|t| &t.id == sel_id) {
+                                                        ui.strong(format!("{} :: {}", node.suite_name, node.name));
+                                                        ui.monospace(RichText::new(format!("Status: {:?}  |  Line: {}:{}", node.status, node.rel_path, node.line)).size(11.0));
+                                                        if !node.message.is_empty() {
+                                                            ui.monospace(RichText::new(&node.message).color(p.error).size(11.0));
+                                                        }
+                                                        if !node.stack_trace.is_empty() {
+                                                            ui.monospace(RichText::new(&node.stack_trace).color(p.on_surface_variant).size(10.5));
+                                                        }
+                                                    }
+                                                } else {
+                                                    ui.label(RichText::new("Vælg en test for at se detaljer/stacktrace eller hoppe til koden.").color(p.on_surface_variant).size(11.5));
+                                                }
+                                                if !self.test_coverage.is_empty() {
+                                                    ui.separator();
+                                                    ui.strong("Apex Code Coverage");
+                                                    for cov in &self.test_coverage {
+                                                        let col = if cov.percent >= 75.0 { p.success } else { p.error };
+                                                        ui.monospace(RichText::new(format!("{:<28} {:>5.1}% ({}/{})", cov.name, cov.percent, cov.covered_lines, cov.covered_lines + cov.uncovered_lines)).color(col).size(11.0));
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    });
+
+                                    if let Some((fw, target, label)) = run_target {
+                                        self.busy_task = Some(format!("Test {label}"));
+                                        spawn_run_unit_tests(self.tx.clone(), self.workspace_root.clone(), self.selected_org.clone(), fw, Some(target));
+                                    }
+                                    if let Some((rel, line)) = jump_to {
+                                        if let Some(entry) = self.files.iter().find(|f| f.rel_path == rel).cloned() {
+                                            self.open_file(entry);
+                                            self.logs.push(format!("[test-suite] Åbnede {rel}:{line}"));
+                                        }
+                                    }
                                 }
                                 BottomTab::Debugger => {
                                     ui.monospace(RichText::new(&self.dap_state.status).color(p.primary).size(12.0));
