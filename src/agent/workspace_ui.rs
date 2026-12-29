@@ -200,13 +200,85 @@ pub fn render_agent_workspace(
                                 ))
                                 .desired_width(ui.available_width()),
                         );
+                    } else if session.harness_context_used > 0 {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Context: {} tokens", session.harness_context_used))
+                                .color(p.on_surface_variant)
+                                .size(10.5),
+                        );
+                    }
+                    if let Some(bd) = &session.harness_context_breakdown {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if !bd.role.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("Role: {}", bd.role))
+                                        .color(p.accent_cyan)
+                                        .size(10.0),
+                                );
+                            }
+                            if let Some(model) = &bd.model {
+                                ui.label(
+                                    RichText::new(model)
+                                        .color(p.on_surface_variant)
+                                        .size(10.0),
+                                );
+                            }
+                            let cal_label = if bd.calibrated { "calibrated" } else { "estimated" };
+                            let cal_color = if bd.calibrated { p.success } else { p.on_surface_variant };
+                            ui.label(RichText::new(format!("[{cal_label}]")).color(cal_color).size(9.5));
+                        });
+                        let segments = [
+                            ("System", bd.system_tokens, p.accent_cyan),
+                            ("Tools", bd.tools_tokens, p.secondary),
+                            ("User", bd.user_tokens, p.success),
+                            ("Assistant", bd.assistant_tokens, p.primary),
+                            ("Tool Results", bd.tool_results_tokens, p.warning),
+                        ];
+                        let seg_total: u64 = segments.iter().map(|(_, t, _)| *t).sum();
+                        if seg_total > 0 {
+                            let avail_w = ui.available_width().max(40.0);
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(avail_w, 6.0),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter();
+                            painter.rect_filled(rect, CornerRadius::same(3), p.surface_high);
+                            let mut x = rect.min.x;
+                            for (_, tokens, color) in segments {
+                                if tokens == 0 {
+                                    continue;
+                                }
+                                let w = (tokens as f32 / seg_total as f32) * rect.width();
+                                let seg_rect = egui::Rect::from_min_max(
+                                    egui::pos2(x, rect.min.y),
+                                    egui::pos2((x + w).min(rect.max.x), rect.max.y),
+                                );
+                                painter.rect_filled(seg_rect, CornerRadius::same(2), color);
+                                x += w;
+                            }
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for (name, tokens, color) in segments {
+                                    if tokens == 0 {
+                                        continue;
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("■ {name}: {tokens}"))
+                                            .color(color)
+                                            .size(9.5),
+                                    );
+                                }
+                            });
+                        }
                     }
                 });
 
             ui.add_space(8.0);
 
             // 3. Active Agents & Model Routing
-            if !session.harness_models.is_empty() {
+            if !session.harness_routing_decisions.is_empty() || !session.harness_models.is_empty() {
                 egui::Frame::new()
                     .fill(p.surface_low)
                     .corner_radius(CornerRadius::same(8))
@@ -220,23 +292,79 @@ pub fn render_agent_workspace(
                                 .size(10.2),
                         );
                         ui.add_space(4.0);
-                        let mut roles: Vec<_> = session.harness_models.iter().collect();
-                        roles.sort_by(|a, b| a.0.cmp(b.0));
-                        for (role, (model, tier)) in roles {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("[{role}]"))
-                                        .color(p.accent_cyan)
-                                        .strong()
-                                        .size(10.5),
-                                );
-                                ui.label(RichText::new(model).color(p.on_surface).size(10.5));
-                                ui.label(
-                                    RichText::new(format!("({tier})"))
-                                        .color(p.on_surface_variant)
-                                        .size(10.0),
-                                );
-                            });
+                        if !session.harness_routing_decisions.is_empty() {
+                            let mut roles: Vec<_> = session.harness_routing_decisions.iter().collect();
+                            roles.sort_by(|a, b| a.0.cmp(b.0));
+                            for (role, dec) in roles {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("[{role}]"))
+                                            .color(p.accent_cyan)
+                                            .strong()
+                                            .size(10.5),
+                                    );
+                                    ui.label(RichText::new(&dec.model).color(p.on_surface).size(10.5));
+                                    ui.label(
+                                        RichText::new(format!("({})", dec.tier))
+                                            .color(p.on_surface_variant)
+                                            .size(10.0),
+                                    );
+                                    if dec.fallback_used {
+                                        let fb_text = match &dec.fallback_from {
+                                            Some(from) => format!("⚠ fallback from {from}"),
+                                            None => "⚠ fallback".to_string(),
+                                        };
+                                        ui.label(RichText::new(fb_text).color(p.warning).size(9.8));
+                                    }
+                                });
+                                let mut meta_parts = Vec::new();
+                                if let Some(rule) = &dec.matched_rule {
+                                    meta_parts.push(format!("rule: {rule}"));
+                                }
+                                if let Some(profile) = &dec.profile {
+                                    meta_parts.push(format!("profile: {profile}"));
+                                }
+                                if let Some(effort) = &dec.reasoning_effort {
+                                    meta_parts.push(format!("effort: {effort}"));
+                                }
+                                if let Some(budget) = dec.thinking_budget_tokens {
+                                    meta_parts.push(format!("thinking: {budget}t"));
+                                }
+                                if let Some(attempt) = dec.attempt_number
+                                    && attempt > 1
+                                {
+                                    meta_parts.push(format!("attempt #{attempt}"));
+                                }
+                                if let Some(reason) = &dec.escalation_reason {
+                                    meta_parts.push(reason.clone());
+                                }
+                                if !meta_parts.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("  {}", meta_parts.join(" · ")))
+                                            .color(p.on_surface_variant)
+                                            .size(9.6),
+                                    );
+                                }
+                            }
+                        } else {
+                            let mut roles: Vec<_> = session.harness_models.iter().collect();
+                            roles.sort_by(|a, b| a.0.cmp(b.0));
+                            for (role, (model, tier)) in roles {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("[{role}]"))
+                                            .color(p.accent_cyan)
+                                            .strong()
+                                            .size(10.5),
+                                    );
+                                    ui.label(RichText::new(model).color(p.on_surface).size(10.5));
+                                    ui.label(
+                                        RichText::new(format!("({tier})"))
+                                            .color(p.on_surface_variant)
+                                            .size(10.0),
+                                    );
+                                });
+                            }
                         }
                     });
                 ui.add_space(8.0);

@@ -1,5 +1,8 @@
 use crate::agent::client::{AiProvider, ChatMessage, LlmClient, LlmConfig};
-use crate::agent::session::{AgentMode, AgentTimelineEntry, FilePatchProposal};
+use crate::agent::session::{
+    AgentMode, AgentTimelineEntry, ContextWindowBreakdownSummary, FilePatchProposal,
+    ModelRoutingDecisionSummary,
+};
 use crate::agent::tools::{
     AgentToolRegistry, DiagnosticSnapshot, ToolExecutionContext, execute_propose_edit,
     execute_propose_patch, execute_read_only_tool, execute_run_command,
@@ -706,13 +709,21 @@ fn handle_harness_adapter_event(
             tier,
             model,
             timestamp,
+            routing_decision,
             ..
         } => {
+            let decision = parse_routing_decision(&model, &tier, routing_decision.as_ref());
+            let detail = format_routing_decision_detail(&decision);
+            let rule_name = decision
+                .matched_rule
+                .clone()
+                .unwrap_or_else(|| tier.clone());
             let _ = tx.send(BridgeEvent::HarnessModelUsed {
                 session_id: sid.clone(),
                 role: role.clone(),
                 tier: tier.clone(),
                 model: model.clone(),
+                decision: Some(decision),
             });
             let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
                 session_id: sid.clone(),
@@ -722,7 +733,7 @@ fn handle_harness_adapter_event(
                     package_id: None,
                     kind: "model".to_string(),
                     title: format!("Model: {model}"),
-                    detail: format!("tier={tier}"),
+                    detail,
                     status: "info".to_string(),
                     duration_ms: None,
                 },
@@ -730,7 +741,7 @@ fn handle_harness_adapter_event(
             let _ = tx.send(BridgeEvent::AgentStep(AgentStepTelemetry {
                 role,
                 model,
-                rule: tier,
+                rule: rule_name,
                 status: "model_selected".to_string(),
                 tokens: 0,
             }));
@@ -757,20 +768,12 @@ fn handle_harness_adapter_event(
             });
         }
         AdapterBridgeEvent::ContextWindow { breakdown } => {
-            let used_tokens = breakdown
-                .get("usedTokens")
-                .or_else(|| breakdown.get("totalTokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let max_tokens = breakdown
-                .get("maxTokens")
-                .or_else(|| breakdown.get("limitTokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let parsed = parse_context_window_breakdown(&breakdown);
             let _ = tx.send(BridgeEvent::HarnessContextUpdate {
                 session_id: sid.clone(),
-                used_tokens,
-                max_tokens,
+                used_tokens: parsed.used_tokens,
+                max_tokens: parsed.max_tokens,
+                breakdown: Some(parsed),
             });
         }
         AdapterBridgeEvent::PackageStatus {
@@ -1310,6 +1313,122 @@ fn local_ghost_completion(target_file: &str, prefix: &str) -> String {
     String::new()
 }
 
+pub(crate) fn parse_context_window_breakdown(
+    breakdown: &serde_json::Value,
+) -> ContextWindowBreakdownSummary {
+    let used_tokens = breakdown
+        .get("totalTokens")
+        .or_else(|| breakdown.get("usedTokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let max_tokens = breakdown
+        .get("maxPromptTokens")
+        .or_else(|| breakdown.get("maxTokens"))
+        .or_else(|| breakdown.get("limitTokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let segments = breakdown.get("segments");
+    let seg_u64 = |camel: &str, snake: &str| -> u64 {
+        segments
+            .and_then(|s| s.get(camel).or_else(|| s.get(snake)))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    };
+    ContextWindowBreakdownSummary {
+        role: breakdown
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        model: breakdown
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        used_tokens,
+        max_tokens,
+        system_tokens: seg_u64("system", "system"),
+        tools_tokens: seg_u64("tools", "tools"),
+        user_tokens: seg_u64("user", "user"),
+        assistant_tokens: seg_u64("assistant", "assistant"),
+        tool_results_tokens: seg_u64("toolResults", "tool_results"),
+        calibrated: breakdown
+            .get("calibrated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    }
+}
+
+pub(crate) fn parse_routing_decision(
+    model: &str,
+    tier: &str,
+    routing_decision: Option<&serde_json::Value>,
+) -> ModelRoutingDecisionSummary {
+    let Some(dec) = routing_decision else {
+        return ModelRoutingDecisionSummary {
+            model: model.to_string(),
+            tier: tier.to_string(),
+            ..Default::default()
+        };
+    };
+    let str_field = |camel: &str, snake: &str| -> Option<String> {
+        dec.get(camel)
+            .or_else(|| dec.get(snake))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    ModelRoutingDecisionSummary {
+        model: str_field("selectedModel", "selected_model").unwrap_or_else(|| model.to_string()),
+        tier: tier.to_string(),
+        profile: str_field("profile", "profile"),
+        matched_rule: str_field("matchedRule", "matched_rule"),
+        attempt_number: dec
+            .get("attemptNumber")
+            .or_else(|| dec.get("attempt_number"))
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok()),
+        fallback_used: dec
+            .get("fallbackUsed")
+            .or_else(|| dec.get("fallback_used"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        fallback_from: str_field("fallbackFrom", "fallback_from"),
+        escalation_reason: str_field("escalationReason", "escalation_reason"),
+        reasoning_effort: str_field("reasoningEffort", "reasoning_effort"),
+        thinking_budget_tokens: dec
+            .get("thinkingBudgetTokens")
+            .or_else(|| dec.get("thinking_budget_tokens"))
+            .and_then(|v| v.as_u64()),
+    }
+}
+
+pub(crate) fn format_routing_decision_detail(decision: &ModelRoutingDecisionSummary) -> String {
+    let mut parts = vec![format!("tier={}", decision.tier)];
+    if let Some(profile) = &decision.profile {
+        parts.push(format!("profile={profile}"));
+    }
+    if let Some(rule) = &decision.matched_rule {
+        parts.push(format!("rule={rule}"));
+    }
+    if let Some(effort) = &decision.reasoning_effort {
+        parts.push(format!("effort={effort}"));
+    }
+    if let Some(budget) = decision.thinking_budget_tokens {
+        parts.push(format!("thinking={budget}t"));
+    }
+    if decision.fallback_used {
+        if let Some(from) = &decision.fallback_from {
+            parts.push(format!("fallback from {from}"));
+        } else {
+            parts.push("fallback".to_string());
+        }
+    }
+    if let Some(reason) = &decision.escalation_reason {
+        parts.push(reason.clone());
+    }
+    parts.join(" · ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1341,6 +1460,9 @@ mod tests {
         };
         Arc::new(HarnessBridge::spawn(cfg).expect("spawn dummy bridge"))
     }
+    use super::{
+        format_routing_decision_detail, parse_context_window_breakdown, parse_routing_decision,
+    };
 
     #[test]
     fn parses_harness_spec_summary_variants() {
@@ -1946,5 +2068,81 @@ mod tests {
         assert!(state.run_started);
         assert!(state.outcome.streamed_markdown);
         assert_eq!(finalize_harness_reply(&state.outcome), None);
+    }
+
+    #[test]
+    fn parses_context_window_breakdown_with_segments_and_max_prompt_tokens() {
+        let val = serde_json::json!({
+            "role": "developer",
+            "model": "claude-sonnet-4.5",
+            "totalTokens": 24500,
+            "maxPromptTokens": 128000,
+            "calibrated": true,
+            "segments": {
+                "system": 4000,
+                "tools": 6500,
+                "user": 3000,
+                "assistant": 5000,
+                "toolResults": 6000
+            }
+        });
+        let parsed = parse_context_window_breakdown(&val);
+        assert_eq!(parsed.role, "developer");
+        assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-4.5"));
+        assert_eq!(parsed.used_tokens, 24500);
+        assert_eq!(parsed.max_tokens, 128000);
+        assert!(parsed.calibrated);
+        assert_eq!(parsed.system_tokens, 4000);
+        assert_eq!(parsed.tools_tokens, 6500);
+        assert_eq!(parsed.user_tokens, 3000);
+        assert_eq!(parsed.assistant_tokens, 5000);
+        assert_eq!(parsed.tool_results_tokens, 6000);
+    }
+
+    #[test]
+    fn parses_context_window_breakdown_legacy_keys() {
+        let val = serde_json::json!({
+            "usedTokens": 1200,
+            "limitTokens": 8000
+        });
+        let parsed = parse_context_window_breakdown(&val);
+        assert_eq!(parsed.used_tokens, 1200);
+        assert_eq!(parsed.max_tokens, 8000);
+        assert!(!parsed.calibrated);
+    }
+
+    #[test]
+    fn parses_routing_decision_and_formats_detail() {
+        let raw = serde_json::json!({
+            "selectedModel": "claude-opus-4.5",
+            "profile": "quality",
+            "matchedRule": "complex-architect",
+            "attemptNumber": 2,
+            "fallbackUsed": true,
+            "fallbackFrom": "gpt-5",
+            "escalationReason": "rate limit",
+            "reasoningEffort": "high",
+            "thinkingBudgetTokens": 4096
+        });
+        let dec = parse_routing_decision("claude-opus-4.5", "architect", Some(&raw));
+        assert_eq!(dec.model, "claude-opus-4.5");
+        assert_eq!(dec.tier, "architect");
+        assert_eq!(dec.profile.as_deref(), Some("quality"));
+        assert_eq!(dec.matched_rule.as_deref(), Some("complex-architect"));
+        assert_eq!(dec.attempt_number, Some(2));
+        assert!(dec.fallback_used);
+        assert_eq!(dec.fallback_from.as_deref(), Some("gpt-5"));
+        assert_eq!(dec.escalation_reason.as_deref(), Some("rate limit"));
+        assert_eq!(dec.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(dec.thinking_budget_tokens, Some(4096));
+
+        let detail = format_routing_decision_detail(&dec);
+        assert!(detail.contains("tier=architect"));
+        assert!(detail.contains("profile=quality"));
+        assert!(detail.contains("rule=complex-architect"));
+        assert!(detail.contains("effort=high"));
+        assert!(detail.contains("thinking=4096t"));
+        assert!(detail.contains("fallback from gpt-5"));
+        assert!(detail.contains("rate limit"));
     }
 }

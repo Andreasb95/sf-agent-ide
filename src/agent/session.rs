@@ -84,6 +84,54 @@ pub struct AgentTimelineEntry {
     pub duration_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextWindowBreakdownSummary {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub used_tokens: u64,
+    #[serde(default)]
+    pub max_tokens: u64,
+    #[serde(default)]
+    pub system_tokens: u64,
+    #[serde(default)]
+    pub tools_tokens: u64,
+    #[serde(default)]
+    pub user_tokens: u64,
+    #[serde(default)]
+    pub assistant_tokens: u64,
+    #[serde(default)]
+    pub tool_results_tokens: u64,
+    #[serde(default)]
+    pub calibrated: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoutingDecisionSummary {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub matched_rule: Option<String>,
+    #[serde(default)]
+    pub attempt_number: Option<u32>,
+    #[serde(default)]
+    pub fallback_used: bool,
+    #[serde(default)]
+    pub fallback_from: Option<String>,
+    #[serde(default)]
+    pub escalation_reason: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub thinking_budget_tokens: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentSession {
     pub id: String,
@@ -117,7 +165,11 @@ pub struct AgentSession {
     #[serde(default)]
     pub harness_context_max: u64,
     #[serde(default)]
+    pub harness_context_breakdown: Option<ContextWindowBreakdownSummary>,
+    #[serde(default)]
     pub harness_models: HashMap<String, (String, String)>,
+    #[serde(default)]
+    pub harness_routing_decisions: HashMap<String, ModelRoutingDecisionSummary>,
     #[serde(default)]
     pub timeline_entries: Vec<AgentTimelineEntry>,
     #[serde(skip)]
@@ -150,7 +202,9 @@ impl AgentSession {
             harness_cost_usd: 0.0,
             harness_context_used: 0,
             harness_context_max: 0,
+            harness_context_breakdown: None,
             harness_models: HashMap::new(),
+            harness_routing_decisions: HashMap::new(),
             timeline_entries: Vec::new(),
             streaming_buffer: String::new(),
             queued_prompts: VecDeque::new(),
@@ -372,5 +426,54 @@ mod tests {
 
         sess.clear_queued_prompts();
         assert!(sess.queued_prompts.is_empty());
+    }
+
+    #[test]
+    fn harness_telemetry_roundtrip_and_backwards_compat() {
+        let mut session = AgentSession::new("s-1", AgentMode::Harness);
+        session.harness_context_breakdown = Some(ContextWindowBreakdownSummary {
+            role: "developer".to_string(),
+            model: Some("claude-sonnet-4.5".to_string()),
+            used_tokens: 15000,
+            max_tokens: 128000,
+            system_tokens: 3000,
+            tools_tokens: 4000,
+            user_tokens: 2000,
+            assistant_tokens: 3500,
+            tool_results_tokens: 2500,
+            calibrated: true,
+        });
+        session.harness_routing_decisions.insert(
+            "architect".to_string(),
+            ModelRoutingDecisionSummary {
+                model: "claude-opus-4.5".to_string(),
+                tier: "architect".to_string(),
+                profile: Some("quality".to_string()),
+                matched_rule: Some("high-complexity".to_string()),
+                attempt_number: Some(1),
+                fallback_used: false,
+                fallback_from: None,
+                escalation_reason: None,
+                reasoning_effort: Some("high".to_string()),
+                thinking_budget_tokens: Some(4096),
+            },
+        );
+        let json = serde_json::to_string(&session).expect("serialize");
+        let restored: AgentSession = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(restored.harness_context_breakdown, session.harness_context_breakdown);
+        assert_eq!(restored.harness_routing_decisions, session.harness_routing_decisions);
+
+        // Legacy session JSON without new fields must still deserialize cleanly.
+        let legacy_json = r#"{
+            "id": "legacy-1",
+            "title": "Old",
+            "mode": "Ask",
+            "messages": [],
+            "timeline": [],
+            "steps": []
+        }"#;
+        let legacy: AgentSession = serde_json::from_str(legacy_json).expect("legacy deserialize");
+        assert!(legacy.harness_context_breakdown.is_none());
+        assert!(legacy.harness_routing_decisions.is_empty());
     }
 }

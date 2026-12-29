@@ -1,4 +1,4 @@
-use crate::deploy_workflow::{DeploymentRecord, SfDebugLogEntry};
+﻿use crate::deploy_workflow::{DeploymentRecord, SfDebugLogEntry};
 use crate::search::ProjectSearchMatch;
 use crate::sf_devtools::SfOrgEntry;
 use crate::test_suite::{CoverageEntry, TestCaseNode, TestFramework};
@@ -173,12 +173,14 @@ pub enum BridgeEvent {
         session_id: String,
         used_tokens: u64,
         max_tokens: u64,
+        breakdown: Option<crate::agent::session::ContextWindowBreakdownSummary>,
     },
     HarnessModelUsed {
         session_id: String,
         role: String,
         tier: String,
         model: String,
+        decision: Option<crate::agent::session::ModelRoutingDecisionSummary>,
     },
     HarnessTimelineEvent {
         session_id: String,

@@ -36,8 +36,6 @@ pub fn list_harness_checkpoints_local(workspace: &Path) -> Vec<HarnessCheckpoint
     out
 }
 
-
-
 pub fn find_sibling_harness_dir(workspace: &Path) -> Option<PathBuf> {
     if workspace.join("model-routing.config.json").exists() && workspace.join("dist").join("cli.js").exists() {
         return Some(workspace.to_path_buf());
@@ -57,20 +55,69 @@ pub fn load_routing_config(workspace: &Path) -> Option<RoutingConfigSummary> {
     ];
     for path in candidates {
         if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(parsed) = serde_json::from_str::<RoutingConfigSummary>(&raw) {
-                return Some(parsed);
-            }
+            && let Ok(parsed) = serde_json::from_str::<RoutingConfigSummary>(&raw)
+        {
+            return Some(parsed);
+        }
     }
     if let Some(harness_dir) = find_sibling_harness_dir(workspace) {
         let p = harness_dir.join("model-routing.config.json");
         if let Ok(raw) = fs::read_to_string(p)
-            && let Ok(parsed) = serde_json::from_str::<RoutingConfigSummary>(&raw) {
-                return Some(parsed);
-            }
+            && let Ok(parsed) = serde_json::from_str::<RoutingConfigSummary>(&raw)
+        {
+            return Some(parsed);
+        }
     }
     None
 }
 
+/// Parses a harness spec JSON object into a `HarnessSpecSummary`, applying caller-provided
+/// defaults for `flow_mode` and `status` when omitted.
+pub(crate) fn parse_harness_spec_summary_with_defaults(
+    val: &serde_json::Value,
+    default_flow: &str,
+    default_status: &str,
+) -> Option<HarnessSpecSummary> {
+    let id = val
+        .get("id")
+        .or_else(|| val.get("specId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let title = val
+        .get("title")
+        .or_else(|| val.get("featureRequest"))
+        .or_else(|| val.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(&id)
+        .chars()
+        .take(64)
+        .collect();
+    let flow_mode = val
+        .get("flowMode")
+        .or_else(|| val.get("flow_mode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_flow)
+        .to_string();
+    let status = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_status)
+        .to_string();
+    Some(HarnessSpecSummary {
+        id,
+        title,
+        flow_mode,
+        status,
+    })
+}
+
+/// Parses a live harness spec event payload using SDD/active defaults.
+#[allow(dead_code)]
+pub(crate) fn parse_harness_spec_summary(val: &serde_json::Value) -> Option<HarnessSpecSummary> {
+    parse_harness_spec_summary_with_defaults(val, "SDD", "active")
+}
 
 pub fn spawn_harness_list_specs(tx: Sender<BridgeEvent>, workspace: PathBuf) {
     thread::spawn(move || {
@@ -146,45 +193,24 @@ pub fn spawn_harness_list_specs(tx: Sender<BridgeEvent>, workspace: PathBuf) {
                         continue;
                     }
                     if let Ok(raw) = fs::read_to_string(&path)
-                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                            let id = val
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| {
-                                    path.file_stem()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or_default()
-                                        .to_string()
-                                });
-                            if id.is_empty() {
-                                continue;
-                            }
-                            let title = val
-                                .get("title")
-                                .or_else(|| val.get("featureRequest"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(&id)
-                                .chars()
-                                .take(64)
-                                .collect();
-                            let flow_mode = val
-                                .get("flowMode")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("sdd")
-                                .to_string();
-                            let status = val
-                                .get("status")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("saved")
-                                .to_string();
-                            specs.push(HarnessSpecSummary {
-                                id,
-                                title,
-                                flow_mode,
-                                status,
-                            });
+                        && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw)
+                    {
+                        if val.get("id").and_then(|v| v.as_str()).is_none()
+                            && val.get("specId").and_then(|v| v.as_str()).is_none()
+                            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                            && let Some(obj) = val.as_object_mut()
+                        {
+                            obj.insert(
+                                "id".to_string(),
+                                serde_json::Value::String(stem.to_string()),
+                            );
                         }
+                        if let Some(summary) =
+                            parse_harness_spec_summary_with_defaults(&val, "sdd", "saved")
+                        {
+                            specs.push(summary);
+                        }
+                    }
                 }
             }
         }

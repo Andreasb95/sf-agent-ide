@@ -257,7 +257,7 @@ impl SfAgentIdeApp {
                     self.toast(
                         if failed > 0 { ToastKind::Warning } else { ToastKind::Success },
                         "Test Suite",
-                        format!("{passed} passed · {failed} failed"),
+                        format!("{passed} passed Â· {failed} failed"),
                     );
                 }
                 BridgeEvent::AgentStep(step) => {
@@ -668,10 +668,12 @@ impl SfAgentIdeApp {
                     session_id,
                     used_tokens,
                     max_tokens,
+                    breakdown,
                 } => {
                     if let Some(sess) = self.agent_sessions.find_by_id_mut(&session_id) {
                         sess.harness_context_used = used_tokens;
                         sess.harness_context_max = max_tokens;
+                        sess.harness_context_breakdown = breakdown;
                     }
                 }
                 BridgeEvent::HarnessModelUsed {
@@ -679,9 +681,13 @@ impl SfAgentIdeApp {
                     role,
                     tier,
                     model,
+                    decision,
                 } => {
                     if let Some(sess) = self.agent_sessions.find_by_id_mut(&session_id) {
-                        sess.harness_models.insert(role, (model, tier));
+                        sess.harness_models.insert(role.clone(), (model, tier));
+                        if let Some(dec) = decision {
+                            sess.harness_routing_decisions.insert(role, dec);
+                        }
                     }
                 }
                 BridgeEvent::HarnessTimelineEvent { session_id, entry } => {
@@ -706,7 +712,7 @@ impl SfAgentIdeApp {
                                     ToastKind::Info,
                                     "IDE Update Available",
                                     format!(
-                                        "{} is available — click Update in the status bar or Settings.",
+                                        "{} is available â€” click Update in the status bar or Settings.",
                                         outcome.latest_version
                                     ),
                                 );
