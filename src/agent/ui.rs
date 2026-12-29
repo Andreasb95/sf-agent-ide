@@ -51,6 +51,11 @@ pub struct AiPanelActions {
     pub promote_queued_idx: Option<usize>,
     pub clear_queued: bool,
     pub run_next_queued: bool,
+    pub run_soql_code: Option<String>,
+    pub run_anon_apex_code: Option<String>,
+    pub run_terminal_cmd: Option<String>,
+    pub fork_at_idx: Option<usize>,
+    pub compact_thread: bool,
 }
 
 pub struct AiPanelViewState<'a> {
@@ -1485,12 +1490,23 @@ fn render_session_body(
         ui.add_space(6.0);
     }
 
-    // 4. Tool Activity Feed (collapsible compact log)
+    // 4. Activity Rail (collapsible compact tool-call group)
     if !session.tool_activities.is_empty() {
+        let ok_cnt = session.tool_activities.iter().filter(|t| t.status == "ok").count();
+        let err_cnt = session.tool_activities.iter().filter(|t| t.status == "err").count();
+        let rail_lbl = if busy {
+            format!("● Activity Rail: {} tool call(s) running...", session.tool_activities.len())
+        } else {
+            format!(
+                "Activity Rail: {} tool call(s) ({ok_cnt} ok, {err_cnt} err)",
+                session.tool_activities.len()
+            )
+        };
         egui::CollapsingHeader::new(
-            RichText::new(format!("Tool Calls ({})", session.tool_activities.len()))
-                .color(p.on_surface_variant)
-                .size(10.2),
+            RichText::new(rail_lbl)
+                .color(if busy { p.secondary } else { p.on_surface_variant })
+                .size(10.2)
+                .strong(),
         )
         .default_open(false)
         .show(ui, |ui| {
@@ -1535,18 +1551,20 @@ fn render_session_body(
         let is_user = role == "User";
         let frame_stroke = if query_hits > 0 {
             Stroke::new(1.0_f32, p.accent_cyan.gamma_multiply(0.55))
-        } else {
+        } else if is_user {
             Stroke::new(1.0_f32, divider)
+        } else {
+            Stroke::NONE
         };
-        egui::Frame::new()
-            .fill(if is_user { p.surface_high } else { p.surface_low })
+        let frame_resp = egui::Frame::new()
+            .fill(if is_user { p.surface_high } else { egui::Color32::TRANSPARENT })
             .stroke(frame_stroke)
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(10))
+            .corner_radius(CornerRadius::same(if is_user { 6 } else { 0 }))
+            .inner_margin(Margin::symmetric(if is_user { 10 } else { 4 }, if is_user { 8 } else { 4 }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(role)
+                        RichText::new(if is_user { "You" } else { role.as_str() })
                             .color(if is_user { p.primary } else { p.secondary })
                             .strong()
                             .size(10.5),
@@ -1563,6 +1581,11 @@ fn render_session_body(
                         if ui.small_button("Copy").on_hover_text("Copy message").clicked() {
                             actions.copy_text = Some(text.clone());
                         }
+                        if !is_user && !busy
+                            && ui.small_button("Fork").on_hover_text("Fork a new thread from this reply").clicked()
+                        {
+                            actions.fork_at_idx = Some(idx);
+                        }
                         if is_user && !busy {
                             if ui.small_button("Edit").on_hover_text("Edit & resend").clicked() {
                                 actions.edit_and_resend_idx = Some(idx);
@@ -1577,6 +1600,14 @@ fn render_session_body(
                 render_markdown_message(ui, p, divider, text, actions);
                 render_mentioned_file_chips(ui, p, text, files, files_fingerprint, actions);
             });
+        if is_user {
+            let r = frame_resp.response.rect;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(r.min, egui::vec2(2.5, r.height())),
+                1.0,
+                p.primary,
+            );
+        }
         ui.add_space(6.0);
     }
 
@@ -2135,12 +2166,37 @@ fn render_markdown_message(
                             ui.horizontal(|ui| {
                                 let lang_lbl = if lang.is_empty() { "code" } else { lang };
                                 ui.monospace(RichText::new(lang_lbl).color(p.accent_cyan).size(9.5));
+                                let lang_lower = lang_lbl.to_ascii_lowercase();
+                                if matches!(lang_lower.as_str(), "apex" | "cls" | "trigger") {
+                                    let diag_n = crate::lsp_dap::run_local_diagnostics("snippet.cls", code).len();
+                                    if diag_n == 0 {
+                                        ui.monospace(RichText::new("✓ SF OK").color(p.success).size(9.0));
+                                    } else {
+                                        ui.monospace(RichText::new(format!("⚠ {diag_n}")).color(p.warning).size(9.0));
+                                    }
+                                }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.small_button("Insert").on_hover_text("Insert at cursor in active editor").clicked() {
                                         actions.insert_code_to_editor = Some(code.to_string());
                                     }
                                     if ui.small_button("Copy").on_hover_text("Copy code block").clicked() {
                                         actions.copy_text = Some(code.to_string());
+                                    }
+                                    let lang_lower = lang_lbl.to_ascii_lowercase();
+                                    if matches!(lang_lower.as_str(), "soql" | "sql")
+                                        && ui.small_button("Run SOQL").on_hover_text("Open in SOQL Workbench").clicked()
+                                    {
+                                        actions.run_soql_code = Some(code.to_string());
+                                    }
+                                    if matches!(lang_lower.as_str(), "apex" | "cls")
+                                        && ui.small_button("Scratchpad").on_hover_text("Load in Anonymous Apex Scratchpad").clicked()
+                                    {
+                                        actions.run_anon_apex_code = Some(code.to_string());
+                                    }
+                                    if matches!(lang_lower.as_str(), "bash" | "sh" | "pwsh" | "powershell" | "shell")
+                                        && ui.small_button("Run").on_hover_text("Run in integrated PTY terminal").clicked()
+                                    {
+                                        actions.run_terminal_cmd = Some(code.to_string());
                                     }
                                 });
                             });
@@ -2162,6 +2218,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/review", "Switch to Ask mode & review code / diff"),
     ("/refactor", "Switch to Agent mode & refactor active file"),
     ("/test", "Switch to Agent mode & write tests"),
+    ("/compact", "Compact older messages in thread to save tokens"),
     ("/clear", "Clear messages in current thread"),
     ("/new", "Start a new chat thread"),
 ];
@@ -2209,6 +2266,10 @@ fn apply_slash_command(
         "/test" => {
             session.mode = AgentMode::Agent;
             *prompt = "Write or update unit tests for the active file.".to_string();
+        }
+        "/compact" => {
+            prompt.clear();
+            actions.compact_thread = true;
         }
         "/clear" => {
             prompt.clear();

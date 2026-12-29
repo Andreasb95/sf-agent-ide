@@ -1488,6 +1488,53 @@ impl eframe::App for SfAgentIdeApp {
                     self.toast(ToastKind::Warning, "Agent Chat", "No active editor tab open");
                 }
             }
+            if let Some(soql) = ai_actions.run_soql_code {
+                self.soql_query = soql;
+                self.left_tab = LeftTab::SfDevTools;
+                self.sf_devtool_tab = SfDevToolTab::Soql;
+            }
+            if let Some(apex) = ai_actions.run_anon_apex_code {
+                self.anon_apex_code = apex;
+                self.left_tab = LeftTab::SfDevTools;
+                self.sf_devtool_tab = SfDevToolTab::AnonApex;
+            }
+            if let Some(cmd) = ai_actions.run_terminal_cmd {
+                self.bottom_tab = BottomTab::Terminal;
+                self.show_terminal = true;
+                if let Some(sess) = self.pty_sessions.get(self.active_pty) {
+                    sess.send_line(cmd.trim());
+                }
+            }
+            if let Some(idx) = ai_actions.fork_at_idx {
+                let msgs: Vec<(String, String)> = self
+                    .agent_sessions
+                    .active()
+                    .messages
+                    .iter()
+                    .take(idx + 1)
+                    .cloned()
+                    .collect();
+                let mode = self.agent_sessions.active().mode;
+                self.agent_sessions.create_new_session(mode);
+                self.agent_sessions.active_mut().title = "Forked Thread".to_string();
+                self.agent_sessions.active_mut().messages = msgs;
+                self.toast(ToastKind::Info, "Thread Forked", "Created branched thread from reply");
+            }
+            if ai_actions.compact_thread {
+                let sess = self.agent_sessions.active_mut();
+                if sess.messages.len() > 4 {
+                    let keep_from = sess.messages.len() - 4;
+                    let compacted_count = keep_from;
+                    let tail = sess.messages.split_off(keep_from);
+                    sess.messages = vec![(
+                        "System".to_string(),
+                        format!("[Compacted {compacted_count} earlier messages to preserve context budget]"),
+                    )];
+                    sess.messages.extend(tail);
+                    self.cached_context_budget = None;
+                    self.toast(ToastKind::Success, "Compacted", format!("Compacted {compacted_count} older message(s)"));
+                }
+            }
             if ai_actions.regenerate_last {
                 let sess = self.agent_sessions.active_mut();
                 if sess.messages.last().is_some_and(|(r, _)| r != "User") {
