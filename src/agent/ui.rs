@@ -1,0 +1,1166 @@
+use crate::agent::client::{AiProvider, LlmConfig};
+use crate::agent::context::{ContextBudget, extract_active_mention_query, suggest_mentions};
+use crate::agent::session::{AgentMode, AgentSession, SessionStore};
+use crate::editor::CodeSymbol;
+use crate::harness_bridge::{HarnessSpecSummary, RoutingConfigSummary};
+use crate::theme::CobaltForgePalette;
+use crate::workspace::WorkspaceFile;
+use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
+
+#[derive(Default)]
+pub struct AiPanelActions {
+    pub dispatch: bool,
+    pub stop_agent: bool,
+    pub toggle_pause: bool,
+    pub new_thread: bool,
+    pub switch_thread_idx: Option<usize>,
+    pub rename_thread: Option<String>,
+    pub clear_thread: bool,
+    pub delete_thread: bool,
+    pub rollback_checkpoint: bool,
+    pub tool_approval: Option<(String, bool)>,
+    pub accept_patch_idx: Option<usize>,
+    pub reject_patch_idx: Option<usize>,
+    pub accept_all_patches: bool,
+    pub reject_all_patches: bool,
+    pub open_diff_review: bool,
+    pub selected_profile_changed: Option<String>,
+    pub send_last_ask_to_agent: bool,
+    pub copy_text: Option<String>,
+    pub insert_code_to_editor: Option<String>,
+    pub regenerate_last: bool,
+    pub edit_and_resend_idx: Option<usize>,
+    pub provider_changed: Option<AiProvider>,
+    pub model_changed: bool,
+    pub require_approval_changed: bool,
+    pub refresh_harness_specs: bool,
+    pub focus_harness_gate: bool,
+    pub open_file_rel: Option<String>,
+}
+
+pub struct AiPanelViewState<'a> {
+    pub p: CobaltForgePalette,
+    pub divider: egui::Color32,
+    pub store: &'a mut SessionStore,
+    pub prompt: &'a mut String,
+    pub attach_active_file: &'a mut bool,
+    pub attach_diagnostics: &'a mut bool,
+    pub attach_git_diff: &'a mut bool,
+    pub attach_org: &'a mut bool,
+    pub diags_count: usize,
+    pub git_changes_count: usize,
+    pub selected_org: &'a str,
+    pub budget: &'a ContextBudget,
+    pub busy: bool,
+    pub paused: bool,
+    pub routing_config: Option<&'a RoutingConfigSummary>,
+    pub selected_profile: &'a mut String,
+    pub files: &'a [WorkspaceFile],
+    pub active_symbols: &'a [CodeSymbol],
+    pub ai_config: &'a mut LlmConfig,
+    pub ai_require_approval: &'a mut bool,
+    pub selected_flow: &'a mut String,
+    pub harness_role: &'a mut String,
+    pub harness_resume_spec: &'a mut String,
+    pub harness_skip_tests: &'a mut bool,
+    pub harness_specs: &'a [HarnessSpecSummary],
+    pub pending_harness_gate_title: Option<&'a str>,
+    pub renaming_thread: &'a mut bool,
+    pub rename_draft: &'a mut String,
+    pub file_picker_open: &'a mut bool,
+    pub file_picker_query: &'a mut String,
+}
+
+pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPanelActions {
+    let mut actions = AiPanelActions::default();
+    let p = state.p;
+    let divider = state.divider;
+
+    // 1. Header: Title + Segmented Mode Switch + Thread Bar
+    egui::Frame::new()
+        .fill(p.surface)
+        .inner_margin(Margin::symmetric(12, 8))
+        .stroke(Stroke::NONE)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                crate::ui::icons::icon(ui, crate::ui::icons::UiIcon::Sparkles, 14.0, p.secondary);
+                ui.label(RichText::new("AGENT CHAT").color(p.on_surface).strong().size(11.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let session = state.store.active_mut();
+                    crate::ui_widgets::render_segmented_control(
+                        ui,
+                        &mut session.mode,
+                        &[
+                            (AgentMode::Ask, "Ask"),
+                            (AgentMode::Agent, "Agent"),
+                            (AgentMode::Harness, "Harness"),
+                        ],
+                        p,
+                    );
+                });
+            });
+            ui.add_space(4.0);
+
+            // Thread controls
+            ui.horizontal(|ui| {
+                if *state.renaming_thread {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(state.rename_draft)
+                            .desired_width(140.0)
+                            .hint_text("Thread title..."),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        actions.rename_thread = Some(state.rename_draft.clone());
+                        *state.renaming_thread = false;
+                    }
+                    if ui.small_button("Save").clicked() {
+                        actions.rename_thread = Some(state.rename_draft.clone());
+                        *state.renaming_thread = false;
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        *state.renaming_thread = false;
+                    }
+                } else {
+                    let active_title = state.store.active().title.clone();
+                    let current_idx = state.store.active_idx;
+                    egui::ComboBox::from_id_salt("ai_thread_selector")
+                        .selected_text(RichText::new(&active_title).color(p.on_surface).size(10.8))
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            for (idx, sess) in state.store.sessions.iter().enumerate() {
+                                if ui.selectable_label(idx == current_idx, &sess.title).clicked() {
+                                    actions.switch_thread_idx = Some(idx);
+                                }
+                            }
+                        });
+                    if crate::ui::components::icon_text_button(
+                        ui,
+                        crate::ui::icons::UiIcon::Plus,
+                        "New",
+                        false,
+                        p,
+                    )
+                    .on_hover_text("New thread")
+                    .clicked()
+                    {
+                        actions.new_thread = true;
+                    }
+                    if crate::ui::components::secondary_button(ui, "Rename", p)
+                        .on_hover_text("Rename current thread")
+                        .clicked()
+                    {
+                        *state.rename_draft = active_title;
+                        *state.renaming_thread = true;
+                    }
+                    if ui.small_button("Clear").on_hover_text("Clear messages in thread").clicked() {
+                        actions.clear_thread = true;
+                    }
+                    if state.store.sessions.len() > 1
+                        && ui.small_button("Del").on_hover_text("Delete current thread").clicked()
+                    {
+                        actions.delete_thread = true;
+                    }
+                    if !state.store.active().checkpoints.is_empty()
+                        && ui
+                            .small_button("↺ Rollback")
+                            .on_hover_text("Revert last applied agent checkpoint")
+                            .clicked()
+                    {
+                        actions.rollback_checkpoint = true;
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            // Inline Provider / Model / Approval bar
+            ui.horizontal(|ui| {
+                let prev_prov = state.ai_config.provider;
+                egui::ComboBox::from_id_salt("agent_chat_provider")
+                    .selected_text(RichText::new(state.ai_config.provider.label()).color(p.accent_cyan).size(10.0))
+                    .width(110.0)
+                    .show_ui(ui, |ui| {
+                        for prov in AiProvider::all() {
+                            ui.selectable_value(&mut state.ai_config.provider, prov, prov.label());
+                        }
+                    });
+                if state.ai_config.provider != prev_prov {
+                    actions.provider_changed = Some(state.ai_config.provider);
+                }
+
+                let model_resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.ai_config.model)
+                        .desired_width(115.0)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("model"),
+                );
+                if model_resp.changed() {
+                    actions.model_changed = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lbl = if *state.ai_require_approval { "Ask Edits" } else { "Auto-Apply" };
+                    let active = !*state.ai_require_approval;
+                    let btn = egui::Button::new(
+                        RichText::new(lbl)
+                            .color(if active { p.accent_cyan } else { p.on_surface_variant })
+                            .size(10.0)
+                            .strong(),
+                    )
+                    .fill(if active { p.surface_highest } else { p.surface_high })
+                    .stroke(Stroke::new(0.75_f32, if active { p.accent_cyan } else { p.outline_variant }))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui
+                        .add(btn)
+                        .on_hover_text("Toggle whether Agent edits require manual approval")
+                        .clicked()
+                    {
+                        *state.ai_require_approval = !*state.ai_require_approval;
+                        actions.require_approval_changed = true;
+                    }
+                });
+            });
+
+            // Integrated Bille's Agent Harness Launch Bar
+            if state.store.active().mode == AgentMode::Harness {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(p.surface_low)
+                    .stroke(Stroke::new(1.0_f32, p.secondary.gamma_multiply(0.35)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("BILLE'S AGENT HARNESS").color(p.secondary).strong().size(10.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if !state.busy
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("▶ Start Harness")
+                                                    .color(p.on_secondary_container)
+                                                    .strong()
+                                                    .size(10.0),
+                                            )
+                                            .fill(p.secondary_container)
+                                            .corner_radius(CornerRadius::same(4)),
+                                        )
+                                        .on_hover_text("Launch Bille's Agent Harness directly with current prompt/spec")
+                                        .clicked()
+                                {
+                                    actions.dispatch = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            egui::ComboBox::from_id_salt("harness_flow_combo")
+                                .selected_text(format!("Flow: {}", state.selected_flow))
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    for flow in ["SDD", "System Design", "Build on the Go"] {
+                                        ui.selectable_value(state.selected_flow, flow.to_string(), flow);
+                                    }
+                                });
+
+                            egui::ComboBox::from_id_salt("harness_role_combo")
+                                .selected_text(format!("Role: {}", state.harness_role))
+                                .width(105.0)
+                                .show_ui(ui, |ui| {
+                                    for role in ["auto", "planner", "architect", "developer", "tester", "reviewer"] {
+                                        ui.selectable_value(state.harness_role, role.to_string(), role);
+                                    }
+                                });
+
+                            ui.checkbox(state.harness_skip_tests, "Skip Tests");
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            let resume_lbl = if state.harness_resume_spec.is_empty() {
+                                "Resume Spec: None (New Run)".to_string()
+                            } else {
+                                format!("Resume: {}", state.harness_resume_spec)
+                            };
+                            egui::ComboBox::from_id_salt("harness_resume_spec")
+                                .selected_text(RichText::new(resume_lbl).size(9.8))
+                                .width(205.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        state.harness_resume_spec,
+                                        String::new(),
+                                        "None (New Run)",
+                                    );
+                                    for spec in state.harness_specs {
+                                        ui.selectable_value(
+                                            state.harness_resume_spec,
+                                            spec.id.clone(),
+                                            format!("{} [{}] — {}", spec.id, spec.status, spec.title),
+                                        );
+                                    }
+                                });
+                            if ui
+                                .small_button("↻")
+                                .on_hover_text("Refresh saved specs from Bille's Agent Harness")
+                                .clicked()
+                            {
+                                actions.refresh_harness_specs = true;
+                            }
+                        });
+                    });
+            }
+
+            // Pending Harness Gate inline banner
+            if let Some(gate_title) = state.pending_harness_gate_title {
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(p.surface_high)
+                    .stroke(Stroke::new(1.0_f32, p.warning))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("⚠ Gate Waiting: {gate_title}"))
+                                    .color(p.warning)
+                                    .strong()
+                                    .size(10.0),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Open Gate").clicked() {
+                                    actions.focus_harness_gate = true;
+                                }
+                            });
+                        });
+                    });
+            }
+        });
+
+    // 2. Bottom Docked Composer: Slash Commands, @-mentions, File Picker, Context Chips, Input, Token Budget
+    egui::TopBottomPanel::bottom("agent_composer_dock")
+        .resizable(false)
+        .frame(
+            egui::Frame::new()
+                .fill(p.surface_low)
+                .inner_margin(Margin::same(12))
+                .stroke(Stroke::new(1.0_f32, divider)),
+        )
+        .show_inside(ui, |ui| {
+            let mut popup_active = false;
+
+            // Slash command autocomplete popup
+            let slash_candidates = match_slash_commands(state.prompt);
+            if !slash_candidates.is_empty() {
+                popup_active = true;
+                egui::Frame::new()
+                    .fill(p.surface_high)
+                    .stroke(Stroke::new(1.0_f32, p.accent_cyan.gamma_multiply(0.45)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("SLASH COMMANDS (/)").color(p.accent_cyan).strong().size(9.5));
+                        for (cmd, desc) in slash_candidates {
+                            ui.horizontal(|ui| {
+                                if ui.small_button(cmd).clicked() {
+                                    apply_slash_command(cmd, state.prompt, state.store.active_mut(), &mut actions);
+                                }
+                                ui.label(RichText::new(desc).color(p.on_surface_variant).size(9.5));
+                            });
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+
+            // @-mention autocomplete popup
+            if let Some((at_byte, query)) = extract_active_mention_query(state.prompt) {
+                let candidates = suggest_mentions(&query, state.files, state.active_symbols);
+                if !candidates.is_empty() {
+                    popup_active = true;
+                    egui::Frame::new()
+                        .fill(p.surface_high)
+                        .stroke(Stroke::new(1.0_f32, p.secondary.gamma_multiply(0.45)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("MENTION CONTEXT (@)").color(p.secondary).strong().size(9.5));
+                            for cand in candidates.into_iter().take(6) {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button(format!("{}  {}", cand.insert_text, cand.label))
+                                        .clicked()
+                                    {
+                                        state.prompt.replace_range(at_byte.., &format!("{} ", cand.insert_text));
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(RichText::new(cand.category).color(p.on_surface_variant).size(9.5));
+                                    });
+                                });
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+
+            // Workspace File Picker popup
+            if *state.file_picker_open {
+                egui::Frame::new()
+                    .fill(p.surface_high)
+                    .stroke(Stroke::new(1.0_f32, p.primary.gamma_multiply(0.45)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(state.file_picker_query)
+                                    .desired_width(180.0)
+                                    .hint_text("Filter workspace files..."),
+                            );
+                            if ui.small_button("Close").clicked() {
+                                *state.file_picker_open = false;
+                            }
+                        });
+                        let q = state.file_picker_query.trim().to_lowercase();
+                        let attached = &mut state.store.active_mut().attached_files;
+                        let mut shown = 0usize;
+                        for f in state.files {
+                            if !q.is_empty() && !f.rel_path.to_lowercase().contains(&q) {
+                                continue;
+                            }
+                            if attached.contains(&f.rel_path) {
+                                continue;
+                            }
+                            if ui.small_button(format!("+ {}", f.rel_path)).clicked() {
+                                attached.push(f.rel_path.clone());
+                                *state.file_picker_open = false;
+                                break;
+                            }
+                            shown += 1;
+                            if shown >= 6 {
+                                break;
+                            }
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+
+            // Context Chips + Attached Files
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("+ File").on_hover_text("Attach a workspace file").clicked() {
+                    *state.file_picker_open = !*state.file_picker_open;
+                }
+                let org_lbl = if state.selected_org.is_empty() {
+                    "Org".to_string()
+                } else {
+                    format!("Org: {}", state.selected_org)
+                };
+                for (flag, label, active_col) in [
+                    (state.attach_active_file, "Active File".to_string(), p.primary),
+                    (
+                        state.attach_diagnostics,
+                        if state.diags_count > 0 {
+                            format!("Diagnostics ({})", state.diags_count)
+                        } else {
+                            "Diagnostics".to_string()
+                        },
+                        p.warning,
+                    ),
+                    (
+                        state.attach_git_diff,
+                        if state.git_changes_count > 0 {
+                            format!("Git ({})", state.git_changes_count)
+                        } else {
+                            "Git".to_string()
+                        },
+                        p.secondary,
+                    ),
+                    (state.attach_org, org_lbl, p.accent_cyan),
+                ] {
+                    let chip_txt = if *flag {
+                        format!("{label} ×")
+                    } else {
+                        format!("+ {label}")
+                    };
+                    let stroke_col = if *flag {
+                        active_col.gamma_multiply(0.45)
+                    } else {
+                        divider
+                    };
+                    let txt_col = if *flag { active_col } else { p.on_surface_variant };
+                    let resp = egui::Frame::new()
+                        .fill(if *flag { p.surface_high } else { p.surface_container })
+                        .stroke(Stroke::new(1.0_f32, stroke_col))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(chip_txt).color(txt_col).size(9.8).strong());
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        *flag = !*flag;
+                    }
+                }
+            });
+
+            // Explicitly attached files
+            let attached_files = &mut state.store.active_mut().attached_files;
+            if !attached_files.is_empty() {
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    let mut remove_idx: Option<usize> = None;
+                    for (idx, rel) in attached_files.iter().enumerate() {
+                        if ui
+                            .small_button(format!("📎 {rel} ×"))
+                            .on_hover_text("Click to detach")
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    }
+                    if let Some(idx) = remove_idx {
+                        attached_files.remove(idx);
+                    }
+                });
+            }
+
+            ui.add_space(6.0);
+            let mode = state.store.active().mode;
+            let enter_send = ui.input(|i| {
+                let enter = i.key_pressed(egui::Key::Enter);
+                let shift = i.modifiers.shift;
+                let ctrl = i.modifiers.ctrl || i.modifiers.mac_cmd;
+                (enter && !shift && !popup_active) || (enter && ctrl)
+            });
+
+            let composer_id = ui.make_persistent_id("ai_floating_composer_focused");
+            let was_focused = ui.ctx().data(|d| d.get_temp::<bool>(composer_id).unwrap_or(false));
+            let rim_col = if was_focused { p.primary } else { p.outline_variant };
+            let mut composer_focused = false;
+            egui::Frame::new()
+                .fill(p.surface_lowest)
+                .stroke(Stroke::new(if was_focused { 1.2_f32 } else { 0.75_f32 }, rim_col))
+                .corner_radius(CornerRadius::same(crate::theme::ForgeDesignTokens::RADIUS_LG))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    let te = ui.add(
+                        egui::TextEdit::multiline(state.prompt)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .frame(false)
+                            .hint_text(match mode {
+                                AgentMode::Ask => "Ask Agent Chat (Enter to send, Shift+Enter newline, / for commands)...",
+                                AgentMode::Agent => "Instruct Agent (Enter to send, @file, /harness)...",
+                                AgentMode::Harness => "Describe feature for Bille's Agent Harness (or pick Resume Spec)...",
+                            }),
+                    );
+                    composer_focused = te.has_focus();
+                    ui.ctx().data_mut(|d| d.insert_temp(composer_id, composer_focused));
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let sess_tok = state.store.active().total_tokens as usize;
+                        let total_tok = sess_tok.max(state.budget.total_tokens());
+                        let tok_display = format!(
+                            "{:.1}k / {}k tok",
+                            total_tok as f64 / 1000.0,
+                            state.budget.max_tokens / 1000
+                        );
+                        ui.monospace(RichText::new(tok_display).color(p.on_surface_variant).size(10.0))
+                            .on_hover_text(format!(
+                                "Rules: {} | Files: {} | Diags: {} | Git/Org: {} | History: {}",
+                                state.budget.rules_tokens,
+                                state.budget.files_tokens,
+                                state.budget.diagnostics_tokens,
+                                state.budget.git_tokens,
+                                state.budget.history_tokens
+                            ));
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if state.busy {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("■ Stop").color(p.on_primary).strong().size(11.0))
+                                            .fill(p.error)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(crate::theme::ForgeDesignTokens::RADIUS_MD)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.stop_agent = true;
+                                }
+                            } else {
+                                let btn_lbl = match mode {
+                                    AgentMode::Ask => "Send",
+                                    AgentMode::Agent => "→ Run Agent",
+                                    AgentMode::Harness => "▶ Start Harness",
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(btn_lbl).color(p.on_secondary_container).strong().size(11.0),
+                                )
+                                .fill(p.secondary_container)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(crate::theme::ForgeDesignTokens::RADIUS_MD));
+                                if ui.add(btn).clicked()
+                                    && !handle_instant_slash_command(state.prompt, state.store.active_mut(), &mut actions)
+                                {
+                                    actions.dispatch = true;
+                                }
+                            }
+                        });
+                    });
+                });
+
+            if composer_focused && enter_send && !state.busy {
+                // Trim trailing newline added by Enter key press
+                while state.prompt.ends_with('\n') || state.prompt.ends_with('\r') {
+                    state.prompt.pop();
+                }
+                if !handle_instant_slash_command(state.prompt, state.store.active_mut(), &mut actions) {
+                    actions.dispatch = true;
+                }
+            }
+        });
+
+    // 3. Main Scrollable Body
+    egui::Frame::new()
+        .fill(p.surface_container)
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("agent_roles_scroll")
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    let session = state.store.active_mut();
+                    render_session_body(
+                        ui,
+                        p,
+                        divider,
+                        session,
+                        state.prompt,
+                        state.paused,
+                        state.busy,
+                        state.routing_config,
+                        state.selected_profile,
+                        &mut actions,
+                    );
+                });
+        });
+
+    actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_session_body(
+    ui: &mut egui::Ui,
+    p: CobaltForgePalette,
+    divider: egui::Color32,
+    session: &mut AgentSession,
+    prompt_buf: &mut String,
+    paused: bool,
+    busy: bool,
+    _routing_config: Option<&RoutingConfigSummary>,
+    _selected_profile: &mut String,
+    actions: &mut AiPanelActions,
+) {
+    // 0. Starter Prompts when thread only has welcome message
+    if session.messages.len() <= 1 && session.timeline.is_empty() && !busy {
+        egui::Frame::new()
+            .fill(p.surface_low)
+            .stroke(Stroke::new(1.0_f32, divider))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(RichText::new("QUICK ACTIONS").color(p.secondary).strong().size(10.0));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (label, text, target_mode) in [
+                        ("Explain Active File", "Explain what the active file does and highlight any risks.", AgentMode::Ask),
+                        ("Fix Diagnostics", "Inspect active diagnostics and propose minimal fixes.", AgentMode::Agent),
+                        ("Write Apex Test", "Create or improve Apex unit tests for the active class.", AgentMode::Agent),
+                        ("Start Bille's Agent Harness", "Implement the requested Salesforce/IDE feature using SDD.", AgentMode::Harness),
+                    ] {
+                        if ui.small_button(label).clicked() {
+                            session.mode = target_mode;
+                            *prompt_buf = text.to_string();
+                            if target_mode != AgentMode::Harness {
+                                actions.dispatch = true;
+                            }
+                        }
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    // 1. Timeline
+    if !session.timeline.is_empty() {
+        egui::Frame::new()
+            .fill(p.surface_low)
+            .stroke(Stroke::new(1.0_f32, divider))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("TASK: {}", session.title)).color(p.secondary).strong().size(10.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let lbl = if paused { "Resume" } else { "Pause" };
+                        if ui.small_button(lbl).clicked() {
+                            actions.toggle_pause = true;
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                for (step_name, status) in &session.timeline {
+                    let (sym, col) = match status.as_str() {
+                        "done" => ("✓", p.success),
+                        "running" => (if paused { "❚❚" } else { "●" }, p.secondary),
+                        "failed" => ("✗", p.error),
+                        _ => ("○", p.on_surface_variant),
+                    };
+                    ui.monospace(RichText::new(format!("{sym} {step_name}")).color(col).size(10.2));
+                }
+            });
+        ui.add_space(6.0);
+    }
+
+    // 1b. Live Bille's Agent Harness Cycle & Package Cards
+    if session.harness_cycle.is_some() || !session.harness_packages.is_empty() {
+        egui::Frame::new()
+            .fill(p.surface_low)
+            .stroke(Stroke::new(1.0_f32, p.accent_cyan.gamma_multiply(0.35)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("HARNESS EXECUTION").color(p.accent_cyan).strong().size(10.2));
+                    if let Some((cycle, max_cycles)) = session.harness_cycle {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.monospace(
+                                RichText::new(format!("Cycle {cycle}/{max_cycles}"))
+                                    .color(p.secondary)
+                                    .size(10.0),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                for pkg in &session.harness_packages {
+                    let (badge, col) = match pkg.status.as_str() {
+                        "passed" => ("PASS", p.success),
+                        "failed" => ("FAIL", p.error),
+                        "running" => ("RUN", p.secondary),
+                        _ => ("WAIT", p.on_surface_variant),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.monospace(RichText::new(format!("[{badge}]")).color(col).strong().size(9.8));
+                        ui.label(
+                            RichText::new(format!("{} ({})", pkg.title, pkg.kind))
+                                .color(p.on_surface)
+                                .size(10.2),
+                        );
+                    });
+                    if let Some(err) = &pkg.error_summary
+                        && !err.trim().is_empty() {
+                            ui.monospace(RichText::new(format!("  ↳ {err}")).color(p.error).size(9.5));
+                        }
+                }
+            });
+        ui.add_space(6.0);
+    }
+
+    // 2. Pending Tool Execution Approval
+    if let Some(pending) = &session.pending_tool_approval {
+        egui::Frame::new()
+            .fill(p.surface_high)
+            .stroke(Stroke::new(1.0_f32, p.warning))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.label(RichText::new("TOOL APPROVAL REQUIRED").color(p.warning).strong().size(10.0));
+                ui.monospace(RichText::new(format!("{}({})", pending.tool_name, pending.args_summary)).color(p.on_surface).size(10.2));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Approve Command").color(p.on_primary).strong()).fill(p.success))
+                        .clicked()
+                    {
+                        actions.tool_approval = Some((pending.call_id.clone(), true));
+                    }
+                    if ui.button("Deny").clicked() {
+                        actions.tool_approval = Some((pending.call_id.clone(), false));
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    // 3. Multi-File Diff Review & Approval Gate
+    if let Some(cs) = &mut session.pending_changeset {
+        egui::Frame::new()
+            .fill(p.surface_high)
+            .stroke(Stroke::new(1.0_f32, p.warning))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("PROPOSED CHANGES ({} file(s))", cs.patches.len())).color(p.warning).strong().size(10.2));
+                    if let Some(cmd) = &cs.verify_command {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.monospace(RichText::new(cmd).color(p.on_surface_variant).size(9.5));
+                        });
+                    }
+                });
+                ui.label(RichText::new(&cs.title).color(p.on_surface).strong().size(11.0));
+                ui.add_space(4.0);
+
+                for (idx, patch) in cs.patches.iter().enumerate() {
+                    let expanded = cs.expanded_files.contains(&patch.file_path) || cs.patches.len() == 1;
+                    egui::Frame::new()
+                        .fill(p.surface_lowest)
+                        .stroke(Stroke::new(1.0_f32, divider))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let arrow = if expanded { "▾" } else { "▸" };
+                                if ui.small_button(format!("{arrow} {}", patch.file_path)).clicked() {
+                                    if cs.expanded_files.contains(&patch.file_path) {
+                                        cs.expanded_files.remove(&patch.file_path);
+                                    } else {
+                                        cs.expanded_files.insert(patch.file_path.clone());
+                                    }
+                                }
+                                if ui.small_button("Open").on_hover_text("Open file in editor").clicked() {
+                                    actions.open_file_rel = Some(patch.file_path.clone());
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    match patch.accepted {
+                                        Some(true) => {
+                                            ui.label(RichText::new("Applied").color(p.success).size(10.0));
+                                        }
+                                        Some(false) => {
+                                            ui.label(RichText::new("Rejected").color(p.error).size(10.0));
+                                        }
+                                        None => {
+                                            if ui.small_button("Reject").clicked() {
+                                                actions.reject_patch_idx = Some(idx);
+                                            }
+                                            if ui.small_button("Accept").clicked() {
+                                                actions.accept_patch_idx = Some(idx);
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                            if expanded {
+                                for line in patch.unified_diff.lines().take(18) {
+                                    let col = if line.starts_with('+') && !line.starts_with("+++") {
+                                        p.success
+                                    } else if line.starts_with('-') && !line.starts_with("---") {
+                                        p.error
+                                    } else {
+                                        p.on_surface_variant
+                                    };
+                                    ui.monospace(RichText::new(line).color(col).size(9.8));
+                                }
+                            }
+                        });
+                    ui.add_space(3.0);
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("✓ Accept All & Verify").color(p.on_primary).strong()).fill(p.success))
+                        .clicked()
+                    {
+                        actions.accept_all_patches = true;
+                    }
+                    if ui.button("Reject All").clicked() {
+                        actions.reject_all_patches = true;
+                    }
+                    if ui.button("🔍 Full Diff Review").clicked() {
+                        actions.open_diff_review = true;
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    // 4. Tool Activity Feed (collapsible compact log)
+    if !session.tool_activities.is_empty() {
+        egui::CollapsingHeader::new(
+            RichText::new(format!("Tool Calls ({})", session.tool_activities.len()))
+                .color(p.on_surface_variant)
+                .size(10.2),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            for t in session.tool_activities.iter().rev().take(12) {
+                let col = match t.status.as_str() {
+                    "ok" => p.success,
+                    "err" => p.error,
+                    _ => p.secondary,
+                };
+                ui.monospace(RichText::new(format!("• {} [{}]: {}", t.tool_name, t.status, t.args_summary)).color(col).size(9.8));
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    // 5. Conversation Messages + Streaming Buffer
+    let msg_count = session.messages.len();
+    for (idx, (role, text)) in session.messages.iter().enumerate() {
+        let is_user = role == "User";
+        egui::Frame::new()
+            .fill(if is_user { p.surface_high } else { p.surface_low })
+            .stroke(Stroke::new(1.0_f32, divider))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(role)
+                            .color(if is_user { p.primary } else { p.secondary })
+                            .strong()
+                            .size(10.5),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Copy").on_hover_text("Copy message").clicked() {
+                            actions.copy_text = Some(text.clone());
+                        }
+                        if is_user && !busy {
+                            if ui.small_button("Edit").on_hover_text("Edit & resend").clicked() {
+                                actions.edit_and_resend_idx = Some(idx);
+                            }
+                        } else if !is_user && idx + 1 == msg_count && idx > 0 && !busy
+                            && ui.small_button("Retry").on_hover_text("Regenerate response").clicked() {
+                                actions.regenerate_last = true;
+                            }
+                    });
+                });
+                ui.add_space(2.0);
+                render_markdown_message(ui, p, divider, text, actions);
+            });
+        ui.add_space(6.0);
+    }
+
+    if !session.streaming_buffer.trim().is_empty() {
+        egui::Frame::new()
+            .fill(p.surface_low)
+            .stroke(Stroke::new(1.0_f32, p.secondary.gamma_multiply(0.45)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Agent Chat (streaming)").color(p.secondary).strong().size(10.5));
+                ui.add_space(2.0);
+                render_markdown_message(ui, p, divider, &session.streaming_buffer, actions);
+            });
+        ui.add_space(6.0);
+    }
+
+    if session.mode == AgentMode::Ask && ui.small_button("Send Last Question to Agent Mode").clicked() {
+        actions.send_last_ask_to_agent = true;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MessageSegment<'a> {
+    Text(&'a str),
+    Code { lang: &'a str, code: &'a str },
+}
+
+pub fn split_markdown_segments(input: &str) -> Vec<MessageSegment<'_>> {
+    let mut out = Vec::new();
+    let mut rest = input;
+    while let Some(start) = rest.find("```") {
+        let before = &rest[..start];
+        if !before.trim().is_empty() {
+            out.push(MessageSegment::Text(before));
+        }
+        let after_fence = &rest[start + 3..];
+        let (lang, body_start) = match after_fence.find('\n') {
+            Some(nl) => (after_fence[..nl].trim(), &after_fence[nl + 1..]),
+            None => ("", after_fence),
+        };
+        if let Some(end) = body_start.find("```") {
+            let code = body_start[..end].trim_end_matches(['\r', '\n']);
+            out.push(MessageSegment::Code { lang, code });
+            rest = &body_start[end + 3..];
+        } else {
+            out.push(MessageSegment::Code {
+                lang,
+                code: body_start.trim_end_matches(['\r', '\n']),
+            });
+            rest = "";
+            break;
+        }
+    }
+    if !rest.trim().is_empty() {
+        out.push(MessageSegment::Text(rest));
+    }
+    out
+}
+
+fn render_markdown_message(
+    ui: &mut egui::Ui,
+    p: CobaltForgePalette,
+    divider: egui::Color32,
+    text: &str,
+    actions: &mut AiPanelActions,
+) {
+    let segments = split_markdown_segments(text);
+    if segments.is_empty() {
+        ui.label(RichText::new(text).color(p.on_surface).size(11.0));
+        return;
+    }
+    for seg in segments {
+        match seg {
+            MessageSegment::Text(t) => {
+                for line in t.lines() {
+                    let trimmed = line.trim_start();
+                    if let Some(h) = trimmed.strip_prefix("### ") {
+                        ui.label(RichText::new(h).color(p.secondary).strong().size(11.2));
+                    } else if let Some(h) = trimmed.strip_prefix("## ") {
+                        ui.label(RichText::new(h).color(p.secondary).strong().size(11.8));
+                    } else if let Some(h) = trimmed.strip_prefix("# ") {
+                        ui.label(RichText::new(h).color(p.primary).strong().size(12.2));
+                    } else {
+                        ui.label(RichText::new(line).color(p.on_surface).size(10.8));
+                    }
+                }
+            }
+            MessageSegment::Code { lang, code } => {
+                ui.add_space(3.0);
+                egui::Frame::new()
+                    .fill(p.surface_lowest)
+                    .stroke(Stroke::new(1.0_f32, divider))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let lang_lbl = if lang.is_empty() { "code" } else { lang };
+                            ui.monospace(RichText::new(lang_lbl).color(p.accent_cyan).size(9.5));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Insert").on_hover_text("Insert at cursor in active editor").clicked() {
+                                    actions.insert_code_to_editor = Some(code.to_string());
+                                }
+                                if ui.small_button("Copy").on_hover_text("Copy code block").clicked() {
+                                    actions.copy_text = Some(code.to_string());
+                                }
+                            });
+                        });
+                        ui.add_space(2.0);
+                        ui.monospace(RichText::new(code).color(p.on_surface).size(10.2));
+                    });
+                ui.add_space(3.0);
+            }
+        }
+    }
+}
+
+const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/harness", "Switch to Bille's Agent Harness mode"),
+    ("/sdd", "Switch to Harness mode with SDD flow"),
+    ("/fix", "Switch to Agent mode & fix diagnostics"),
+    ("/explain", "Switch to Ask mode & explain active file"),
+    ("/review", "Switch to Ask mode & review code / diff"),
+    ("/refactor", "Switch to Agent mode & refactor active file"),
+    ("/test", "Switch to Agent mode & write tests"),
+    ("/clear", "Clear messages in current thread"),
+    ("/new", "Start a new chat thread"),
+];
+
+pub fn match_slash_commands(prompt: &str) -> Vec<(&'static str, &'static str)> {
+    let trimmed = prompt.trim_start();
+    if !trimmed.starts_with('/') || trimmed.contains(' ') || trimmed.contains('\n') {
+        return Vec::new();
+    }
+    let lower = trimmed.to_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|(cmd, _)| cmd.starts_with(&lower))
+        .collect()
+}
+
+fn apply_slash_command(
+    cmd: &str,
+    prompt: &mut String,
+    session: &mut AgentSession,
+    actions: &mut AiPanelActions,
+) {
+    match cmd {
+        "/harness" | "/sdd" => {
+            session.mode = AgentMode::Harness;
+            prompt.clear();
+        }
+        "/fix" => {
+            session.mode = AgentMode::Agent;
+            *prompt = "Inspect active diagnostics and fix the issues.".to_string();
+        }
+        "/explain" => {
+            session.mode = AgentMode::Ask;
+            *prompt = "Explain how the active file works, its key symbols, and any edge cases.".to_string();
+        }
+        "/review" => {
+            session.mode = AgentMode::Ask;
+            *prompt = "Review the active file and git diff for bugs, security risks, and performance issues.".to_string();
+        }
+        "/refactor" => {
+            session.mode = AgentMode::Agent;
+            *prompt = "Refactor the active file to improve clarity, modularity, and error handling without changing behavior.".to_string();
+        }
+        "/test" => {
+            session.mode = AgentMode::Agent;
+            *prompt = "Write or update unit tests for the active file.".to_string();
+        }
+        "/clear" => {
+            prompt.clear();
+            actions.clear_thread = true;
+        }
+        "/new" => {
+            prompt.clear();
+            actions.new_thread = true;
+        }
+        _ => {}
+    }
+}
+
+fn handle_instant_slash_command(
+    prompt: &mut String,
+    session: &mut AgentSession,
+    actions: &mut AiPanelActions,
+) -> bool {
+    let trimmed = prompt.trim().to_string();
+    if SLASH_COMMANDS.iter().any(|(c, _)| *c == trimmed) {
+        apply_slash_command(&trimmed, prompt, session, actions);
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_markdown_code_blocks() {
+        let md = "Here is Apex:\n```apex\nSystem.debug('hi');\n```\nDone.";
+        let segs = split_markdown_segments(md);
+        assert_eq!(segs.len(), 3);
+        assert_eq!(
+            segs[1],
+            MessageSegment::Code {
+                lang: "apex",
+                code: "System.debug('hi');"
+            }
+        );
+    }
+
+    #[test]
+    fn matches_slash_commands() {
+        let matches = match_slash_commands("/ha");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].0, "/harness");
+        assert!(match_slash_commands("hello /ha").is_empty());
+    }
+}

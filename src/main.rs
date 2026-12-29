@@ -1,13 +1,27 @@
+mod agent;
 mod apex_syntax;
 mod app;
+mod code_index;
+mod deploy_workflow;
 mod editor;
 mod harness_bridge;
 mod lsp_dap;
+mod platform;
+mod project_templates;
 mod search;
+mod sf_api;
+mod sf_debug_center;
+mod sf_deploy_list;
 mod sf_devtools;
+mod sf_explorers;
+mod sf_lwc_apex;
+mod sf_perm_builder;
 mod terminal;
 mod test_suite;
 mod theme;
+mod ui;
+mod ui_widgets;
+mod updater;
 mod workspace;
 
 use app::SfAgentIdeApp;
@@ -31,16 +45,38 @@ fn main() -> eframe::Result<()> {
         })
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1480.0, 920.0])
+        .with_min_inner_size([960.0, 620.0])
+        .with_title("Bille's IDE — Precision Futurism Salesforce & Polyglot Studio");
+
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/billes-ide-256.png")) {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
+        ..Default::default()
+    };
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
+        setup.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
+    }
+
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_title("Bille's IDE"),
+        viewport,
+        renderer: eframe::Renderer::Wgpu,
+        vsync: false,
+        wgpu_options,
         ..Default::default()
     };
 
     eframe::run_native(
         "Bille's IDE",
         options,
-        Box::new(move |_cc| Ok(Box::new(SfAgentIdeApp::new(workspace_root)))),
+        Box::new(move |cc| {
+            theme::configure_fonts(&cc.egui_ctx);
+            theme::apply_theme_visuals_with_motion(&cc.egui_ctx, theme::IdeThemePreset::default(), false);
+            Ok(Box::new(SfAgentIdeApp::new(workspace_root)))
+        }),
     )
 }

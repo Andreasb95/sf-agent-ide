@@ -89,11 +89,10 @@ pub fn discover_workspace_tests(root: &Path, files: &[WorkspaceFile]) -> Vec<Tes
         let abs = root.join(&file.rel_path);
         let lower = file.rel_path.to_lowercase();
         if lower.ends_with(".cls") {
-            if let Ok(content) = fs::read_to_string(&abs) {
-                if let Some(group) = parse_apex_test_file(&file.rel_path, &content) {
+            if let Ok(content) = fs::read_to_string(&abs)
+                && let Some(group) = parse_apex_test_file(&file.rel_path, &content) {
                     suites.push(group);
                 }
-            }
         } else if lower.ends_with(".test.js")
             || lower.ends_with(".test.ts")
             || lower.ends_with(".spec.js")
@@ -109,15 +108,13 @@ pub fn discover_workspace_tests(root: &Path, files: &[WorkspaceFile]) -> Vec<Tes
                     suites.push(group);
                 }
             }
-        } else if lower.ends_with(".rs") {
-            if let Ok(content) = fs::read_to_string(&abs) {
-                if let Some(group) = parse_rust_test_file(&file.rel_path, &content) {
+        } else if lower.ends_with(".rs")
+            && let Ok(content) = fs::read_to_string(&abs)
+                && let Some(group) = parse_rust_test_file(&file.rel_path, &content) {
                     suites.push(group);
                 }
-            }
-        }
     }
-    suites.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    suites.sort_by_key(|a| a.name.to_lowercase());
     suites
 }
 
@@ -140,8 +137,8 @@ pub fn parse_apex_test_file(rel_path: &str, content: &str) -> Option<TestSuiteGr
         if lower.contains("@istest") {
             pending_istest = true;
             // Handle inline `@isTest static void foo()`
-            if lower.contains("void ") {
-                if let Some(method) = extract_apex_method_name(trimmed) {
+            if lower.contains("void ")
+                && let Some(method) = extract_apex_method_name(trimmed) {
                     tests.push(make_node(
                         format!("{class_name}.{method}"),
                         method,
@@ -152,7 +149,6 @@ pub fn parse_apex_test_file(rel_path: &str, content: &str) -> Option<TestSuiteGr
                     ));
                     pending_istest = false;
                 }
-            }
             continue;
         }
         if (pending_istest || lower.contains("testmethod")) && lower.contains("void ") && !lower.contains("class ") {
