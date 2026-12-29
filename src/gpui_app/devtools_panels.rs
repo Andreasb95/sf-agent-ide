@@ -23,16 +23,24 @@ use crate::harness_bridge::{
     BridgeEvent, SoqlResultData, spawn_git_command, spawn_sf_describe_sobject,
     spawn_sf_soql_query_with_api,
 };
+use crate::sf_api::sf_api;
+use crate::sf_explorers::{
+    ApiEndpointItem, PlatformEventFieldInfo, PlatformEventInfo, build_standard_endpoints,
+    describe_platform_event_full, discover_custom_rest_endpoints_full, discover_platform_events_full,
+    publish_platform_event,
+};
 use crate::sf_schema_cache::OrgSchemaCache;
 use crate::workspace::GitSummary;
 
-use super::theme::{cobalt, success_col, teal, warning_col};
+use super::theme::{cobalt, danger_col, success_col, teal, warning_col};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SfToolTab {
     Soql,
     AnonApex,
     Describe,
+    RestExplorer,
+    PlatformEvents,
 }
 
 pub struct SfDevToolsPanel {
@@ -47,6 +55,16 @@ pub struct SfDevToolsPanel {
     pub describe_input: Entity<InputState>,
     pub schema_cache: OrgSchemaCache,
     pub status_msg: String,
+    pub rest_method: String,
+    pub rest_path_input: Entity<InputState>,
+    pub rest_body_editor: Entity<EditorState>,
+    pub rest_response: String,
+    pub rest_endpoints: Vec<ApiEndpointItem>,
+    pub pe_events: Vec<PlatformEventInfo>,
+    pub pe_selected: String,
+    pub pe_fields: Vec<PlatformEventFieldInfo>,
+    pub pe_payload_editor: Entity<EditorState>,
+    pub pe_output: String,
     focus_handle: FocusHandle,
 }
 
@@ -75,6 +93,30 @@ impl SfDevToolsPanel {
                 .placeholder("SObject API name (e.g. Account)")
                 .default_value("Account")
         });
+        let rest_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("REST path (e.g. limits, sobjects/Account/describe)")
+                .default_value("limits")
+        });
+        let rest_body_editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .line_number(true)
+                .default_value("{\n  \"Name\": \"Bille Demo\"\n}")
+        });
+        let pe_payload_editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .line_number(true)
+                .default_value("{\n}")
+        });
+        let mut rest_endpoints: Vec<ApiEndpointItem> = build_standard_endpoints("v61.0", "Account", &[], &[])
+            .into_iter()
+            .flat_map(|(_, items)| items)
+            .collect();
+        rest_endpoints.extend(discover_custom_rest_endpoints_full(&workspace_root, ""));
+        let pe_events = discover_platform_events_full(&workspace_root, "");
+        let pe_selected = pe_events.first().map(|e| e.name.clone()).unwrap_or_default();
         let schema_cache = if selected_org.is_empty() {
             OrgSchemaCache::default()
         } else {
@@ -92,6 +134,16 @@ impl SfDevToolsPanel {
             describe_input,
             schema_cache,
             status_msg: String::new(),
+            rest_method: "GET".to_string(),
+            rest_path_input,
+            rest_body_editor,
+            rest_response: String::new(),
+            rest_endpoints,
+            pe_events,
+            pe_selected,
+            pe_fields: Vec::new(),
+            pe_payload_editor,
+            pe_output: String::new(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -182,6 +234,28 @@ impl Render for SfDevToolsPanel {
                                         this.active_tab = SfToolTab::Describe;
                                         cx.notify();
                                     })),
+                            )
+                            .child(
+                                Button::new("sf-tab-rest")
+                                    .small()
+                                    .when(self.active_tab == SfToolTab::RestExplorer, |b| b.primary())
+                                    .when(self.active_tab != SfToolTab::RestExplorer, |b| b.ghost())
+                                    .label("REST Explorer")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = SfToolTab::RestExplorer;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("sf-tab-pe")
+                                    .small()
+                                    .when(self.active_tab == SfToolTab::PlatformEvents, |b| b.primary())
+                                    .when(self.active_tab != SfToolTab::PlatformEvents, |b| b.ghost())
+                                    .label("Platform Events")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = SfToolTab::PlatformEvents;
+                                        cx.notify();
+                                    })),
                             ),
                     )
                     .child(
@@ -194,6 +268,8 @@ impl Render for SfDevToolsPanel {
                 SfToolTab::Soql => self.render_soql(cx, &theme).into_any_element(),
                 SfToolTab::AnonApex => self.render_anon_apex(cx, &theme).into_any_element(),
                 SfToolTab::Describe => self.render_describe(cx, &theme).into_any_element(),
+                SfToolTab::RestExplorer => self.render_rest_explorer(cx, &theme).into_any_element(),
+                SfToolTab::PlatformEvents => self.render_platform_events(cx, &theme).into_any_element(),
             })
     }
 }
@@ -419,6 +495,420 @@ impl SfDevToolsPanel {
                     .border_color(theme.border)
                     .rounded_md()
                     .child(fields_list),
+            )
+    }
+
+    fn render_rest_explorer(
+        &mut self,
+        cx: &mut Context<Self>,
+        theme: &gpui_kit::component::Theme,
+    ) -> impl IntoElement {
+        let method = self.rest_method.clone();
+        let endpoints = self.rest_endpoints.clone();
+        let resp_txt = if self.rest_response.is_empty() {
+            "Send a request to inspect JSON response from target org.".to_string()
+        } else {
+            self.rest_response.clone()
+        };
+
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .p_4()
+            .child(
+                v_flex()
+                    .w(px(280.0))
+                    .h_full()
+                    .gap_2()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_md()
+                    .p_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(Label::new("ENDPOINTS").text_xs().font_semibold().text_color(theme.muted_foreground))
+                            .child(
+                                Button::new("rest-discover")
+                                    .xsmall()
+                                    .label("Discover")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let ws = this.workspace_root.clone();
+                                        let org = this.selected_org.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let eps = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let mut all: Vec<ApiEndpointItem> =
+                                                        build_standard_endpoints("v61.0", "Account", &[], &[])
+                                                            .into_iter()
+                                                            .flat_map(|(_, items)| items)
+                                                            .collect();
+                                                    all.extend(discover_custom_rest_endpoints_full(&ws, &org));
+                                                    all
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.rest_endpoints = eps;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .gap_1()
+                            .children(endpoints.into_iter().enumerate().map(|(ix, ep)| {
+                                let m = ep.method.clone();
+                                let p = ep.path.clone();
+                                let m_col = match m.as_str() {
+                                    "GET" => success_col(),
+                                    "POST" => cobalt(),
+                                    "PATCH" => warning_col(),
+                                    "DELETE" => danger_col(),
+                                    _ => teal(),
+                                };
+                                Button::new(SharedString::from(format!("rest-ep-{ix}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.rest_method = m.clone();
+                                        this.rest_path_input.update(cx, |st, cx| {
+                                            st.set_value(p.clone(), window, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(Label::new(ep.method).text_xs().font_semibold().text_color(m_col))
+                                            .child(Label::new(ep.name).text_xs()),
+                                    )
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .children(["GET", "POST", "PATCH", "DELETE"].into_iter().map(|m| {
+                                let active = method == m;
+                                let m_owned = m.to_string();
+                                Button::new(SharedString::from(format!("rest-m-{m}")))
+                                    .small()
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.ghost())
+                                    .label(m)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rest_method = m_owned.clone();
+                                        cx.notify();
+                                    }))
+                            }))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.rest_path_input)))
+                            .child(
+                                Button::new("rest-send")
+                                    .primary()
+                                    .small()
+                                    .label("Send")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let org = this.selected_org.clone();
+                                        let m = this.rest_method.clone();
+                                        let path = this.rest_path_input.read(cx).value().trim().to_string();
+                                        let body_str = this.rest_body_editor.read(cx).value().to_string();
+                                        if org.is_empty() || path.is_empty() {
+                                            this.rest_response = "Select an org and enter a REST path.".to_string();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.rest_response = "Sending request...".to_string();
+                                        cx.notify();
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let body_val = if matches!(m.as_str(), "POST" | "PATCH" | "PUT") {
+                                                        serde_json::from_str::<serde_json::Value>(&body_str).ok()
+                                                    } else {
+                                                        None
+                                                    };
+                                                    sf_api().rest_json(&org, &m, &path, body_val.as_ref())
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.rest_response = match res {
+                                                    Ok(val) => serde_json::to_string_pretty(&val)
+                                                        .unwrap_or_else(|_| val.to_string()),
+                                                    Err(err) => format!("REST Error: {err}"),
+                                                };
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            ),
+                    )
+                    .when(matches!(method.as_str(), "POST" | "PATCH" | "PUT"), |box_| {
+                        box_.child(
+                            div()
+                                .h(px(120.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded_md()
+                                .child(Editor::new(&self.rest_body_editor).size_full()),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .border_1()
+                            .border_color(theme.border)
+                            .rounded_md()
+                            .p_3()
+                            .child(Label::new(resp_txt).text_xs()),
+                    ),
+            )
+    }
+
+    fn render_platform_events(
+        &mut self,
+        cx: &mut Context<Self>,
+        theme: &gpui_kit::component::Theme,
+    ) -> impl IntoElement {
+        let events = self.pe_events.clone();
+        let selected = self.pe_selected.clone();
+        let fields = self.pe_fields.clone();
+        let out_txt = if self.pe_output.is_empty() {
+            "Select a Platform Event, click Describe to load fields, then Publish Event.".to_string()
+        } else {
+            self.pe_output.clone()
+        };
+
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .p_4()
+            .child(
+                v_flex()
+                    .w(px(280.0))
+                    .h_full()
+                    .gap_2()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_md()
+                    .p_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(Label::new("PLATFORM EVENTS").text_xs().font_semibold().text_color(theme.muted_foreground))
+                            .child(
+                                Button::new("pe-discover")
+                                    .xsmall()
+                                    .label("Discover")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let ws = this.workspace_root.clone();
+                                        let org = this.selected_org.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let evs = cx
+                                                .background_executor()
+                                                .spawn(async move { discover_platform_events_full(&ws, &org) })
+                                                .await;
+                                            let _ = this.update(cx, |this, cx| {
+                                                if this.pe_selected.is_empty() {
+                                                    if let Some(first) = evs.first() {
+                                                        this.pe_selected = first.name.clone();
+                                                    }
+                                                }
+                                                this.pe_events = evs;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .gap_1()
+                            .when(events.is_empty(), |box_| {
+                                box_.p_2().child(
+                                    Label::new("No __e Platform Events found in workspace. Click Discover with an active org.")
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground),
+                                )
+                            })
+                            .children(events.into_iter().enumerate().map(|(ix, ev)| {
+                                let name = ev.name.clone();
+                                let is_sel = name == selected;
+                                Button::new(SharedString::from(format!("pe-ev-{ix}")))
+                                    .when(is_sel, |b| b.primary())
+                                    .when(!is_sel, |b| b.ghost())
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pe_selected = name.clone();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(Label::new(ev.name).text_xs())
+                                            .child(Label::new(ev.channel).text_xs().text_color(teal())),
+                                    )
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                Label::new(if selected.is_empty() {
+                                    "No event selected".to_string()
+                                } else {
+                                    format!("Event: {selected} (/event/{selected})")
+                                })
+                                .font_semibold(),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("pe-describe")
+                                            .small()
+                                            .label("Describe")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let org = this.selected_org.clone();
+                                                let ev_name = this.pe_selected.clone();
+                                                if org.is_empty() || ev_name.is_empty() {
+                                                    return;
+                                                }
+                                                let win_handle = window.window_handle();
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            describe_platform_event_full(&org, &ev_name)
+                                                        })
+                                                        .await;
+                                                    let _ = cx.update_window(win_handle, |_, window, cx| {
+                                                        let _ = this.update(cx, |this, cx| {
+                                                            match res {
+                                                                Ok((flds, json_tpl, _apex_tpl)) => {
+                                                                    this.pe_fields = flds;
+                                                                    this.pe_payload_editor.update(cx, |ed, cx| {
+                                                                        ed.set_value(json_tpl, window, cx);
+                                                                    });
+                                                                }
+                                                                Err(err) => {
+                                                                    this.pe_output = format!("Describe error: {err}");
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("pe-publish")
+                                            .primary()
+                                            .small()
+                                            .label("Publish Event")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let org = this.selected_org.clone();
+                                                let ev_name = this.pe_selected.clone();
+                                                let payload = this.pe_payload_editor.read(cx).value().to_string();
+                                                if org.is_empty() || ev_name.is_empty() {
+                                                    this.pe_output = "Select an org and event first.".to_string();
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            publish_platform_event(&org, &ev_name, &payload)
+                                                        })
+                                                        .await;
+                                                    let _ = this.update(cx, |this, cx| {
+                                                        this.pe_output = match res {
+                                                            Ok(ok) => ok,
+                                                            Err(err) => format!("Publish error: {err}"),
+                                                        };
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(!fields.is_empty(), |box_| {
+                        box_.child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .children(fields.into_iter().map(|f| {
+                                    Label::new(format!(
+                                        "{}: {}{}",
+                                        f.name,
+                                        f.field_type,
+                                        if f.required { "*" } else { "" }
+                                    ))
+                                    .text_xs()
+                                    .text_color(teal())
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .h(px(160.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .rounded_md()
+                            .child(Editor::new(&self.pe_payload_editor).size_full()),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .border_1()
+                            .border_color(theme.border)
+                            .rounded_md()
+                            .p_3()
+                            .child(Label::new(out_txt).text_xs()),
+                    ),
             )
     }
 }
