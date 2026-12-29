@@ -9,7 +9,7 @@ name = "billes-ide"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.31", features = ["wgpu"] }
+gpui-kit = { version = "1.2", default-features = false, features = ["gpui-fast", "component", "assets", "syntect", "driver-in-release"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkdir = "2"

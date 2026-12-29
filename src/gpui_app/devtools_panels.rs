@@ -1,0 +1,718 @@
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+
+use gpui_kit::component::{
+    ActiveTheme, Icon, IconName, Sizable, StyledExt,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    dock::{Panel, PanelEvent},
+    h_flex,
+    input::{Editor, EditorState, Input, InputState},
+    label::Label,
+    scroll::ScrollableElement,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use crate::git_cockpit::{CommitGraphNode, parse_commit_graph_output};
+use crate::harness_bridge::{
+    BridgeEvent, SoqlResultData, spawn_git_command, spawn_sf_describe_sobject,
+    spawn_sf_soql_query_with_api,
+};
+use crate::sf_schema_cache::OrgSchemaCache;
+use crate::workspace::GitSummary;
+
+use super::theme::{cobalt, success_col, teal, warning_col};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SfToolTab {
+    Soql,
+    AnonApex,
+    Describe,
+}
+
+pub struct SfDevToolsPanel {
+    pub workspace_root: PathBuf,
+    pub selected_org: String,
+    pub tx: Sender<BridgeEvent>,
+    pub active_tab: SfToolTab,
+    pub soql_editor: Entity<EditorState>,
+    pub soql_tooling: bool,
+    pub soql_result: Option<SoqlResultData>,
+    pub anon_editor: Entity<EditorState>,
+    pub describe_input: Entity<InputState>,
+    pub schema_cache: OrgSchemaCache,
+    pub status_msg: String,
+    focus_handle: FocusHandle,
+}
+
+impl SfDevToolsPanel {
+    pub fn new(
+        workspace_root: PathBuf,
+        selected_org: String,
+        tx: Sender<BridgeEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let soql_editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .line_number(true)
+                .default_value("SELECT Id, Name, Industry FROM Account LIMIT 10")
+        });
+        let anon_editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("java")
+                .line_number(true)
+                .default_value("// Anonymous Apex\nSystem.debug('Hello from Bille\\'s IDE');\n")
+        });
+        let describe_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("SObject API name (e.g. Account)")
+                .default_value("Account")
+        });
+        let schema_cache = if selected_org.is_empty() {
+            OrgSchemaCache::default()
+        } else {
+            OrgSchemaCache::load_for_org(&selected_org)
+        };
+        Self {
+            workspace_root,
+            selected_org,
+            tx,
+            active_tab: SfToolTab::Soql,
+            soql_editor,
+            soql_tooling: false,
+            soql_result: None,
+            anon_editor,
+            describe_input,
+            schema_cache,
+            status_msg: String::new(),
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    pub fn set_org(&mut self, org: String, cx: &mut Context<Self>) {
+        self.selected_org = org.clone();
+        if !org.is_empty() {
+            self.schema_cache = OrgSchemaCache::load_for_org(&org);
+        }
+        cx.notify();
+    }
+}
+
+impl EventEmitter<PanelEvent> for SfDevToolsPanel {}
+impl Focusable for SfDevToolsPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+impl gpui_kit::base::dock::Panel for SfDevToolsPanel {
+    fn panel_name(&self) -> &'static str {
+        "SfDevToolsPanel"
+    }
+}
+impl Panel for SfDevToolsPanel {
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "SF DevTools"
+    }
+}
+
+impl Render for SfDevToolsPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let org_disp = if self.selected_org.is_empty() {
+            "No Org".to_string()
+        } else {
+            self.selected_org.clone()
+        };
+
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .bg(theme.title_bar)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Label::new("SF DEVTOOLS").font_semibold())
+                            .child(
+                                Button::new("sf-tab-soql")
+                                    .small()
+                                    .when(self.active_tab == SfToolTab::Soql, |b| b.primary())
+                                    .when(self.active_tab != SfToolTab::Soql, |b| b.ghost())
+                                    .label("SOQL Workbench")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = SfToolTab::Soql;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("sf-tab-anon")
+                                    .small()
+                                    .when(self.active_tab == SfToolTab::AnonApex, |b| b.primary())
+                                    .when(self.active_tab != SfToolTab::AnonApex, |b| b.ghost())
+                                    .label("Anon Apex")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = SfToolTab::AnonApex;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("sf-tab-desc")
+                                    .small()
+                                    .when(self.active_tab == SfToolTab::Describe, |b| b.primary())
+                                    .when(self.active_tab != SfToolTab::Describe, |b| b.ghost())
+                                    .label("Describe SObject")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = SfToolTab::Describe;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Label::new(format!("Target: {org_disp}"))
+                            .text_color(teal())
+                            .text_xs(),
+                    ),
+            )
+            .child(match self.active_tab {
+                SfToolTab::Soql => self.render_soql(cx, &theme).into_any_element(),
+                SfToolTab::AnonApex => self.render_anon_apex(cx, &theme).into_any_element(),
+                SfToolTab::Describe => self.render_describe(cx, &theme).into_any_element(),
+            })
+    }
+}
+
+impl SfDevToolsPanel {
+    fn render_soql(&mut self, cx: &mut Context<Self>, theme: &gpui_kit::component::Theme) -> impl IntoElement {
+        let mut results_box = v_flex()
+            .flex_1()
+            .min_h_0()
+            .border_1()
+            .border_color(theme.border)
+            .rounded_md()
+            .bg(theme.title_bar)
+            .overflow_y_scrollbar();
+
+        if let Some(res) = &self.soql_result {
+            let header = h_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_4()
+                .bg(theme.muted)
+                .border_b_1()
+                .border_color(theme.border)
+                .children(res.columns.iter().map(|c| {
+                    div().flex_1().child(Label::new(c.clone()).font_semibold().text_xs())
+                }))
+                .child(Label::new(format!("{} rows", res.total_size)).text_xs().text_color(success_col()));
+
+            results_box = results_box.child(header).children(res.rows.iter().take(120).map(|row| {
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .gap_4()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .children(row.iter().map(|cell| {
+                        div().flex_1().child(Label::new(cell.clone()).text_xs())
+                    }))
+            }));
+        } else {
+            results_box = results_box
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_4()
+                        .bg(theme.muted)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(div().flex_1().child(Label::new("Id").text_xs().font_semibold()))
+                        .child(div().flex_1().child(Label::new("Name").text_xs().font_semibold()))
+                        .child(div().flex_1().child(Label::new("Industry").text_xs().font_semibold()))
+                        .child(Label::new("0 rows").text_xs().text_color(theme.muted_foreground)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .py_8()
+                        .gap_1()
+                        .child(Label::new("Run query to inspect live Salesforce records").text_color(theme.muted_foreground))
+                        .child(Label::new("Uses authenticated `sf data query` for the selected org.").text_xs().text_color(theme.muted_foreground)),
+                );
+        }
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .child(
+                div()
+                    .h(px(120.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_md()
+                    .child(Editor::new(&self.soql_editor).size_full()),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        Button::new("soql-run")
+                            .primary()
+                            .small()
+                            .icon(IconName::Play)
+                            .label("Run Query")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let query = this.soql_editor.read(cx).value().to_string();
+                                if !query.trim().is_empty() && !this.selected_org.is_empty() {
+                                    this.status_msg = "Running SOQL query...".to_string();
+                                    spawn_sf_soql_query_with_api(
+                                        this.tx.clone(),
+                                        this.workspace_root.clone(),
+                                        this.selected_org.clone(),
+                                        query,
+                                        this.soql_tooling,
+                                    );
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("soql-tooling")
+                            .label("Tooling API")
+                            .checked(self.soql_tooling)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.soql_tooling = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .when(!self.status_msg.is_empty(), |el| {
+                        el.child(Label::new(self.status_msg.clone()).text_xs().text_color(cobalt()))
+                    }),
+            )
+            .child(results_box)
+    }
+
+    fn render_anon_apex(&mut self, cx: &mut Context<Self>, theme: &gpui_kit::component::Theme) -> impl IntoElement {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_md()
+                    .child(Editor::new(&self.anon_editor).size_full()),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("anon-run")
+                            .primary()
+                            .small()
+                            .icon(IconName::Play)
+                            .label("Execute Anonymous Apex")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let code = this.anon_editor.read(cx).value().to_string();
+                                if !code.trim().is_empty() && !this.selected_org.is_empty() {
+                                    crate::harness_bridge::spawn_sf_anon_apex(
+                                        this.tx.clone(),
+                                        this.workspace_root.clone(),
+                                        this.selected_org.clone(),
+                                        code,
+                                    );
+                                    this.status_msg = "Executing Anonymous Apex...".to_string();
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+    }
+
+    fn render_describe(&mut self, cx: &mut Context<Self>, theme: &gpui_kit::component::Theme) -> impl IntoElement {
+        let sobj = self.describe_input.read(cx).value().to_string();
+        let schema_opt = self.schema_cache.get_case_insensitive(sobj.trim()).cloned();
+        let mut fields_list = v_flex().flex_1().min_h_0().overflow_y_scrollbar().gap_1();
+        if let Some(schema) = schema_opt {
+            for f in schema.fields.iter().take(120) {
+                fields_list = fields_list.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(Label::new(f.name.clone()).text_xs().font_semibold())
+                        .child(Label::new(f.field_type.clone()).text_xs().text_color(teal())),
+                );
+            }
+        } else {
+            fields_list = fields_list.child(
+                div()
+                    .p_4()
+                    .child(Label::new("Click Describe to fetch SObject fields from org.").text_color(theme.muted_foreground)),
+            );
+        }
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(260.0)).child(Input::new(&self.describe_input)))
+                    .child(
+                        Button::new("describe-btn")
+                            .primary()
+                            .small()
+                            .label("Describe")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let name = this.describe_input.read(cx).value().to_string();
+                                if !name.trim().is_empty() && !this.selected_org.is_empty() {
+                                    spawn_sf_describe_sobject(
+                                        this.tx.clone(),
+                                        this.workspace_root.clone(),
+                                        this.selected_org.clone(),
+                                        name.trim().to_string(),
+                                    );
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_md()
+                    .child(fields_list),
+            )
+    }
+}
+
+pub struct SourceControlPanel {
+    pub workspace_root: PathBuf,
+    pub tx: Sender<BridgeEvent>,
+    pub git: GitSummary,
+    pub commit_input: Entity<InputState>,
+    focus_handle: FocusHandle,
+}
+
+impl SourceControlPanel {
+    pub fn new(
+        workspace_root: PathBuf,
+        tx: Sender<BridgeEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let commit_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commit message..."));
+        Self {
+            workspace_root,
+            tx,
+            git: GitSummary::default(),
+            commit_input,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for SourceControlPanel {}
+impl Focusable for SourceControlPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+impl gpui_kit::base::dock::Panel for SourceControlPanel {
+    fn panel_name(&self) -> &'static str {
+        "SourceControlPanel"
+    }
+}
+impl Panel for SourceControlPanel {
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "Source Control"
+    }
+}
+
+impl Render for SourceControlPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let staged: Vec<_> = self.git.changes.iter().filter(|c| c.staged).cloned().collect();
+        let unstaged: Vec<_> = self.git.changes.iter().filter(|c| !c.staged).cloned().collect();
+
+        v_flex()
+            .size_full()
+            .p_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(Icon::new(gpui_kit::assets::IconName::GitBranch).small())
+                            .child(Label::new(self.git.branch.clone()).font_semibold()),
+                    )
+                    .child(
+                        Button::new("git-stage-all")
+                            .small()
+                            .label("Stage All")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                spawn_git_command(
+                                    this.tx.clone(),
+                                    this.workspace_root.clone(),
+                                    vec!["add".into(), "-A".into()],
+                                );
+                            })),
+                    ),
+            )
+            .child(Input::new(&self.commit_input))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("git-commit")
+                            .primary()
+                            .small()
+                            .label("Commit Staged")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let msg = this.commit_input.read(cx).value().to_string();
+                                if !msg.trim().is_empty() {
+                                    spawn_git_command(
+                                        this.tx.clone(),
+                                        this.workspace_root.clone(),
+                                        vec!["commit".into(), "-m".into(), msg.trim().to_string()],
+                                    );
+                                    this.commit_input.update(cx, |st, cx| st.set_value("", window, cx));
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("git-push")
+                            .small()
+                            .label("Push")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                spawn_git_command(
+                                    this.tx.clone(),
+                                    this.workspace_root.clone(),
+                                    vec!["push".into()],
+                                );
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .gap_2()
+                    .child(Label::new(format!("Staged ({})", staged.len())).text_xs().text_color(success_col()))
+                    .children(staged.into_iter().map(|c| {
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .justify_between()
+                            .child(Label::new(format!("{}  {}", c.status, c.path)).text_xs())
+                    }))
+                    .child(Label::new(format!("Changes ({})", unstaged.len())).text_xs().text_color(warning_col()))
+                    .children(unstaged.into_iter().map(|c| {
+                        let path = c.path.clone();
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .justify_between()
+                            .child(Label::new(format!("{}  {}", c.status, c.path)).text_xs())
+                            .child(
+                                Button::new(SharedString::from(format!("stage-{path}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("+")
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        spawn_git_command(
+                                            this.tx.clone(),
+                                            this.workspace_root.clone(),
+                                            vec!["add".into(), "--".into(), path.clone()],
+                                        );
+                                    })),
+                            )
+                    }))
+                    .child(Label::new(format!("Commit History ({})", self.git.commits.len())).text_xs().text_color(theme.muted_foreground))
+                    .children(self.git.commits.iter().take(20).map(|c| {
+                        v_flex()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(Label::new(format!("{}  {}", c.hash, c.message)).text_xs())
+                            .child(Label::new(format!("{} · {}", c.author, c.when)).text_xs().text_color(theme.muted_foreground))
+                    })),
+            )
+    }
+}
+
+pub struct GitCockpitPanel {
+    pub workspace_root: PathBuf,
+    pub tx: Sender<BridgeEvent>,
+    pub graph: Vec<CommitGraphNode>,
+    focus_handle: FocusHandle,
+}
+
+impl GitCockpitPanel {
+    pub fn new(workspace_root: PathBuf, tx: Sender<BridgeEvent>, cx: &mut Context<Self>) -> Self {
+        let mut panel = Self {
+            workspace_root,
+            tx,
+            graph: Vec::new(),
+            focus_handle: cx.focus_handle(),
+        };
+        panel.refresh();
+        panel
+    }
+
+    pub fn refresh(&mut self) {
+        if let Ok(out) = std::process::Command::new("git")
+            .args([
+                "log",
+                "-n",
+                "40",
+                "--date=relative",
+                "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ad%x1f%D%x1f%s",
+            ])
+            .current_dir(&self.workspace_root)
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            self.graph = parse_commit_graph_output(&text);
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for GitCockpitPanel {}
+impl Focusable for GitCockpitPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+impl gpui_kit::base::dock::Panel for GitCockpitPanel {
+    fn panel_name(&self) -> &'static str {
+        "GitCockpitPanel"
+    }
+}
+impl Panel for GitCockpitPanel {
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "Git Cockpit"
+    }
+}
+
+impl Render for GitCockpitPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        v_flex()
+            .size_full()
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(Label::new("GIT COCKPIT — COMMIT GRAPH").font_semibold())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("cockpit-refresh")
+                                    .small()
+                                    .label("Refresh")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("cockpit-undo")
+                                    .small()
+                                    .label("Undo Last Git (Reflog)")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        spawn_git_command(
+                                            this.tx.clone(),
+                                            this.workspace_root.clone(),
+                                            vec!["reset".into(), "--soft".into(), "HEAD@{1}".into()],
+                                        );
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_md()
+                    .children(self.graph.iter().map(|node| {
+                        let pad = px(12.0 + (node.lane.min(5) as f32) * 14.0);
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_1()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                h_flex()
+                                    .pl(pad)
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().size(px(8.0)).rounded_full().bg(if node.lane == 0 { cobalt() } else { teal() }))
+                                    .children(node.refs.iter().take(2).map(|r| {
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme.muted)
+                                            .child(Label::new(r.clone()).text_xs().text_color(teal()))
+                                    }))
+                                    .child(Label::new(node.subject.clone()).text_xs()),
+                            )
+                            .child(
+                                Label::new(format!("{} · {}", node.short_hash, node.relative_date))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                            )
+                    })),
+            )
+    }
+}
