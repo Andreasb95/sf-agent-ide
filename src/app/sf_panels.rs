@@ -2914,8 +2914,8 @@ impl SfAgentIdeApp {
             .unwrap_or_else(|| self.selected_org.clone());
 
         let mut updated = false;
-        if self.apex_exec_reuse_tab {
-            if let Some(tab) = self.apex_exec_tabs.iter_mut().find(|t| {
+        if self.apex_exec_reuse_tab
+            && let Some(tab) = self.apex_exec_tabs.iter_mut().find(|t| {
                 !t.pinned
                     && t.kind == ApexExecutionTabKind::Apex
                     && (t.id == self.active_apex_exec_tab || t.source_rel_path == active_rel)
@@ -2927,7 +2927,6 @@ impl SfAgentIdeApp {
                 self.active_apex_exec_tab = tab.id.clone();
                 updated = true;
             }
-        }
         if !updated {
             let run_num = self
                 .apex_exec_tabs
@@ -2947,11 +2946,10 @@ impl SfAgentIdeApp {
                 log_id: None,
                 pinned: false,
             });
-            if self.apex_exec_tabs.len() > 20 {
-                if let Some(pos) = self.apex_exec_tabs.iter().position(|t| !t.pinned) {
+            if self.apex_exec_tabs.len() > 20
+                && let Some(pos) = self.apex_exec_tabs.iter().position(|t| !t.pinned) {
                     self.apex_exec_tabs.remove(pos);
                 }
-            }
             self.active_apex_exec_tab = id;
         }
         self.bottom_tab = BottomTab::ApexExecution;

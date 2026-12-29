@@ -109,8 +109,8 @@ impl SfAgentIdeApp {
                         .map(|b| b.buf.text_cache.clone())
                         .unwrap_or_else(|| self.soql_query.clone());
                     let mut updated = false;
-                    if self.soql_reuse_tab {
-                        if let Some(tab) = self.soql_result_tabs.iter_mut().find(|t| !t.pinned && (t.id == self.active_soql_tab || t.source_rel_path == active_rel)) {
+                    if self.soql_reuse_tab
+                        && let Some(tab) = self.soql_result_tabs.iter_mut().find(|t| !t.pinned && (t.id == self.active_soql_tab || t.source_rel_path == active_rel)) {
                             tab.title = title.clone();
                             tab.query = query.clone();
                             tab.result = Some(res.clone());
@@ -119,7 +119,6 @@ impl SfAgentIdeApp {
                             self.active_soql_tab = tab.id.clone();
                             updated = true;
                         }
-                    }
                     if !updated {
                         let run_num = self.soql_result_tabs.len() + 1;
                         let id = format!("soql-{run_num}-{}", (self.last_time * 1000.0) as u64);
@@ -133,11 +132,10 @@ impl SfAgentIdeApp {
                             is_tooling: self.soql_use_tooling,
                             pinned: false,
                         });
-                        if self.soql_result_tabs.len() > 20 {
-                            if let Some(pos) = self.soql_result_tabs.iter().position(|t| !t.pinned) {
+                        if self.soql_result_tabs.len() > 20
+                            && let Some(pos) = self.soql_result_tabs.iter().position(|t| !t.pinned) {
                                 self.soql_result_tabs.remove(pos);
                             }
-                        }
                         self.active_soql_tab = id;
                     }
                     self.soql_result = Some(res);
@@ -365,6 +363,11 @@ impl SfAgentIdeApp {
                     usage_tokens,
                 } => {
                     self.active_agent_handle = None;
+                    if self.active_harness_gate.take().is_some() {
+                        self.logs.push(
+                            "[harness:gate] Cleared pending gate after run finished.".to_string(),
+                        );
+                    }
                     if let Some(sess) = self.agent_sessions.find_by_id_mut(&session_id) {
                         sess.total_tokens += usage_tokens;
                         let buffered = std::mem::take(&mut sess.streaming_buffer);
@@ -388,6 +391,13 @@ impl SfAgentIdeApp {
                             } else if !has_pending {
                                 *st = "done".to_string();
                             }
+                        }
+                        if ok
+                            && !has_pending
+                            && self.active_harness_gate.is_none()
+                            && !sess.queued_prompts.is_empty()
+                        {
+                            self.pending_queued_dispatch_session = Some(session_id.clone());
                         }
                     }
                     self.agent_sessions.save_for_workspace(&self.workspace_root);
@@ -559,6 +569,7 @@ impl SfAgentIdeApp {
                         req,
                         input_text,
                         feedback_text: String::new(),
+                        minimized: false,
                     });
                 }
                 BridgeEvent::HarnessGateResolved { gate_id } => {
@@ -752,6 +763,17 @@ impl SfAgentIdeApp {
                 BridgeEvent::CommandFinished => {
                     self.busy_task = None;
                     self.active_agent_handle = None;
+                    if let Some(sess_id) = self.pending_queued_dispatch_session.take()
+                        && let Some(idx) = self.agent_sessions.sessions.iter().position(|s| s.id == sess_id)
+                    {
+                        self.agent_sessions.active_idx = idx;
+                        if let Some(next_prompt) = self.agent_sessions.active_mut().dequeue_next_prompt() {
+                            let saved_draft = std::mem::take(&mut self.agent_prompt);
+                            self.agent_prompt = next_prompt;
+                            self.dispatch_agent();
+                            self.agent_prompt = saved_draft;
+                        }
+                    }
                 }
             }
             ctx.request_repaint();

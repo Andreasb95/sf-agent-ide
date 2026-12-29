@@ -854,7 +854,7 @@ impl eframe::App for SfAgentIdeApp {
                                                         }
                                                         "perm_builder" => { self.left_tab = LeftTab::SfDevTools; self.sf_devtool_tab = SfDevToolTab::PermBuilder; }
                                                         "org_browser" => { self.show_org_manager = true; }
-                                                        "refresh_sobj" => if self.busy_task.is_none() {
+                                                        "refresh_sobj" if self.busy_task.is_none() => {
                                                             self.busy_task = Some("Refresh SObject index".to_string());
                                                             crate::harness_bridge::spawn_sf_refresh_sobjects(self.tx.clone(), self.selected_org.clone());
                                                         }
@@ -1296,11 +1296,38 @@ impl eframe::App for SfAgentIdeApp {
                 self.agent_diff_review_idx = 0;
             }
             if ai_actions.stop_agent {
+                self.pending_queued_dispatch_session = None;
                 if let Some(h) = &self.active_agent_handle {
                     h.cancel();
                 }
                 self.busy_task = None;
                 self.toast(ToastKind::Info, "Agent Chat", "Stopped active agent turn");
+            }
+            if let Some(q) = ai_actions.queue_prompt {
+                self.agent_sessions.active_mut().enqueue_prompt(q);
+            }
+            if let Some(idx) = ai_actions.remove_queued_idx {
+                self.agent_sessions.active_mut().remove_queued_prompt(idx);
+            }
+            if let Some(idx) = ai_actions.edit_queued_idx
+                && let Some(q) = self.agent_sessions.active_mut().remove_queued_prompt(idx)
+            {
+                self.agent_prompt = q;
+            }
+            if let Some(idx) = ai_actions.promote_queued_idx {
+                self.agent_sessions.active_mut().promote_queued_prompt(idx);
+            }
+            if ai_actions.clear_queued {
+                self.agent_sessions.active_mut().clear_queued_prompts();
+            }
+            if ai_actions.run_next_queued
+                && self.busy_task.is_none()
+                && let Some(next_prompt) = self.agent_sessions.active_mut().dequeue_next_prompt()
+            {
+                let saved_draft = std::mem::take(&mut self.agent_prompt);
+                self.agent_prompt = next_prompt;
+                self.dispatch_agent();
+                self.agent_prompt = saved_draft;
             }
             if ai_actions.toggle_pause {
                 self.ai_agent_paused = !self.ai_agent_paused;
@@ -1467,7 +1494,11 @@ impl eframe::App for SfAgentIdeApp {
                 spawn_harness_list_specs(self.tx.clone(), self.workspace_root.clone());
             }
             if ai_actions.focus_harness_gate {
-                self.toast(ToastKind::Info, "Harness Gate", "Please respond to the active Harness Gate window.");
+                if let Some(gate) = self.active_harness_gate.as_mut() {
+                    gate.minimized = false;
+                } else {
+                    self.toast(ToastKind::Info, "Harness Gate", "No active Harness Gate to open.");
+                }
             }
             if let Some(rel) = ai_actions.open_file_rel
                 && let Some(wf) = self.files.iter().find(|f| f.rel_path == rel).cloned() {

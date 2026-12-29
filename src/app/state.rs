@@ -122,6 +122,7 @@ pub(super) struct HarnessGateModalState {
     pub(super) req: HarnessGateRequestData,
     pub(super) input_text: String,
     pub(super) feedback_text: String,
+    pub(super) minimized: bool,
 }
 
 pub(super) enum SfFileAction {

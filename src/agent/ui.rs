@@ -6,6 +6,10 @@ use crate::harness_bridge::{HarnessSpecSummary, RoutingConfigSummary};
 use crate::theme::CobaltForgePalette;
 use crate::workspace::WorkspaceFile;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct AiPanelActions {
@@ -36,6 +40,12 @@ pub struct AiPanelActions {
     pub refresh_harness_specs: bool,
     pub focus_harness_gate: bool,
     pub open_file_rel: Option<String>,
+    pub queue_prompt: Option<String>,
+    pub remove_queued_idx: Option<usize>,
+    pub edit_queued_idx: Option<usize>,
+    pub promote_queued_idx: Option<usize>,
+    pub clear_queued: bool,
+    pub run_next_queued: bool,
 }
 
 pub struct AiPanelViewState<'a> {
@@ -71,10 +81,92 @@ pub struct AiPanelViewState<'a> {
     pub file_picker_query: &'a mut String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChatRoleFilter {
+    #[default]
+    All,
+    User,
+    Agent,
+    Code,
+}
+
+impl ChatRoleFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::User => "User",
+            Self::Agent => "Agent",
+            Self::Code => "Code",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChatSearchEval {
+    key: u64,
+    matched_msgs: usize,
+    total_hits: usize,
+    per_message_hits: Arc<[Option<usize>]>,
+}
+
+#[derive(Clone, Default)]
+struct ChatSearchState {
+    open: bool,
+    query: String,
+    role_filter: ChatRoleFilter,
+    focus_requested: bool,
+    cached_eval: Option<Arc<ChatSearchEval>>,
+}
+
+impl ChatSearchState {
+    fn is_filter_active(&self) -> bool {
+        self.open && (!self.query.trim().is_empty() || self.role_filter != ChatRoleFilter::All)
+    }
+
+    fn reset_filter(&mut self) {
+        self.query.clear();
+        self.role_filter = ChatRoleFilter::All;
+        self.cached_eval = None;
+    }
+
+    fn evaluate_messages(&mut self, messages: &[(String, String)]) -> Arc<ChatSearchEval> {
+        let key = chat_search_cache_key(messages, &self.query, self.role_filter);
+        if let Some(cached) = &self.cached_eval
+            && cached.key == key
+            && cached.per_message_hits.len() == messages.len()
+        {
+            return cached.clone();
+        }
+        let eval = Arc::new(build_chat_search_eval(
+            key,
+            messages,
+            &self.query,
+            self.role_filter,
+        ));
+        self.cached_eval = Some(eval.clone());
+        eval
+    }
+}
+
 pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPanelActions {
     let mut actions = AiPanelActions::default();
     let p = state.p;
     let divider = state.divider;
+    let search_id = ui.id().with("agent_chat_search_state");
+    let mut search_state = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<ChatSearchState>(search_id).unwrap_or_default());
+    let history_id = ui.id().with("agent_prompt_history_state");
+    let mut history_state = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<PromptHistoryState>(history_id).unwrap_or_default());
+
+    if ui.rect_contains_pointer(ui.max_rect())
+        && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
+    {
+        search_state.open = true;
+        search_state.focus_requested = true;
+    }
 
     // 1. Header: Title + Segmented Mode Switch + Thread Bar
     egui::Frame::new()
@@ -97,6 +189,23 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                         ],
                         p,
                     );
+                    if crate::ui::components::icon_text_button(
+                        ui,
+                        crate::ui::icons::UiIcon::Search,
+                        "Find",
+                        search_state.open,
+                        p,
+                    )
+                    .on_hover_text("Search & filter messages in current thread (Ctrl+F)")
+                    .clicked()
+                    {
+                        search_state.open = !search_state.open;
+                        if search_state.open {
+                            search_state.focus_requested = true;
+                        } else {
+                            search_state.reset_filter();
+                        }
+                    }
                 });
             });
             ui.add_space(4.0);
@@ -332,6 +441,11 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                         });
                     });
             }
+
+            if search_state.open {
+                ui.add_space(4.0);
+                render_chat_search_bar(ui, p, divider, &state.store.active().messages, &mut search_state);
+            }
         });
 
     // 2. Bottom Docked Composer: Slash Commands, @-mentions, File Picker, Context Chips, Input, Token Budget
@@ -521,6 +635,81 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                 });
             }
 
+            if !state.store.active().queued_prompts.is_empty() {
+                ui.add_space(6.0);
+                let queued_count = state.store.active().queued_prompts.len();
+                egui::Frame::new()
+                    .fill(p.surface_low)
+                    .stroke(Stroke::new(1.0_f32, p.secondary.gamma_multiply(0.35)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("QUEUED FOLLOW-UPS ({queued_count})"))
+                                    .color(p.secondary)
+                                    .strong()
+                                    .size(9.5),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if queued_count > 1
+                                    && ui
+                                        .small_button("Clear")
+                                        .on_hover_text("Clear all queued follow-ups")
+                                        .clicked()
+                                {
+                                    actions.clear_queued = true;
+                                }
+                                if !state.busy
+                                    && ui
+                                        .small_button("▶ Run Next")
+                                        .on_hover_text("Dispatch the next queued follow-up now")
+                                        .clicked()
+                                {
+                                    actions.run_next_queued = true;
+                                }
+                            });
+                        });
+                        ui.add_space(3.0);
+                        for (idx, q) in state.store.active().queued_prompts.iter().enumerate() {
+                            let preview = queued_prompt_preview(q, 54);
+                            ui.horizontal(|ui| {
+                                ui.monospace(
+                                    RichText::new(format!("{}.", idx + 1))
+                                        .color(p.on_surface_variant)
+                                        .size(9.5),
+                                );
+                                ui.label(RichText::new(preview).color(p.on_surface).size(10.0))
+                                    .on_hover_text(q);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Remove from queue")
+                                        .clicked()
+                                    {
+                                        actions.remove_queued_idx = Some(idx);
+                                    }
+                                    if ui
+                                        .small_button("Edit")
+                                        .on_hover_text("Move back to composer to edit")
+                                        .clicked()
+                                    {
+                                        actions.edit_queued_idx = Some(idx);
+                                    }
+                                    if idx > 0
+                                        && ui
+                                            .small_button("↑")
+                                            .on_hover_text("Move up in queue")
+                                            .clicked()
+                                    {
+                                        actions.promote_queued_idx = Some(idx);
+                                    }
+                                });
+                            });
+                        }
+                    });
+            }
+
             ui.add_space(6.0);
             let mode = state.store.active().mode;
             let enter_send = ui.input(|i| {
@@ -532,6 +721,28 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
 
             let composer_id = ui.make_persistent_id("ai_floating_composer_focused");
             let was_focused = ui.ctx().data(|d| d.get_temp::<bool>(composer_id).unwrap_or(false));
+            history_state.sync_with_thread_and_prompt(&state.store.active().id, state.prompt);
+            if was_focused && !popup_active {
+                let (arrow_up, arrow_down, alt_up, alt_down) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowUp) && i.modifiers.is_none(),
+                        i.key_pressed(egui::Key::ArrowDown) && i.modifiers.is_none(),
+                        i.key_pressed(egui::Key::ArrowUp) && i.modifiers.alt,
+                        i.key_pressed(egui::Key::ArrowDown) && i.modifiers.alt,
+                    )
+                });
+                let wants_up =
+                    alt_up || (arrow_up && (state.prompt.is_empty() || history_state.active_idx.is_some()));
+                let wants_down = alt_down || (arrow_down && history_state.active_idx.is_some());
+                if wants_up || wants_down {
+                    let history = collect_user_prompt_history(&state.store.active().messages);
+                    if wants_up {
+                        history_state.step_up(state.prompt, &history);
+                    } else if wants_down {
+                        history_state.step_down(state.prompt, &history);
+                    }
+                }
+            }
             let rim_col = if was_focused { p.primary } else { p.outline_variant };
             let mut composer_focused = false;
             egui::Frame::new()
@@ -540,17 +751,25 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                 .corner_radius(CornerRadius::same(crate::theme::ForgeDesignTokens::RADIUS_LG))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
+                    let hint = if state.busy {
+                        "Agent is running — type a follow-up to queue (Enter to queue, Shift+Enter newline)..."
+                    } else {
+                        match mode {
+                            AgentMode::Ask => "Ask Agent Chat (Enter send, ↑ history, / commands)...",
+                            AgentMode::Agent => "Instruct Agent (Enter send, ↑ history, @file, /harness)...",
+                            AgentMode::Harness => "Describe feature for Bille's Agent Harness (or pick Resume Spec)...",
+                        }
+                    };
                     let te = ui.add(
                         egui::TextEdit::multiline(state.prompt)
                             .desired_rows(2)
                             .desired_width(f32::INFINITY)
                             .frame(false)
-                            .hint_text(match mode {
-                                AgentMode::Ask => "Ask Agent Chat (Enter to send, Shift+Enter newline, / for commands)...",
-                                AgentMode::Agent => "Instruct Agent (Enter to send, @file, /harness)...",
-                                AgentMode::Harness => "Describe feature for Bille's Agent Harness (or pick Resume Spec)...",
-                            }),
+                            .hint_text(hint),
                     );
+                    if te.changed() {
+                        history_state.sync_with_thread_and_prompt(&state.store.active().id, state.prompt);
+                    }
                     composer_focused = te.has_focus();
                     ui.ctx().data_mut(|d| d.insert_temp(composer_id, composer_focused));
 
@@ -573,6 +792,23 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                                 state.budget.history_tokens
                             ));
 
+                        if let Some(hist_idx) = history_state.active_idx {
+                            let hist_total =
+                                collect_user_prompt_history(&state.store.active().messages).len();
+                            ui.monospace(
+                                RichText::new(format!("History {}/{}", hist_idx + 1, hist_total.max(1)))
+                                    .color(p.accent_cyan)
+                                    .size(9.5),
+                            );
+                            if ui
+                                .small_button("Draft")
+                                .on_hover_text("Restore unsent draft (↓)")
+                                .clicked()
+                            {
+                                history_state.restore_draft(state.prompt);
+                            }
+                        }
+
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if state.busy {
                                 if ui
@@ -585,6 +821,24 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                                     .clicked()
                                 {
                                     actions.stop_agent = true;
+                                }
+                                let can_queue = !state.prompt.trim().is_empty();
+                                let q_btn = egui::Button::new(
+                                    RichText::new("+ Queue")
+                                        .color(if can_queue { p.on_secondary_container } else { p.on_surface_variant })
+                                        .strong()
+                                        .size(11.0),
+                                )
+                                .fill(if can_queue { p.secondary_container } else { p.surface_high })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(crate::theme::ForgeDesignTokens::RADIUS_MD));
+                                if ui
+                                    .add_enabled(can_queue, q_btn)
+                                    .on_hover_text("Queue follow-up prompt to run automatically when this turn finishes")
+                                    .clicked()
+                                {
+                                    actions.queue_prompt = Some(std::mem::take(state.prompt));
+                                    history_state.clear();
                                 }
                             } else {
                                 let btn_lbl = match mode {
@@ -602,19 +856,26 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                                     && !handle_instant_slash_command(state.prompt, state.store.active_mut(), &mut actions)
                                 {
                                     actions.dispatch = true;
+                                    history_state.clear();
                                 }
                             }
                         });
                     });
                 });
 
-            if composer_focused && enter_send && !state.busy {
+            if composer_focused && enter_send {
                 // Trim trailing newline added by Enter key press
                 while state.prompt.ends_with('\n') || state.prompt.ends_with('\r') {
                     state.prompt.pop();
                 }
-                if !handle_instant_slash_command(state.prompt, state.store.active_mut(), &mut actions) {
+                if state.busy {
+                    if !state.prompt.trim().is_empty() {
+                        actions.queue_prompt = Some(std::mem::take(state.prompt));
+                        history_state.clear();
+                    }
+                } else if !handle_instant_slash_command(state.prompt, state.store.active_mut(), &mut actions) {
                     actions.dispatch = true;
+                    history_state.clear();
                 }
             }
         });
@@ -635,14 +896,21 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                         divider,
                         session,
                         state.prompt,
+                        state.files,
                         state.paused,
                         state.busy,
                         state.routing_config,
                         state.selected_profile,
+                        &mut search_state,
                         &mut actions,
                     );
                 });
         });
+
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(search_id, search_state));
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(history_id, history_state));
 
     actions
 }
@@ -654,10 +922,12 @@ fn render_session_body(
     divider: egui::Color32,
     session: &mut AgentSession,
     prompt_buf: &mut String,
+    files: &[WorkspaceFile],
     paused: bool,
     busy: bool,
     _routing_config: Option<&RoutingConfigSummary>,
     _selected_profile: &mut String,
+    search_state: &mut ChatSearchState,
     actions: &mut AiPanelActions,
 ) {
     // 0. Starter Prompts when thread only has welcome message
@@ -907,12 +1177,40 @@ fn render_session_body(
     }
 
     // 5. Conversation Messages + Streaming Buffer
+    let has_any_messages =
+        !session.messages.is_empty() || !session.streaming_buffer.trim().is_empty();
+    let files_fingerprint = if has_any_messages && !files.is_empty() {
+        Some(workspace_files_fingerprint(files))
+    } else {
+        None
+    };
+    let filter_active = search_state.is_filter_active();
+    let search_eval = if filter_active {
+        Some(search_state.evaluate_messages(&session.messages))
+    } else {
+        None
+    };
     let msg_count = session.messages.len();
+    let mut shown_count = 0usize;
     for (idx, (role, text)) in session.messages.iter().enumerate() {
+        let query_hits = if let Some(eval) = &search_eval {
+            match eval.per_message_hits.get(idx).copied().flatten() {
+                Some(hits) => hits,
+                None => continue,
+            }
+        } else {
+            0
+        };
+        shown_count += 1;
         let is_user = role == "User";
+        let frame_stroke = if query_hits > 0 {
+            Stroke::new(1.0_f32, p.accent_cyan.gamma_multiply(0.55))
+        } else {
+            Stroke::new(1.0_f32, divider)
+        };
         egui::Frame::new()
             .fill(if is_user { p.surface_high } else { p.surface_low })
-            .stroke(Stroke::new(1.0_f32, divider))
+            .stroke(frame_stroke)
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
@@ -923,6 +1221,14 @@ fn render_session_body(
                             .strong()
                             .size(10.5),
                     );
+                    if query_hits > 0 {
+                        let hit_lbl = if query_hits == 1 {
+                            "1 hit".to_string()
+                        } else {
+                            format!("{query_hits} hits")
+                        };
+                        ui.monospace(RichText::new(hit_lbl).color(p.accent_cyan).size(9.5));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Copy").on_hover_text("Copy message").clicked() {
                             actions.copy_text = Some(text.clone());
@@ -939,6 +1245,30 @@ fn render_session_body(
                 });
                 ui.add_space(2.0);
                 render_markdown_message(ui, p, divider, text, actions);
+                render_mentioned_file_chips(ui, p, text, files, files_fingerprint, actions);
+            });
+        ui.add_space(6.0);
+    }
+
+    if filter_active && shown_count == 0 && !session.messages.is_empty() {
+        egui::Frame::new()
+            .fill(p.surface_low)
+            .stroke(Stroke::new(1.0_f32, divider))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("No messages match the current search or filter.")
+                            .color(p.on_surface_variant)
+                            .size(10.5),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Reset Filter").clicked() {
+                            search_state.reset_filter();
+                        }
+                    });
+                });
             });
         ui.add_space(6.0);
     }
@@ -953,6 +1283,14 @@ fn render_session_body(
                 ui.label(RichText::new("Agent Chat (streaming)").color(p.secondary).strong().size(10.5));
                 ui.add_space(2.0);
                 render_markdown_message(ui, p, divider, &session.streaming_buffer, actions);
+                render_mentioned_file_chips(
+                    ui,
+                    p,
+                    &session.streaming_buffer,
+                    files,
+                    files_fingerprint,
+                    actions,
+                );
             });
         ui.add_space(6.0);
     }
@@ -960,6 +1298,297 @@ fn render_session_body(
     if session.mode == AgentMode::Ask && ui.small_button("Send Last Question to Agent Mode").clicked() {
         actions.send_last_ask_to_agent = true;
     }
+}
+
+const MENTION_CACHE_CAP: usize = 128;
+
+fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn workspace_files_fingerprint(files: &[WorkspaceFile]) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    hash = fnv1a_bytes(hash, &files.len().to_le_bytes());
+    for f in files {
+        hash = fnv1a_bytes(hash, &f.rel_path.len().to_le_bytes());
+        hash = fnv1a_bytes(hash, f.rel_path.as_bytes());
+    }
+    hash
+}
+
+fn text_fingerprint(text: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    hash = fnv1a_bytes(hash, &text.len().to_le_bytes());
+    fnv1a_bytes(hash, text.as_bytes())
+}
+
+struct KnownPathsCacheEntry {
+    fingerprint: u64,
+    len: usize,
+    paths: HashSet<Box<str>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MentionCacheKey {
+    text_hash: u64,
+    text_len: usize,
+    files_fingerprint: u64,
+    files_len: usize,
+    limit: usize,
+}
+
+struct MentionCacheEntry {
+    key: MentionCacheKey,
+    last_used: u64,
+    files: Arc<[Box<str>]>,
+}
+
+#[derive(Default)]
+struct AgentFileMentionCache {
+    known_paths: Option<KnownPathsCacheEntry>,
+    entries: Vec<MentionCacheEntry>,
+    clock: u64,
+    #[cfg(test)]
+    known_rebuilds: usize,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl AgentFileMentionCache {
+    fn get_or_extract(
+        &mut self,
+        text: &str,
+        files: &[WorkspaceFile],
+        files_fingerprint: u64,
+        limit: usize,
+    ) -> Arc<[Box<str>]> {
+        if files.is_empty() || text.is_empty() || limit == 0 {
+            return Arc::from([]);
+        }
+        let key = MentionCacheKey {
+            text_hash: text_fingerprint(text),
+            text_len: text.len(),
+            files_fingerprint,
+            files_len: files.len(),
+            limit,
+        };
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key) {
+            entry.last_used = stamp;
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return Arc::clone(&entry.files);
+        }
+
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+
+        let needs_rebuild = self
+            .known_paths
+            .as_ref()
+            .is_none_or(|k| k.fingerprint != files_fingerprint || k.len != files.len());
+        if needs_rebuild {
+            let paths: HashSet<Box<str>> = files
+                .iter()
+                .map(|f| f.rel_path.as_str().into())
+                .collect();
+            self.known_paths = Some(KnownPathsCacheEntry {
+                fingerprint: files_fingerprint,
+                len: files.len(),
+                paths,
+            });
+            #[cfg(test)]
+            {
+                self.known_rebuilds += 1;
+            }
+        }
+
+        let known_set = &self.known_paths.as_ref().expect("populated above").paths;
+        let extracted: Arc<[Box<str>]> =
+            extract_mentioned_with_lookup(text, limit, |s| known_set.get(s).map(|b| b.as_ref()))
+                .into_iter()
+                .map(Box::<str>::from)
+                .collect::<Vec<_>>()
+                .into();
+
+        if self.entries.len() >= MENTION_CACHE_CAP
+            && let Some((evict_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.swap_remove(evict_idx);
+        }
+        self.entries.push(MentionCacheEntry {
+            key,
+            last_used: stamp,
+            files: Arc::clone(&extracted),
+        });
+        extracted
+    }
+}
+
+thread_local! {
+    static FILE_MENTION_CACHE: RefCell<AgentFileMentionCache> =
+        RefCell::new(AgentFileMentionCache::default());
+}
+
+fn cached_mentioned_workspace_files(
+    text: &str,
+    files: &[WorkspaceFile],
+    files_fingerprint: Option<u64>,
+    limit: usize,
+) -> Arc<[Box<str>]> {
+    let Some(fp) = files_fingerprint else {
+        return Arc::from([]);
+    };
+    if files.is_empty() || text.is_empty() || limit == 0 {
+        return Arc::from([]);
+    }
+    FILE_MENTION_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_extract(text, files, fp, limit)
+    })
+}
+
+fn render_mentioned_file_chips(
+    ui: &mut egui::Ui,
+    p: CobaltForgePalette,
+    text: &str,
+    files: &[WorkspaceFile],
+    files_fingerprint: Option<u64>,
+    actions: &mut AiPanelActions,
+) {
+    let mentioned = cached_mentioned_workspace_files(text, files, files_fingerprint, 6);
+    if mentioned.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Files:").color(p.on_surface_variant).size(9.5));
+        for rel in mentioned.iter() {
+            let rel_str = rel.as_ref();
+            let display_name = rel_str.rsplit('/').next().unwrap_or(rel_str);
+            let btn = egui::Button::new(
+                RichText::new(format!("📄 {display_name}"))
+                    .color(p.accent_cyan)
+                    .size(9.8),
+            )
+            .fill(p.surface_container)
+            .stroke(Stroke::new(1.0_f32, p.accent_cyan.gamma_multiply(0.35)))
+            .corner_radius(CornerRadius::same(4));
+            if ui
+                .add(btn)
+                .on_hover_ui(|ui| {
+                    ui.label(format!("Open {rel_str} in editor"));
+                })
+                .clicked()
+            {
+                actions.open_file_rel = Some(rel_str.to_string());
+            }
+        }
+    });
+}
+
+fn match_workspace_rel_path_with<'a, F>(token: &str, mut lookup: F) -> Option<&'a str>
+where
+    F: FnMut(&str) -> Option<&'a str>,
+{
+    const TRIM_CHARS: &[char] = &[
+        '`', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', ',', ';', '.', ':', '*', '~',
+    ];
+    let mut s = token.trim_matches(TRIM_CHARS);
+    if let Some((before_anchor, _)) = s.split_once('#') {
+        s = before_anchor;
+    }
+    // Strip up to two trailing :digits suffixes (e.g. :42 or :42:10).
+    for _ in 0..2 {
+        if let Some((head, tail)) = s.rsplit_once(':')
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            s = head;
+        } else {
+            break;
+        }
+    }
+    let s = s.trim_matches(TRIM_CHARS);
+    if s.is_empty() {
+        return None;
+    }
+    let normalized: Cow<'_, str> = if s.contains('\\') {
+        Cow::Owned(s.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(s)
+    };
+    let candidate = normalized.as_ref();
+    if let Some(exact) = lookup(candidate) {
+        return Some(exact);
+    }
+    for prefix in ["./", "a/", "b/"] {
+        if let Some(stripped) = candidate.strip_prefix(prefix)
+            && let Some(matched) = lookup(stripped)
+        {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+fn extract_mentioned_with_lookup<'a, F>(text: &str, limit: usize, mut lookup: F) -> Vec<&'a str>
+where
+    F: FnMut(&str) -> Option<&'a str>,
+{
+    if text.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for raw_tok in text.split_whitespace() {
+        let mut try_push = |slice: &str| {
+            if out.len() < limit
+                && let Some(matched) = match_workspace_rel_path_with(slice, &mut lookup)
+                && !out.contains(&matched)
+            {
+                out.push(matched);
+            }
+        };
+        if let Some((_, target)) = raw_tok.split_once("](") {
+            try_push(target);
+        } else {
+            try_push(raw_tok);
+        }
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// Extracts up to `limit` unique workspace-relative file paths mentioned in `text`,
+/// preserving order of first appearance.
+#[cfg(test)]
+pub fn extract_mentioned_workspace_files<'a>(
+    text: &str,
+    known_rel_paths: &HashSet<&'a str>,
+    limit: usize,
+) -> Vec<&'a str> {
+    if known_rel_paths.is_empty() {
+        return Vec::new();
+    }
+    extract_mentioned_with_lookup(text, limit, |s| known_rel_paths.get(s).copied())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1138,6 +1767,20 @@ fn handle_instant_slash_command(
     false
 }
 
+pub fn queued_prompt_preview(prompt: &str, max_chars: usize) -> String {
+    let single_line: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = single_line.chars().count();
+    if count <= max_chars {
+        single_line
+    } else {
+        let truncated: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{truncated}…")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1163,4 +1806,607 @@ mod tests {
         assert_eq!(matches[0].0, "/harness");
         assert!(match_slash_commands("hello /ha").is_empty());
     }
+
+    #[test]
+    fn extract_mentioned_workspace_files_handles_backticks_lines_markdown_and_windows_paths() {
+        let known: HashSet<&str> = [
+            "src/agent/ui.rs",
+            "src/app/update.rs",
+            "Cargo.toml",
+            "force-app/main/default/classes/AccountService.cls",
+        ]
+        .into_iter()
+        .collect();
+        let text = "Check `src/agent/ui.rs:42:10`, [update](src/app/update.rs#L1476), \
+                    a/Cargo.toml, and src\\agent\\ui.rs. Also see \
+                    (force-app/main/default/classes/AccountService.cls).";
+        let found = extract_mentioned_workspace_files(text, &known, 3);
+        assert_eq!(
+            found,
+            vec!["src/agent/ui.rs", "src/app/update.rs", "Cargo.toml"]
+        );
+
+        let all = extract_mentioned_workspace_files(text, &known, 10);
+        assert_eq!(
+            all,
+            vec![
+                "src/agent/ui.rs",
+                "src/app/update.rs",
+                "Cargo.toml",
+                "force-app/main/default/classes/AccountService.cls"
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_mentioned_workspace_files_ignores_unknown_and_empty() {
+        let known: HashSet<&str> = ["src/main.rs"].into_iter().collect();
+        assert!(extract_mentioned_workspace_files("", &known, 6).is_empty());
+        assert!(extract_mentioned_workspace_files("src/main.rs", &HashSet::new(), 6).is_empty());
+        assert!(extract_mentioned_workspace_files("src/main.rs", &known, 0).is_empty());
+        assert!(
+            extract_mentioned_workspace_files("Check src/other.rs:12 and README.md.", &known, 6)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn queued_prompt_preview_normalizes_whitespace_and_truncates() {
+        assert_eq!(queued_prompt_preview("  run\n\tcargo   test  ", 40), "run cargo test");
+        assert_eq!(queued_prompt_preview("abcdefghij", 5), "abcd…");
+        assert_eq!(queued_prompt_preview("abc", 0), "");
+    }
+
+    fn make_workspace_file(rel_path: &str) -> WorkspaceFile {
+        let name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+        WorkspaceFile {
+            name,
+            rel_path: rel_path.to_string(),
+            abs_path: std::path::PathBuf::from(rel_path),
+            kind: crate::workspace::SfFileKind::Other,
+        }
+    }
+
+    #[test]
+    fn agent_file_mention_cache_hits_and_invalidates_on_workspace_change() {
+        let mut cache = AgentFileMentionCache::default();
+        let files_v1 = vec![
+            make_workspace_file("src/agent/ui.rs"),
+            make_workspace_file("src/main.rs"),
+        ];
+        let fp1 = workspace_files_fingerprint(&files_v1);
+        let msg_a = "Inspect `src/agent/ui.rs:10` and `src/app/update.rs`.";
+        let msg_b = "Also check `src/main.rs`.";
+
+        let first = cache.get_or_extract(msg_a, &files_v1, fp1, 6);
+        assert_eq!(first.iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec!["src/agent/ui.rs"]);
+        assert_eq!((cache.hits, cache.misses, cache.known_rebuilds), (0, 1, 1));
+
+        // Repeat lookup for msg_a hits both caches without rebuilding known_paths.
+        let second = cache.get_or_extract(msg_a, &files_v1, fp1, 6);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!((cache.hits, cache.misses, cache.known_rebuilds), (1, 1, 1));
+
+        // New message with same workspace reuses known_paths without rebuilding it.
+        let third = cache.get_or_extract(msg_b, &files_v1, fp1, 6);
+        assert_eq!(third.iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec!["src/main.rs"]);
+        assert_eq!((cache.hits, cache.misses, cache.known_rebuilds), (1, 2, 1));
+
+        // Adding a file invalidates the fingerprint and picks up the newly added path.
+        let files_v2 = vec![
+            make_workspace_file("src/agent/ui.rs"),
+            make_workspace_file("src/main.rs"),
+            make_workspace_file("src/app/update.rs"),
+        ];
+        let fp2 = workspace_files_fingerprint(&files_v2);
+        assert_ne!(fp1, fp2);
+        let fourth = cache.get_or_extract(msg_a, &files_v2, fp2, 6);
+        assert_eq!(
+            fourth.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+            vec!["src/agent/ui.rs", "src/app/update.rs"]
+        );
+        assert_eq!((cache.hits, cache.misses, cache.known_rebuilds), (1, 3, 2));
+    }
+
+    #[test]
+    fn agent_file_mention_cache_evicts_lru_at_capacity() {
+        let mut cache = AgentFileMentionCache::default();
+        let files = vec![make_workspace_file("src/main.rs")];
+        let fp = workspace_files_fingerprint(&files);
+
+        for i in 0..=MENTION_CACHE_CAP {
+            let msg = format!("Check src/main.rs item {i}");
+            let res = cache.get_or_extract(&msg, &files, fp, 6);
+            assert_eq!(res.len(), 1);
+        }
+        assert_eq!(cache.entries.len(), MENTION_CACHE_CAP);
+
+        // Item 0 was least recently used and should have been evicted; item 1 should still hit.
+        let _ = cache.get_or_extract("Check src/main.rs item 1", &files, fp, 6);
+        assert_eq!(cache.hits, 1);
+        let _ = cache.get_or_extract("Check src/main.rs item 0", &files, fp, 6);
+        assert_eq!(cache.misses, MENTION_CACHE_CAP + 2);
+    }
+
+    #[test]
+    fn chat_search_counts_case_insensitive_hits_without_overlap() {
+        assert_eq!(count_case_insensitive_hits("Apex class apex APEX", "apex"), 3);
+        assert_eq!(count_case_insensitive_hits("aaaa", "aa"), 2);
+        assert_eq!(count_case_insensitive_hits("short", "longer_needle"), 0);
+        assert_eq!(count_case_insensitive_hits("Hello world", "   "), 0);
+        assert_eq!(count_case_insensitive_hits("Hello world", "missing"), 0);
+        assert_eq!(count_case_insensitive_hits("Über über ÜBER", "über"), 3);
+    }
+
+    #[test]
+    fn chat_search_eval_cache_hits_and_invalidates_on_query_role_or_messages_change() {
+        let mut messages = vec![
+            ("User".to_string(), "Inspect AccountService.cls".to_string()),
+            (
+                "Agent".to_string(),
+                "```apex\npublic class AccountService {}\n```".to_string(),
+            ),
+            ("Agent".to_string(), "Done.".to_string()),
+        ];
+        let mut state = ChatSearchState {
+            open: true,
+            query: "accountservice".to_string(),
+            role_filter: ChatRoleFilter::All,
+            ..Default::default()
+        };
+
+        let first = state.evaluate_messages(&messages);
+        assert_eq!(first.matched_msgs, 2);
+        assert_eq!(first.total_hits, 2);
+        assert_eq!(first.per_message_hits.as_ref(), &[Some(1), Some(1), None]);
+
+        let second = state.evaluate_messages(&messages);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        state.role_filter = ChatRoleFilter::Code;
+        let role_changed = state.evaluate_messages(&messages);
+        assert!(!Arc::ptr_eq(&first, &role_changed));
+        assert_eq!(role_changed.matched_msgs, 1);
+        assert_eq!(role_changed.total_hits, 1);
+        assert_eq!(role_changed.per_message_hits.as_ref(), &[None, Some(1), None]);
+
+        state.query = "done".to_string();
+        state.role_filter = ChatRoleFilter::All;
+        let query_changed = state.evaluate_messages(&messages);
+        assert_eq!(query_changed.matched_msgs, 1);
+        assert_eq!(query_changed.per_message_hits.as_ref(), &[None, None, Some(1)]);
+
+        messages.push(("User".to_string(), "Done again".to_string()));
+        let msgs_changed = state.evaluate_messages(&messages);
+        assert_eq!(msgs_changed.matched_msgs, 2);
+        assert_eq!(msgs_changed.total_hits, 2);
+    }
+
+    #[test]
+    fn chat_search_filters_by_role_code_and_query() {
+        let messages = vec![
+            ("User".to_string(), "Please inspect AccountService.cls".to_string()),
+            (
+                "Agent".to_string(),
+                "Here is the fix:\n```apex\npublic class AccountService {}\n```".to_string(),
+            ),
+            ("Agent".to_string(), "All checks passed.".to_string()),
+        ];
+
+        assert!(message_matches_chat_filter(
+            &messages[0].0,
+            &messages[0].1,
+            "accountservice",
+            ChatRoleFilter::User
+        ));
+        assert!(!message_matches_chat_filter(
+            &messages[0].0,
+            &messages[0].1,
+            "",
+            ChatRoleFilter::Agent
+        ));
+        assert!(message_matches_chat_filter(
+            &messages[1].0,
+            &messages[1].1,
+            "public class",
+            ChatRoleFilter::Code
+        ));
+        assert!(!message_matches_chat_filter(
+            &messages[2].0,
+            &messages[2].1,
+            "",
+            ChatRoleFilter::Code
+        ));
+
+        let (matched, hits) = summarize_chat_filter(&messages, "AccountService", ChatRoleFilter::All);
+        assert_eq!((matched, hits), (2, 2));
+    }
+
+    #[test]
+    fn collect_user_prompt_history_skips_non_user_empty_and_consecutive_dups() {
+        let messages = vec![
+            ("User".to_string(), "first prompt".to_string()),
+            ("Agent".to_string(), "first reply".to_string()),
+            ("User".to_string(), "   ".to_string()),
+            ("User".to_string(), "second prompt".to_string()),
+            ("Agent".to_string(), "second reply".to_string()),
+            ("User".to_string(), "second prompt".to_string()),
+            ("User".to_string(), "latest prompt".to_string()),
+        ];
+        let history = collect_user_prompt_history(&messages);
+        assert_eq!(history, vec!["latest prompt", "second prompt", "first prompt"]);
+    }
+
+    #[test]
+    fn prompt_history_steps_up_and_down_and_restores_draft() {
+        let history = vec!["newest", "older", "oldest"];
+        let mut state = PromptHistoryState::default();
+        let mut prompt = "my unsent draft".to_string();
+
+        assert!(state.step_up(&mut prompt, &history));
+        assert_eq!(prompt, "newest");
+        assert_eq!(state.active_idx, Some(0));
+
+        assert!(state.step_up(&mut prompt, &history));
+        assert_eq!(prompt, "older");
+        assert_eq!(state.active_idx, Some(1));
+
+        assert!(state.step_up(&mut prompt, &history));
+        assert_eq!(prompt, "oldest");
+        assert_eq!(state.active_idx, Some(2));
+
+        // Clamped at oldest
+        assert!(!state.step_up(&mut prompt, &history));
+        assert_eq!(prompt, "oldest");
+
+        // Step down back to newest, then restore draft
+        assert!(state.step_down(&mut prompt, &history));
+        assert_eq!(prompt, "older");
+        assert!(state.step_down(&mut prompt, &history));
+        assert_eq!(prompt, "newest");
+        assert!(state.step_down(&mut prompt, &history));
+        assert_eq!(prompt, "my unsent draft");
+        assert_eq!(state.active_idx, None);
+    }
+
+    #[test]
+    fn prompt_history_exits_on_edit_or_thread_switch() {
+        let history = vec!["prev prompt"];
+        let mut state = PromptHistoryState::default();
+        state.sync_with_thread_and_prompt("thread-1", "");
+        let mut prompt = String::new();
+
+        assert!(state.step_up(&mut prompt, &history));
+        assert_eq!(prompt, "prev prompt");
+
+        // Editing recalled text exits history browsing
+        prompt.push_str(" edited");
+        state.sync_with_thread_and_prompt("thread-1", &prompt);
+        assert_eq!(state.active_idx, None);
+
+        // Switching threads clears history state
+        let mut prompt2 = "draft".to_string();
+        assert!(state.step_up(&mut prompt2, &history));
+        assert_eq!(state.active_idx, Some(0));
+        state.sync_with_thread_and_prompt("thread-2", &prompt2);
+        assert_eq!(state.active_idx, None);
+        assert_eq!(state.thread_id, "thread-2");
+    }
+}
+
+fn message_has_code_block(text: &str) -> bool {
+    text.contains("```")
+}
+
+fn count_case_insensitive_hits(haystack: &str, needle: &str) -> usize {
+    let trimmed = needle.trim();
+    if trimmed.is_empty() || haystack.is_empty() {
+        return 0;
+    }
+    if haystack.is_ascii() && trimmed.is_ascii() {
+        let hay = haystack.as_bytes();
+        let pat = trimmed.as_bytes();
+        let plen = pat.len();
+        if hay.len() < plen {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut i = 0usize;
+        let end = hay.len() - plen;
+        while i <= end {
+            if hay[i..i + plen].eq_ignore_ascii_case(pat) {
+                count += 1;
+                i += plen;
+            } else {
+                i += 1;
+            }
+        }
+        return count;
+    }
+    let hay_lower = haystack.to_lowercase();
+    let needle_lower = trimmed.to_lowercase();
+    hay_lower.match_indices(&needle_lower).count()
+}
+
+fn evaluate_chat_message_filter(
+    role: &str,
+    text: &str,
+    query: &str,
+    role_filter: ChatRoleFilter,
+) -> Option<usize> {
+    let role_ok = match role_filter {
+        ChatRoleFilter::All => true,
+        ChatRoleFilter::User => role == "User",
+        ChatRoleFilter::Agent => role != "User",
+        ChatRoleFilter::Code => message_has_code_block(text),
+    };
+    if !role_ok {
+        return None;
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let text_hits = count_case_insensitive_hits(text, trimmed);
+    if text_hits > 0 || count_case_insensitive_hits(role, trimmed) > 0 {
+        Some(text_hits)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn message_matches_chat_filter(
+    role: &str,
+    text: &str,
+    query: &str,
+    role_filter: ChatRoleFilter,
+) -> bool {
+    evaluate_chat_message_filter(role, text, query, role_filter).is_some()
+}
+
+fn chat_search_cache_key(
+    messages: &[(String, String)],
+    query: &str,
+    role_filter: ChatRoleFilter,
+) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    let role_tag: u8 = match role_filter {
+        ChatRoleFilter::All => 0,
+        ChatRoleFilter::User => 1,
+        ChatRoleFilter::Agent => 2,
+        ChatRoleFilter::Code => 3,
+    };
+    hash = fnv1a_bytes(hash, &[role_tag]);
+    let trimmed = query.trim();
+    hash = fnv1a_bytes(hash, &trimmed.len().to_le_bytes());
+    hash = fnv1a_bytes(hash, trimmed.as_bytes());
+    hash = fnv1a_bytes(hash, &messages.len().to_le_bytes());
+    for (role, text) in messages {
+        hash = fnv1a_bytes(hash, &role.len().to_le_bytes());
+        hash = fnv1a_bytes(hash, role.as_bytes());
+        hash = fnv1a_bytes(hash, &text.len().to_le_bytes());
+        hash = fnv1a_bytes(hash, text.as_bytes());
+    }
+    hash
+}
+
+fn build_chat_search_eval(
+    key: u64,
+    messages: &[(String, String)],
+    query: &str,
+    role_filter: ChatRoleFilter,
+) -> ChatSearchEval {
+    let mut matched_msgs = 0usize;
+    let mut total_hits = 0usize;
+    let mut per_message_hits = Vec::with_capacity(messages.len());
+    for (role, text) in messages {
+        let res = evaluate_chat_message_filter(role, text, query, role_filter);
+        if let Some(hits) = res {
+            matched_msgs += 1;
+            total_hits += hits;
+        }
+        per_message_hits.push(res);
+    }
+    ChatSearchEval {
+        key,
+        matched_msgs,
+        total_hits,
+        per_message_hits: Arc::from(per_message_hits),
+    }
+}
+
+#[cfg(test)]
+fn summarize_chat_filter(
+    messages: &[(String, String)],
+    query: &str,
+    role_filter: ChatRoleFilter,
+) -> (usize, usize) {
+    let mut matched_msgs = 0usize;
+    let mut total_hits = 0usize;
+    for (role, text) in messages {
+        if let Some(hits) = evaluate_chat_message_filter(role, text, query, role_filter) {
+            matched_msgs += 1;
+            total_hits += hits;
+        }
+    }
+    (matched_msgs, total_hits)
+}
+
+fn render_chat_search_bar(
+    ui: &mut egui::Ui,
+    p: CobaltForgePalette,
+    divider: egui::Color32,
+    messages: &[(String, String)],
+    search_state: &mut ChatSearchState,
+) {
+    egui::Frame::new()
+        .fill(p.surface_low)
+        .stroke(Stroke::new(1.0_f32, divider))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                crate::ui::icons::icon(ui, crate::ui::icons::UiIcon::Search, 12.0, p.accent_cyan);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut search_state.query)
+                        .desired_width((ui.available_width() - 32.0).max(120.0))
+                        .hint_text("Search messages, code, or paths..."),
+                );
+                if search_state.focus_requested {
+                    resp.request_focus();
+                    search_state.focus_requested = false;
+                }
+                if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if !search_state.query.is_empty() {
+                        search_state.query.clear();
+                    } else {
+                        search_state.open = false;
+                        search_state.reset_filter();
+                    }
+                }
+                if ui
+                    .small_button("×")
+                    .on_hover_text(if search_state.query.is_empty() {
+                        "Close search bar (Esc)"
+                    } else {
+                        "Clear search query (Esc)"
+                    })
+                    .clicked()
+                {
+                    if search_state.query.is_empty() {
+                        search_state.open = false;
+                        search_state.reset_filter();
+                    } else {
+                        search_state.query.clear();
+                    }
+                }
+            });
+
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                for filter in [
+                    ChatRoleFilter::All,
+                    ChatRoleFilter::User,
+                    ChatRoleFilter::Agent,
+                    ChatRoleFilter::Code,
+                ] {
+                    let selected = search_state.role_filter == filter;
+                    if ui.selectable_label(selected, filter.label()).clicked() {
+                        search_state.role_filter = filter;
+                    }
+                }
+
+                if search_state.is_filter_active() {
+                    let eval = search_state.evaluate_messages(messages);
+                    let matched = eval.matched_msgs;
+                    let hits = eval.total_hits;
+                    let total = messages.len();
+                    let summary = if hits > 0 {
+                        format!("{matched}/{total} · {hits} hits")
+                    } else {
+                        format!("{matched}/{total} msgs")
+                    };
+                    let col = if matched > 0 { p.accent_cyan } else { p.warning };
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.monospace(RichText::new(summary).color(col).size(9.5));
+                    });
+                }
+            });
+        });
+}
+
+#[derive(Clone, Debug, Default)]
+struct PromptHistoryState {
+    thread_id: String,
+    active_idx: Option<usize>,
+    saved_draft: String,
+    recalled_text: String,
+}
+
+impl PromptHistoryState {
+    fn clear(&mut self) {
+        self.active_idx = None;
+        self.saved_draft.clear();
+        self.recalled_text.clear();
+    }
+
+    fn sync_with_thread_and_prompt(&mut self, thread_id: &str, current_prompt: &str) {
+        if self.thread_id != thread_id {
+            self.thread_id = thread_id.to_string();
+            self.clear();
+            return;
+        }
+        if self.active_idx.is_some() && current_prompt != self.recalled_text {
+            self.clear();
+        }
+    }
+
+    fn step_up(&mut self, current_prompt: &mut String, history: &[&str]) -> bool {
+        if history.is_empty() {
+            return false;
+        }
+        let next_idx = match self.active_idx {
+            None => {
+                self.saved_draft = current_prompt.clone();
+                0
+            }
+            Some(i) => (i + 1).min(history.len() - 1),
+        };
+        if self.active_idx == Some(next_idx) {
+            return false;
+        }
+        let recalled = history[next_idx];
+        self.active_idx = Some(next_idx);
+        self.recalled_text = recalled.to_string();
+        *current_prompt = self.recalled_text.clone();
+        true
+    }
+
+    fn step_down(&mut self, current_prompt: &mut String, history: &[&str]) -> bool {
+        let Some(i) = self.active_idx else {
+            return false;
+        };
+        if i == 0 {
+            *current_prompt = std::mem::take(&mut self.saved_draft);
+            self.active_idx = None;
+            self.recalled_text.clear();
+            return true;
+        }
+        let next_idx = i - 1;
+        if let Some(&recalled) = history.get(next_idx) {
+            self.active_idx = Some(next_idx);
+            self.recalled_text = recalled.to_string();
+            *current_prompt = self.recalled_text.clone();
+            true
+        } else {
+            self.clear();
+            false
+        }
+    }
+
+    fn restore_draft(&mut self, current_prompt: &mut String) -> bool {
+        if self.active_idx.is_some() {
+            *current_prompt = std::mem::take(&mut self.saved_draft);
+            self.active_idx = None;
+            self.recalled_text.clear();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn collect_user_prompt_history(messages: &[(String, String)]) -> Vec<&str> {
+    let mut history = Vec::new();
+    for (role, text) in messages.iter().rev() {
+        if role != "User" || text.trim().is_empty() {
+            continue;
+        }
+        if history.last().copied() == Some(text.as_str()) {
+            continue;
+        }
+        history.push(text.as_str());
+    }
+    history
 }

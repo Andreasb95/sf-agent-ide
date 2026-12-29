@@ -347,7 +347,11 @@ impl SfAgentIdeApp {
                                         });
                                     }
                                     if ui.button("Test Provider Connection").clicked() {
-                                        spawn_test_connection(self.tx.clone(), self.ai_config.clone());
+                                        spawn_test_connection(
+                                            self.tx.clone(),
+                                            self.ai_config.clone(),
+                                            self.workspace_root.clone(),
+                                        );
                                         self.toast(ToastKind::Info, "AI Provider", "Testing connection...");
                                     }
                                     ui.separator();
@@ -1045,13 +1049,101 @@ impl SfAgentIdeApp {
 
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HarnessGateShortcutAction {
+    None,
+    Minimize,
+    Approve,
+    RequestRevision,
+    SubmitInput,
+    SelectChoice(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HarnessGateShortcutInput {
+    pub(super) kind: HarnessGateKind,
+    pub(super) ctrl_enter: bool,
+    pub(super) esc: bool,
+    pub(super) digit_choice_idx: Option<usize>,
+    pub(super) choice_count: usize,
+    pub(super) allow_custom: bool,
+    pub(super) has_input_text: bool,
+    pub(super) has_feedback_text: bool,
+    pub(super) text_focused: bool,
+}
+
+/// Resolves keyboard shortcuts for the active Harness Gate modal.
+pub(super) fn resolve_harness_gate_shortcut(input: HarnessGateShortcutInput) -> HarnessGateShortcutAction {
+    if input.esc {
+        return HarnessGateShortcutAction::Minimize;
+    }
+    if input.ctrl_enter {
+        return match input.kind {
+            HarnessGateKind::Approval => HarnessGateShortcutAction::Approve,
+            HarnessGateKind::Review => {
+                if input.has_feedback_text {
+                    HarnessGateShortcutAction::RequestRevision
+                } else {
+                    HarnessGateShortcutAction::Approve
+                }
+            }
+            HarnessGateKind::Input => {
+                if (input.allow_custom || input.choice_count == 0) && input.has_input_text {
+                    HarnessGateShortcutAction::SubmitInput
+                } else {
+                    HarnessGateShortcutAction::None
+                }
+            }
+        };
+    }
+    if !input.text_focused
+        && matches!(input.kind, HarnessGateKind::Input)
+        && let Some(idx) = input.digit_choice_idx
+        && idx < input.choice_count
+    {
+        return HarnessGateShortcutAction::SelectChoice(idx);
+    }
+    HarnessGateShortcutAction::None
+}
+
+/// Returns the footer keyboard-shortcut hint for a Harness Gate modal.
+pub(super) fn harness_gate_shortcut_hint(
+    kind: HarnessGateKind,
+    has_choices: bool,
+    has_feedback: bool,
+) -> &'static str {
+    match kind {
+        HarnessGateKind::Approval => "Ctrl+Enter: Approve · Esc: Minimize to inspect code",
+        HarnessGateKind::Review => {
+            if has_feedback {
+                "Ctrl+Enter: Request Revision · Esc: Minimize to inspect code"
+            } else {
+                "Ctrl+Enter: Approve · Esc: Minimize to inspect code"
+            }
+        }
+        HarnessGateKind::Input => {
+            if has_choices {
+                "1-9: Pick choice · Ctrl+Enter: Submit · Esc: Minimize to inspect code"
+            } else {
+                "Ctrl+Enter: Submit · Esc: Minimize to inspect code"
+            }
+        }
+    }
+}
+
 impl SfAgentIdeApp {
     pub(super) fn render_harness_gate_window(&mut self, ctx: &egui::Context, p: CobaltForgePalette) {
         let Some(mut gate) = self.active_harness_gate.take() else {
             return;
         };
+        if gate.minimized {
+            self.active_harness_gate = Some(gate);
+            return;
+        }
         let mut keep_open = true;
         let mut response_to_send: Option<HarnessGateResponse> = None;
+        let mut copied_pr_url = false;
+        let mut text_focused = false;
 
         egui::Window::new(format!("Harness Gate — {}", gate.req.title))
             .id(egui::Id::new("harness_gate_modal"))
@@ -1062,8 +1154,8 @@ impl SfAgentIdeApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .frame(modal_window_frame(ctx, p))
             .show(ctx, |ui| {
-                if gate.req.is_deploy_gate || gate.req.is_org_selection_gate || gate.req.is_interactive_chat {
-                    ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
+                    if gate.req.is_deploy_gate || gate.req.is_org_selection_gate || gate.req.is_interactive_chat {
                         if gate.req.is_deploy_gate {
                             crate::ui::components::badge(ui, "DEPLOY GATE", crate::ui::components::BadgeTone::Warning, p);
                         }
@@ -1073,13 +1165,31 @@ impl SfAgentIdeApp {
                         if gate.req.is_interactive_chat {
                             crate::ui::components::badge(ui, "INTERACTIVE", crate::ui::components::BadgeTone::Info, p);
                         }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Minimize (Esc)")
+                            .on_hover_text("Hide gate temporarily to inspect files or diffs")
+                            .clicked()
+                        {
+                            gate.minimized = true;
+                        }
                     });
-                    ui.add_space(4.0);
-                }
+                });
+                ui.add_space(4.0);
                 ui.label(RichText::new(&gate.req.description).color(p.on_surface));
                 if let Some(ref url) = gate.req.pr_url {
                     ui.add_space(4.0);
-                    ui.monospace(RichText::new(format!("PR: {url}")).color(p.accent_cyan).size(11.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(RichText::new(format!("PR: {url}")).color(p.accent_cyan).size(11.0));
+                        if ui.small_button("Copy PR").on_hover_text("Copy PR URL").clicked() {
+                            ui.ctx().copy_text(url.clone());
+                            copied_pr_url = true;
+                        }
+                        if ui.small_button("Open PR").on_hover_text("Open PR in browser").clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+                        }
+                    });
                 }
                 ui.add_space(8.0);
 
@@ -1107,11 +1217,12 @@ impl SfAgentIdeApp {
                     }
                     HarnessGateKind::Review => {
                         ui.label(RichText::new("Revision feedback (if revising):").size(11.5).color(p.on_surface_variant));
-                        ui.add(
+                        let te = ui.add(
                             egui::TextEdit::multiline(&mut gate.feedback_text)
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
                         );
+                        text_focused |= te.has_focus();
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui
@@ -1143,8 +1254,13 @@ impl SfAgentIdeApp {
                     HarnessGateKind::Input => {
                         if let Some(ref choices) = gate.req.choices {
                             ui.horizontal_wrapped(|ui| {
-                                for choice in choices {
-                                    if ui.button(choice).clicked() {
+                                for (idx, choice) in choices.iter().enumerate() {
+                                    let label = if idx < 9 {
+                                        format!("[{}] {choice}", idx + 1)
+                                    } else {
+                                        choice.clone()
+                                    };
+                                    if ui.button(label).clicked() {
                                         response_to_send = Some(HarnessGateResponse::input(choice.clone()));
                                         keep_open = false;
                                     }
@@ -1154,11 +1270,12 @@ impl SfAgentIdeApp {
                         }
                         if gate.req.allow_custom || gate.req.choices.is_none() {
                             ui.horizontal(|ui| {
-                                ui.add(
+                                let te = ui.add(
                                     egui::TextEdit::singleline(&mut gate.input_text)
                                         .desired_width(340.0)
                                         .hint_text("Enter response..."),
                                 );
+                                text_focused |= te.has_focus();
                                 if ui.button("Submit").clicked() {
                                     response_to_send = Some(HarnessGateResponse::input(gate.input_text.trim()));
                                     keep_open = false;
@@ -1167,10 +1284,85 @@ impl SfAgentIdeApp {
                         }
                     }
                 }
+
+                ui.add_space(6.0);
+                ui.separator();
+                let has_choices = gate.req.choices.as_ref().is_some_and(|c| !c.is_empty());
+                let hint = harness_gate_shortcut_hint(
+                    gate.req.kind,
+                    has_choices,
+                    !gate.feedback_text.trim().is_empty(),
+                );
+                ui.label(RichText::new(hint).color(p.on_surface_variant).size(10.0));
             });
+
+        if copied_pr_url {
+            self.toast(ToastKind::Info, "Copied", "PR URL copied to clipboard.");
+        }
+
+        if response_to_send.is_none() && keep_open && !gate.minimized {
+            const DIGIT_KEYS: [egui::Key; 9] = [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+                egui::Key::Num9,
+            ];
+            let (ctrl_enter, esc, digit_choice_idx) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.mac_cmd),
+                    i.key_pressed(egui::Key::Escape),
+                    DIGIT_KEYS.iter().position(|&k| i.key_pressed(k)),
+                )
+            });
+            let choice_count = gate.req.choices.as_ref().map_or(0, Vec::len);
+            match resolve_harness_gate_shortcut(HarnessGateShortcutInput {
+                kind: gate.req.kind,
+                ctrl_enter,
+                esc,
+                digit_choice_idx,
+                choice_count,
+                allow_custom: gate.req.allow_custom,
+                has_input_text: !gate.input_text.trim().is_empty(),
+                has_feedback_text: !gate.feedback_text.trim().is_empty(),
+                text_focused,
+            }) {
+                HarnessGateShortcutAction::None => {}
+                HarnessGateShortcutAction::Minimize => {
+                    gate.minimized = true;
+                }
+                HarnessGateShortcutAction::Approve => {
+                    response_to_send = Some(if matches!(gate.req.kind, HarnessGateKind::Review) {
+                        HarnessGateResponse::review_approve()
+                    } else {
+                        HarnessGateResponse::approve()
+                    });
+                    keep_open = false;
+                }
+                HarnessGateShortcutAction::RequestRevision => {
+                    response_to_send = Some(HarnessGateResponse::review_revise(gate.feedback_text.trim()));
+                    keep_open = false;
+                }
+                HarnessGateShortcutAction::SubmitInput => {
+                    response_to_send = Some(HarnessGateResponse::input(gate.input_text.trim()));
+                    keep_open = false;
+                }
+                HarnessGateShortcutAction::SelectChoice(idx) => {
+                    if let Some(choice) = gate.req.choices.as_ref().and_then(|c| c.get(idx)) {
+                        response_to_send = Some(HarnessGateResponse::input(choice.clone()));
+                        keep_open = false;
+                    }
+                }
+            }
+        }
 
         if let Some(resp) = response_to_send
             && let Err(err) = gate.req.bridge.respond_gate(&gate.req.gate_id, resp) {
+                keep_open = true;
                 self.toast(ToastKind::Error, "Harness Gate Error", err.to_string());
             }
         if keep_open {
@@ -1964,5 +2156,169 @@ pub(super) fn render_markdown_preview(ui: &mut egui::Ui, text: &str, p: CobaltFo
         } else {
             ui.label(RichText::new(line).color(p.on_surface).size(13.0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_gate_shortcut_esc_minimizes_all_kinds() {
+        for kind in [
+            HarnessGateKind::Approval,
+            HarnessGateKind::Review,
+            HarnessGateKind::Input,
+        ] {
+            let act = resolve_harness_gate_shortcut(HarnessGateShortcutInput {
+                kind,
+                ctrl_enter: true,
+                esc: true,
+                digit_choice_idx: Some(0),
+                choice_count: 3,
+                allow_custom: true,
+                has_input_text: true,
+                has_feedback_text: true,
+                text_focused: true,
+            });
+            assert_eq!(act, HarnessGateShortcutAction::Minimize);
+        }
+    }
+
+    #[test]
+    fn harness_gate_shortcut_ctrl_enter_resolves_approval_and_review() {
+        assert_eq!(
+            resolve_harness_gate_shortcut(HarnessGateShortcutInput {
+                kind: HarnessGateKind::Approval,
+                ctrl_enter: true,
+                esc: false,
+                digit_choice_idx: None,
+                choice_count: 0,
+                allow_custom: false,
+                has_input_text: false,
+                has_feedback_text: false,
+                text_focused: false,
+            }),
+            HarnessGateShortcutAction::Approve
+        );
+
+        assert_eq!(
+            resolve_harness_gate_shortcut(HarnessGateShortcutInput {
+                kind: HarnessGateKind::Review,
+                ctrl_enter: true,
+                esc: false,
+                digit_choice_idx: None,
+                choice_count: 0,
+                allow_custom: false,
+                has_input_text: false,
+                has_feedback_text: false,
+                text_focused: true,
+            }),
+            HarnessGateShortcutAction::Approve
+        );
+
+        assert_eq!(
+            resolve_harness_gate_shortcut(HarnessGateShortcutInput {
+                kind: HarnessGateKind::Review,
+                ctrl_enter: true,
+                esc: false,
+                digit_choice_idx: None,
+                choice_count: 0,
+                allow_custom: false,
+                has_input_text: false,
+                has_feedback_text: true,
+                text_focused: true,
+            }),
+            HarnessGateShortcutAction::RequestRevision
+        );
+    }
+
+    #[test]
+    fn harness_gate_shortcut_input_digit_and_submit() {
+        assert_eq!(
+            resolve_harness_gate_shortcut(HarnessGateShortcutInput {
+                kind: HarnessGateKind::Input,
+                ctrl_enter: false,
+                esc: false,
+                digit_choice_idx: Some(1),
+                choice_count: 3,
+                allow_custom: true,
+                has_input_text: false,
+                has_feedback_text: false,
+                text_focused: false,
+            }),
+            HarnessGateShortcutAction::SelectChoice(1)
+        );
+
+        // Digit keys must not fire while typing in custom input.
+        assert_eq!(
+            resolve_harness_gate_shortcut(HarnessGateShortcutInput {
+                kind: HarnessGateKind::Input,
+                ctrl_enter: false,
+                esc: false,
+                digit_choice_idx: Some(1),
+                choice_count: 3,
+                allow_custom: true,
+                has_input_text: false,
+                has_feedback_text: false,
+                text_focused: true,
+            }),
+            HarnessGateShortcutAction::None
+        );
+
+        // Out-of-bounds digit choice is ignored.
+        assert_eq!(
+            resolve_harness_gate_shortcut(HarnessGateShortcutInput {
+                kind: HarnessGateKind::Input,
+                ctrl_enter: false,
+                esc: false,
+                digit_choice_idx: Some(4),
+                choice_count: 2,
+                allow_custom: false,
+                has_input_text: false,
+                has_feedback_text: false,
+                text_focused: false,
+            }),
+            HarnessGateShortcutAction::None
+        );
+
+        // Ctrl+Enter submits custom input only when non-empty.
+        assert_eq!(
+            resolve_harness_gate_shortcut(HarnessGateShortcutInput {
+                kind: HarnessGateKind::Input,
+                ctrl_enter: true,
+                esc: false,
+                digit_choice_idx: None,
+                choice_count: 2,
+                allow_custom: true,
+                has_input_text: true,
+                has_feedback_text: false,
+                text_focused: true,
+            }),
+            HarnessGateShortcutAction::SubmitInput
+        );
+        assert_eq!(
+            resolve_harness_gate_shortcut(HarnessGateShortcutInput {
+                kind: HarnessGateKind::Input,
+                ctrl_enter: true,
+                esc: false,
+                digit_choice_idx: None,
+                choice_count: 2,
+                allow_custom: true,
+                has_input_text: false,
+                has_feedback_text: false,
+                text_focused: true,
+            }),
+            HarnessGateShortcutAction::None
+        );
+    }
+
+    #[test]
+    fn harness_gate_shortcut_hints_reflect_context() {
+        assert!(harness_gate_shortcut_hint(HarnessGateKind::Approval, false, false).contains("Approve"));
+        assert!(harness_gate_shortcut_hint(HarnessGateKind::Review, false, false).contains("Approve"));
+        assert!(harness_gate_shortcut_hint(HarnessGateKind::Review, false, true).contains("Request Revision"));
+        assert!(harness_gate_shortcut_hint(HarnessGateKind::Input, true, false).contains("1-9"));
+        assert!(!harness_gate_shortcut_hint(HarnessGateKind::Input, false, false).contains("1-9"));
     }
 }

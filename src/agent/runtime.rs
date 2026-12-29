@@ -112,15 +112,7 @@ pub fn spawn_agent_turn(tx: Sender<BridgeEvent>, req: AgentTurnRequest) -> Agent
             let _ = tx.send(BridgeEvent::AgentTurnFinished {
                 session_id: sid,
                 ok: outcome.started && outcome.success,
-                reply: if outcome.started && outcome.success {
-                    Some(if outcome.aborted {
-                        "Bille's Agent Harness run cancelled.".to_string()
-                    } else {
-                        "Bille's Agent Harness run completed.".to_string()
-                    })
-                } else {
-                    None
-                },
+                reply: finalize_harness_reply(&outcome),
                 error: if !outcome.started {
                     Some(outcome.error.unwrap_or_else(|| {
                         "Could not start Bille's Agent Harness. Ensure `SF agent harness` is built (`dist/cli.js`) or `billes-harness` is on PATH.".to_string()
@@ -132,7 +124,7 @@ pub fn spawn_agent_turn(tx: Sender<BridgeEvent>, req: AgentTurnRequest) -> Agent
                 } else {
                     None
                 },
-                usage_tokens: 0,
+                usage_tokens: outcome.usage_tokens,
             });
             let _ = tx.send(BridgeEvent::CommandFinished);
             return;
@@ -145,16 +137,23 @@ pub fn spawn_agent_turn(tx: Sender<BridgeEvent>, req: AgentTurnRequest) -> Agent
                     let _ = tx.send(BridgeEvent::AgentTurnFinished {
                         session_id: sid,
                         ok: outcome.success,
-                        reply: outcome.success.then(|| {
-                            if outcome.aborted {
-                                "Bille's Agent Harness run cancelled.".to_string()
-                            } else {
-                                "Bille's Agent Harness run completed.".to_string()
-                            }
-                        }),
+                        reply: finalize_harness_reply(&outcome),
                         error: (!outcome.success).then(|| {
                             outcome.error.unwrap_or_else(|| "Bille's Agent Harness run failed.".to_string())
                         }),
+                        usage_tokens: outcome.usage_tokens,
+                    });
+                    let _ = tx.send(BridgeEvent::CommandFinished);
+                    return;
+                }
+                if req.config.provider == AiProvider::CliHarness {
+                    let _ = tx.send(BridgeEvent::AgentTurnFinished {
+                        session_id: sid,
+                        ok: false,
+                        reply: None,
+                        error: Some(outcome.error.unwrap_or_else(|| {
+                            "Could not start Bille's Agent Harness. Ensure `SF agent harness` is built (`dist/cli.js`) or `billes-harness` is on PATH.".to_string()
+                        })),
                         usage_tokens: 0,
                     });
                     let _ = tx.send(BridgeEvent::CommandFinished);
@@ -389,11 +388,586 @@ pub fn spawn_agent_turn(tx: Sender<BridgeEvent>, req: AgentTurnRequest) -> Agent
     handle
 }
 
+#[derive(Debug, Clone)]
 struct HarnessRunOutcome {
     started: bool,
     success: bool,
     aborted: bool,
+    streamed_markdown: bool,
     error: Option<String>,
+    usage_tokens: u64,
+}
+
+fn finalize_harness_reply(outcome: &HarnessRunOutcome) -> Option<String> {
+    if !(outcome.started && outcome.success) {
+        return None;
+    }
+    if outcome.streamed_markdown {
+        return None;
+    }
+    Some(if outcome.aborted {
+        "Bille's Agent Harness run cancelled.".to_string()
+    } else {
+        "Bille's Agent Harness run completed.".to_string()
+    })
+}
+
+struct HarnessBridgeSessionState {
+    session_id: String,
+    start_request_id: String,
+    default_model: String,
+    bridge_ready: bool,
+    run_started: bool,
+    finished: bool,
+    active_gate_id: Option<String>,
+    unknown_event_warned: bool,
+    last_package_error: Option<String>,
+    outcome: HarnessRunOutcome,
+}
+
+impl HarnessBridgeSessionState {
+    fn new(session_id: String, start_request_id: String, default_model: String) -> Self {
+        Self {
+            session_id,
+            start_request_id,
+            default_model,
+            bridge_ready: false,
+            run_started: false,
+            finished: false,
+            active_gate_id: None,
+            unknown_event_warned: false,
+            last_package_error: None,
+            outcome: HarnessRunOutcome {
+                started: true,
+                success: true,
+                aborted: false,
+                streamed_markdown: false,
+                error: None,
+                usage_tokens: 0,
+            },
+        }
+    }
+
+    fn clear_active_gate(&mut self, tx: &Sender<BridgeEvent>) {
+        if let Some(gate_id) = self.active_gate_id.take() {
+            let _ = tx.send(BridgeEvent::HarnessGateResolved { gate_id });
+        }
+    }
+
+    fn mark_disconnected(&mut self, tx: &Sender<BridgeEvent>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.outcome.success = false;
+        if !self.run_started {
+            self.outcome.started = false;
+        }
+        self.clear_active_gate(tx);
+        let default_msg = if !self.bridge_ready {
+            "Harness bridge exited before BridgeReady (verify Node.js / billes-harness CLI)."
+        } else if !self.run_started {
+            "Harness bridge disconnected before RunStarted."
+        } else {
+            "Harness bridge disconnected unexpectedly before RunFinished."
+        };
+        let msg = self
+            .outcome
+            .error
+            .get_or_insert_with(|| default_msg.to_string())
+            .clone();
+        let _ = tx.send(BridgeEvent::LogLine(format!("[harness:error] {msg}")));
+        let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+            session_id: self.session_id.clone(),
+            entry: AgentTimelineEntry {
+                timestamp: "bridge".to_string(),
+                role: "harness".to_string(),
+                package_id: None,
+                kind: "error".to_string(),
+                title: "Bridge Disconnected".to_string(),
+                detail: msg,
+                status: "error".to_string(),
+                duration_ms: None,
+            },
+        });
+    }
+}
+
+fn handle_harness_adapter_event(
+    state: &mut HarnessBridgeSessionState,
+    ev: AdapterBridgeEvent,
+    tx: &Sender<BridgeEvent>,
+    bridge: &Arc<HarnessBridge>,
+) {
+    let sid = &state.session_id;
+    match ev {
+        AdapterBridgeEvent::BridgeReady {
+            protocol_version,
+            workspace_root,
+        } => {
+            state.bridge_ready = true;
+            let _ = tx.send(BridgeEvent::LogLine(format!(
+                "[harness] Bridge v{protocol_version} ready at {workspace_root}"
+            )));
+            let major = protocol_version.split('.').next().unwrap_or("");
+            if !major.is_empty() && major != "1" {
+                let msg = format!(
+                    "Harness bridge protocol v{protocol_version} may be incompatible with IDE adapter (expected v1.x)."
+                );
+                let _ = tx.send(BridgeEvent::LogLine(format!("[harness:protocol] {msg}")));
+                let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+                    session_id: sid.clone(),
+                    entry: AgentTimelineEntry {
+                        timestamp: "protocol".to_string(),
+                        role: "harness".to_string(),
+                        package_id: None,
+                        kind: "warning".to_string(),
+                        title: "Protocol Version Mismatch".to_string(),
+                        detail: msg,
+                        status: "warning".to_string(),
+                        duration_ms: None,
+                    },
+                });
+            }
+        }
+        AdapterBridgeEvent::RunStarted {
+            feature_request,
+            flow_mode,
+            agent_role,
+            resume_spec_id,
+            ..
+        } => {
+            state.run_started = true;
+            state.outcome.started = true;
+            let flow = flow_mode.as_deref().unwrap_or("sdd");
+            let role = agent_role.as_deref().unwrap_or("auto");
+            let target = resume_spec_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(feature_request.as_str());
+            let detail = format!("flow={flow}, role={role}: {target}");
+            let _ = tx.send(BridgeEvent::LogLine(format!("[harness] RunStarted ({detail})")));
+            let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+                session_id: sid.clone(),
+                entry: AgentTimelineEntry {
+                    timestamp: "start".to_string(),
+                    role: role.to_string(),
+                    package_id: None,
+                    kind: "status".to_string(),
+                    title: "Run Started".to_string(),
+                    detail,
+                    status: "info".to_string(),
+                    duration_ms: None,
+                },
+            });
+        }
+        AdapterBridgeEvent::Ack {
+            request_id,
+            ok,
+            detail,
+        } => {
+            if !ok {
+                let msg = detail.unwrap_or_else(|| "Harness command rejected.".to_string());
+                let _ = tx.send(BridgeEvent::LogLine(format!("[harness:ack:rejected] {msg}")));
+                let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+                    session_id: sid.clone(),
+                    entry: AgentTimelineEntry {
+                        timestamp: "ack".to_string(),
+                        role: "harness".to_string(),
+                        package_id: None,
+                        kind: "error".to_string(),
+                        title: "Command Rejected".to_string(),
+                        detail: msg.clone(),
+                        status: "error".to_string(),
+                        duration_ms: None,
+                    },
+                });
+                if request_id.as_deref() == Some(state.start_request_id.as_str()) {
+                    state.outcome.started = false;
+                    state.outcome.success = false;
+                    state.outcome.error = Some(msg);
+                    state.finished = true;
+                }
+            }
+        }
+        AdapterBridgeEvent::Status { message, stage_index } => {
+            state.run_started = true;
+            let _ = tx.send(BridgeEvent::LogLine(format!(
+                "[harness] [stage {stage_index}] {message}"
+            )));
+            let _ = tx.send(BridgeEvent::HarnessStatusUpdate {
+                session_id: sid.clone(),
+                stage_index,
+                message: message.clone(),
+            });
+            let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+                session_id: sid.clone(),
+                entry: AgentTimelineEntry {
+                    timestamp: "stage".to_string(),
+                    role: format!("stage-{stage_index}"),
+                    package_id: None,
+                    kind: "status".to_string(),
+                    title: format!("Stage {stage_index}"),
+                    detail: message.clone(),
+                    status: "info".to_string(),
+                    duration_ms: None,
+                },
+            });
+            let _ = tx.send(BridgeEvent::AgentStep(AgentStepTelemetry {
+                role: format!("stage-{stage_index}"),
+                model: state.default_model.clone(),
+                rule: "harness_bridge".to_string(),
+                status: message,
+                tokens: 0,
+            }));
+        }
+        AdapterBridgeEvent::Markdown { chunk } => {
+            state.run_started = true;
+            if !chunk.is_empty() {
+                state.outcome.streamed_markdown = true;
+            }
+            let _ = tx.send(BridgeEvent::AgentStreamDelta {
+                session_id: sid.clone(),
+                delta: chunk,
+            });
+        }
+        AdapterBridgeEvent::ToolActivity {
+            id,
+            role,
+            package_id,
+            tool_name,
+            summary,
+            status,
+            duration_ms,
+            timestamp,
+        } => {
+            state.run_started = true;
+            let status_str = match status {
+                ToolActivityStatus::Running => "running",
+                ToolActivityStatus::Done => "done",
+                ToolActivityStatus::Error => "error",
+            };
+            let _ = tx.send(BridgeEvent::LogLine(format!(
+                "[harness:{role}] {tool_name} ({status_str}): {summary}"
+            )));
+            let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+                session_id: sid.clone(),
+                entry: AgentTimelineEntry {
+                    timestamp,
+                    role: role.clone(),
+                    package_id,
+                    kind: "tool".to_string(),
+                    title: tool_name.clone(),
+                    detail: summary.clone(),
+                    status: status_str.to_string(),
+                    duration_ms,
+                },
+            });
+            if status == ToolActivityStatus::Running {
+                let _ = tx.send(BridgeEvent::AgentToolCall {
+                    session_id: sid.clone(),
+                    call_id: id,
+                    tool_name: format!("{role}:{tool_name}"),
+                    args_summary: summary.clone(),
+                    requires_approval: false,
+                });
+            } else {
+                let _ = tx.send(BridgeEvent::AgentToolResult {
+                    session_id: sid.clone(),
+                    call_id: id,
+                    tool_name: format!("{role}:{tool_name}"),
+                    ok: status == ToolActivityStatus::Done,
+                    summary: format!(
+                        "{summary}{}",
+                        duration_ms.map(|d| format!(" ({d}ms)")).unwrap_or_default()
+                    ),
+                });
+            }
+            let _ = tx.send(BridgeEvent::AgentStep(AgentStepTelemetry {
+                role,
+                model: tool_name,
+                rule: "tool".to_string(),
+                status: format!(
+                    "{status_str}: {summary}{}",
+                    duration_ms.map(|d| format!(" ({d}ms)")).unwrap_or_default()
+                ),
+                tokens: 0,
+            }));
+        }
+        AdapterBridgeEvent::CycleUpdate { cycle, max_cycles } => {
+            let _ = tx.send(BridgeEvent::HarnessCycleUpdate {
+                session_id: sid.clone(),
+                cycle,
+                max_cycles,
+            });
+        }
+        AdapterBridgeEvent::ModelUsed {
+            role,
+            tier,
+            model,
+            timestamp,
+            ..
+        } => {
+            let _ = tx.send(BridgeEvent::HarnessModelUsed {
+                session_id: sid.clone(),
+                role: role.clone(),
+                tier: tier.clone(),
+                model: model.clone(),
+            });
+            let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+                session_id: sid.clone(),
+                entry: AgentTimelineEntry {
+                    timestamp,
+                    role: role.clone(),
+                    package_id: None,
+                    kind: "model".to_string(),
+                    title: format!("Model: {model}"),
+                    detail: format!("tier={tier}"),
+                    status: "info".to_string(),
+                    duration_ms: None,
+                },
+            });
+            let _ = tx.send(BridgeEvent::AgentStep(AgentStepTelemetry {
+                role,
+                model,
+                rule: tier,
+                status: "model_selected".to_string(),
+                tokens: 0,
+            }));
+        }
+        AdapterBridgeEvent::WorkflowUsage { usage } => {
+            let total_tokens = usage
+                .get("totalTokens")
+                .or_else(|| usage.get("total_tokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let cost_usd = usage
+                .get("estimatedCostUsd")
+                .or_else(|| usage.get("costUsd"))
+                .or_else(|| usage.get("totalCostUsd"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            if total_tokens > 0 {
+                state.outcome.usage_tokens = state.outcome.usage_tokens.max(total_tokens);
+            }
+            let _ = tx.send(BridgeEvent::HarnessUsageUpdate {
+                session_id: sid.clone(),
+                total_tokens,
+                cost_usd,
+            });
+        }
+        AdapterBridgeEvent::ContextWindow { breakdown } => {
+            let used_tokens = breakdown
+                .get("usedTokens")
+                .or_else(|| breakdown.get("totalTokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let max_tokens = breakdown
+                .get("maxTokens")
+                .or_else(|| breakdown.get("limitTokens"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let _ = tx.send(BridgeEvent::HarnessContextUpdate {
+                session_id: sid.clone(),
+                used_tokens,
+                max_tokens,
+            });
+        }
+        AdapterBridgeEvent::PackageStatus {
+            package_id,
+            kind,
+            title,
+            specialty,
+            status,
+            cycle,
+            error_summary,
+        } => {
+            state.run_started = true;
+            let kind_str = match kind {
+                PackageKind::Developer => "developer",
+                PackageKind::Tester => "tester",
+            };
+            let st = match status {
+                PackageStatus::Pending => "pending",
+                PackageStatus::Running => "running",
+                PackageStatus::Passed => "passed",
+                PackageStatus::Failed => "failed",
+            };
+            let detail = error_summary.clone().unwrap_or_default();
+            if status == PackageStatus::Failed && !detail.trim().is_empty() {
+                state.last_package_error = Some(format!("{title}: {detail}"));
+            }
+            let _ = tx.send(BridgeEvent::LogLine(format!(
+                "[harness] Package `{title}` (cycle {cycle}): {st} {detail}"
+            )));
+            let _ = tx.send(BridgeEvent::HarnessPackageUpdate {
+                session_id: sid.clone(),
+                package_id,
+                kind: kind_str.to_string(),
+                title,
+                specialty,
+                status: st.to_string(),
+                cycle,
+                error_summary,
+            });
+        }
+        AdapterBridgeEvent::GateRequest {
+            gate_id,
+            kind,
+            title,
+            description,
+            choices,
+            default_value,
+            allow_custom,
+            is_deploy_gate,
+            is_org_selection_gate,
+            is_interactive_chat,
+            pr_url,
+        } => {
+            state.run_started = true;
+            state.active_gate_id = Some(gate_id.clone());
+            let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+                session_id: sid.clone(),
+                entry: AgentTimelineEntry {
+                    timestamp: "gate".to_string(),
+                    role: "harness".to_string(),
+                    package_id: None,
+                    kind: "gate".to_string(),
+                    title: format!("Gate: {title}"),
+                    detail: description.clone(),
+                    status: "running".to_string(),
+                    duration_ms: None,
+                },
+            });
+            let _ = tx.send(BridgeEvent::HarnessGateRequest(HarnessGateRequestData {
+                bridge: Arc::clone(bridge),
+                gate_id,
+                kind,
+                title,
+                description,
+                choices,
+                default_value,
+                allow_custom: allow_custom.unwrap_or(false),
+                is_deploy_gate: is_deploy_gate.unwrap_or(false),
+                is_org_selection_gate: is_org_selection_gate.unwrap_or(false),
+                is_interactive_chat: is_interactive_chat.unwrap_or(false),
+                pr_url,
+            }));
+        }
+        AdapterBridgeEvent::GateResolved { gate_id } => {
+            if state.active_gate_id.as_deref() == Some(gate_id.as_str()) {
+                state.active_gate_id = None;
+            }
+            let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+                session_id: sid.clone(),
+                entry: AgentTimelineEntry {
+                    timestamp: "gate".to_string(),
+                    role: "harness".to_string(),
+                    package_id: None,
+                    kind: "gate".to_string(),
+                    title: "Gate Resolved".to_string(),
+                    detail: gate_id.clone(),
+                    status: "done".to_string(),
+                    duration_ms: None,
+                },
+            });
+            let _ = tx.send(BridgeEvent::HarnessGateResolved { gate_id });
+        }
+        AdapterBridgeEvent::SpecUpdated { spec } => {
+            if let Some(summary) = parse_harness_spec_summary(&spec) {
+                let _ = tx.send(BridgeEvent::HarnessSpecUpserted(summary));
+            }
+        }
+        AdapterBridgeEvent::SpecsUpdated { specs } => {
+            if let Some(arr) = specs.as_array() {
+                let parsed: Vec<_> = arr.iter().filter_map(parse_harness_spec_summary).collect();
+                let _ = tx.send(BridgeEvent::HarnessSpecsLoaded(parsed));
+            }
+        }
+        AdapterBridgeEvent::BridgeError { request_id, message } => {
+            let _ = tx.send(BridgeEvent::LogLine(format!("[harness:error] {message}")));
+            let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+                session_id: sid.clone(),
+                entry: AgentTimelineEntry {
+                    timestamp: "error".to_string(),
+                    role: "harness".to_string(),
+                    package_id: None,
+                    kind: "error".to_string(),
+                    title: "Bridge Error".to_string(),
+                    detail: message.clone(),
+                    status: "error".to_string(),
+                    duration_ms: None,
+                },
+            });
+            state.outcome.error.get_or_insert_with(|| message.clone());
+            // If the start_run request itself was rejected (or failed before RunStarted),
+            // the harness will never emit RunFinished, so exit immediately instead of hanging.
+            if request_id.as_deref() == Some(state.start_request_id.as_str())
+                || (!state.run_started && request_id.is_none())
+            {
+                state.outcome.started = false;
+                state.outcome.success = false;
+                state.finished = true;
+                state.clear_active_gate(tx);
+            }
+        }
+        AdapterBridgeEvent::RunFinished {
+            success,
+            error,
+            aborted,
+        } => {
+            let is_aborted = aborted.unwrap_or(false);
+            let _ = tx.send(BridgeEvent::LogLine(format!(
+                "[harness] RunFinished success={success} aborted={is_aborted} err={}",
+                error.as_deref().unwrap_or("")
+            )));
+            state.outcome.success = success;
+            state.outcome.aborted = is_aborted;
+            if error.is_some() {
+                state.outcome.error = error;
+            } else if !success && state.outcome.error.is_none() {
+                state.outcome.error = state.last_package_error.take();
+            }
+            state.finished = true;
+            state.clear_active_gate(tx);
+        }
+        AdapterBridgeEvent::Pong {
+            request_id,
+            timestamp,
+        } => {
+            let req = request_id.as_deref().unwrap_or("-");
+            let _ = tx.send(BridgeEvent::LogLine(format!(
+                "[harness] Pong ({req}) at {timestamp}"
+            )));
+        }
+        AdapterBridgeEvent::ApiResponse {
+            request_id, status, ..
+        } => {
+            let _ = tx.send(BridgeEvent::LogLine(format!(
+                "[harness] ApiResponse ({request_id}) HTTP {status}"
+            )));
+        }
+        AdapterBridgeEvent::Unknown => {
+            if !state.unknown_event_warned {
+                state.unknown_event_warned = true;
+                let msg = "Received unrecognized BridgeEvent (protocol drift between IDE and billes-harness).";
+                let _ = tx.send(BridgeEvent::LogLine(format!("[harness:protocol] {msg}")));
+                let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+                    session_id: sid.clone(),
+                    entry: AgentTimelineEntry {
+                        timestamp: "protocol".to_string(),
+                        role: "harness".to_string(),
+                        package_id: None,
+                        kind: "warning".to_string(),
+                        title: "Protocol Drift".to_string(),
+                        detail: msg.to_string(),
+                        status: "warning".to_string(),
+                        duration_ms: None,
+                    },
+                });
+            }
+        }
+    }
 }
 
 fn parse_harness_spec_summary(val: &serde_json::Value) -> Option<crate::harness_bridge::HarnessSpecSummary> {
@@ -459,7 +1033,9 @@ fn try_run_cli_harness(
                 started: false,
                 success: false,
                 aborted: false,
+                streamed_markdown: false,
                 error: Some(err.to_string()),
+                usage_tokens: 0,
             };
         }
     };
@@ -470,7 +1046,9 @@ fn try_run_cli_harness(
             started: false,
             success: false,
             aborted: false,
+            streamed_markdown: false,
             error: Some("Failed to acquire harness event receiver.".to_string()),
+            usage_tokens: 0,
         };
     };
 
@@ -484,7 +1062,7 @@ fn try_run_cli_harness(
             .collect()
     });
 
-    if let Err(err) = bridge.start_run(StartRunParams {
+    let start_request_id = match bridge.start_run(StartRunParams {
         feature_request: (!req.prompt.trim().is_empty()).then(|| req.prompt.trim().to_string()),
         flow_mode: Some(flow_arg.to_string()),
         agent_role: req.harness_role.clone().filter(|r| !r.is_empty() && r != "auto"),
@@ -498,322 +1076,77 @@ fn try_run_cli_harness(
         model_override: model_override.map(str::to_string),
         provider_override: provider_override.map(str::to_string),
     }) {
-        let _ = tx.send(BridgeEvent::LogLine(format!(
-            "[harness] Failed to send start_run: {err}"
-        )));
-        let _ = bridge.shutdown();
-        return HarnessRunOutcome {
-            started: false,
-            success: false,
-            aborted: false,
-            error: Some(err.to_string()),
-        };
-    }
+        Ok(req_id) => req_id,
+        Err(err) => {
+            let _ = tx.send(BridgeEvent::LogLine(format!(
+                "[harness] Failed to send start_run: {err}"
+            )));
+            let _ = bridge.shutdown();
+            return HarnessRunOutcome {
+                started: false,
+                success: false,
+                aborted: false,
+                streamed_markdown: false,
+                error: Some(err.to_string()),
+                usage_tokens: 0,
+            };
+        }
+    };
 
-    let mut run_success = true;
-    let mut run_aborted = false;
-    let mut run_error: Option<String> = None;
+    let mut state = HarnessBridgeSessionState::new(
+        req.session_id.clone(),
+        start_request_id,
+        req.config.model.clone(),
+    );
+
+    let mut cancel_deadline: Option<std::time::Instant> = None;
 
     loop {
-        if cancel_flag.load(Ordering::Relaxed) {
-            let _ = bridge.cancel_run();
-            let _ = tx.send(BridgeEvent::LogLine("[harness] Cancellation requested.".to_string()));
-            run_aborted = true;
+        if cancel_deadline.is_none() && cancel_flag.load(Ordering::Relaxed) {
+            if let Err(err) = bridge.cancel_run() {
+                let _ = tx.send(BridgeEvent::LogLine(format!(
+                    "[harness] Failed to send cancel_run: {err}"
+                )));
+            } else {
+                let _ = tx.send(BridgeEvent::LogLine(
+                    "[harness] Cancellation requested; draining trailing events.".to_string(),
+                ));
+            }
+            state.outcome.aborted = true;
+            cancel_deadline = Some(std::time::Instant::now() + Duration::from_millis(1500));
+        }
+
+        if let Some(deadline) = cancel_deadline
+            && std::time::Instant::now() >= deadline
+        {
+            state.finished = true;
+            state.clear_active_gate(tx);
             break;
         }
 
         match rx.recv_timeout(Duration::from_millis(120)) {
-            Ok(ev) => match ev {
-                AdapterBridgeEvent::BridgeReady {
-                    protocol_version,
-                    workspace_root,
-                } => {
-                    let _ = tx.send(BridgeEvent::LogLine(format!(
-                        "[harness] Bridge v{protocol_version} ready at {workspace_root}"
-                    )));
-                }
-                AdapterBridgeEvent::Status { message, stage_index } => {
-                    let _ = tx.send(BridgeEvent::LogLine(format!(
-                        "[harness] [stage {stage_index}] {message}"
-                    )));
-                    let _ = tx.send(BridgeEvent::HarnessStatusUpdate {
-                        session_id: req.session_id.clone(),
-                        stage_index,
-                        message: message.clone(),
-                    });
-                    let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
-                        session_id: req.session_id.clone(),
-                        entry: AgentTimelineEntry {
-                            timestamp: "stage".to_string(),
-                            role: format!("stage-{stage_index}"),
-                            package_id: None,
-                            kind: "status".to_string(),
-                            title: format!("Stage {stage_index}"),
-                            detail: message.clone(),
-                            status: "info".to_string(),
-                            duration_ms: None,
-                        },
-                    });
-                    let _ = tx.send(BridgeEvent::AgentStep(AgentStepTelemetry {
-                        role: format!("stage-{stage_index}"),
-                        model: req.config.model.clone(),
-                        rule: "harness_bridge".to_string(),
-                        status: message,
-                        tokens: 0,
-                    }));
-                }
-                AdapterBridgeEvent::Markdown { chunk } => {
-                    let _ = tx.send(BridgeEvent::AgentStreamDelta {
-                        session_id: req.session_id.clone(),
-                        delta: chunk,
-                    });
-                }
-                AdapterBridgeEvent::ToolActivity {
-                    id,
-                    role,
-                    package_id,
-                    tool_name,
-                    summary,
-                    status,
-                    duration_ms,
-                    timestamp,
-                } => {
-                    let status_str = match status {
-                        ToolActivityStatus::Running => "running",
-                        ToolActivityStatus::Done => "done",
-                        ToolActivityStatus::Error => "error",
-                    };
-                    let _ = tx.send(BridgeEvent::LogLine(format!(
-                        "[harness:{role}] {tool_name} ({status_str}): {summary}"
-                    )));
-                    let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
-                        session_id: req.session_id.clone(),
-                        entry: AgentTimelineEntry {
-                            timestamp,
-                            role: role.clone(),
-                            package_id,
-                            kind: "tool".to_string(),
-                            title: tool_name.clone(),
-                            detail: summary.clone(),
-                            status: status_str.to_string(),
-                            duration_ms,
-                        },
-                    });
-                    if status == ToolActivityStatus::Running {
-                        let _ = tx.send(BridgeEvent::AgentToolCall {
-                            session_id: req.session_id.clone(),
-                            call_id: id,
-                            tool_name: format!("{role}:{tool_name}"),
-                            args_summary: summary.clone(),
-                            requires_approval: false,
-                        });
-                    } else {
-                        let _ = tx.send(BridgeEvent::AgentToolResult {
-                            session_id: req.session_id.clone(),
-                            call_id: id,
-                            tool_name: format!("{role}:{tool_name}"),
-                            ok: status == ToolActivityStatus::Done,
-                            summary: format!(
-                                "{summary}{}",
-                                duration_ms.map(|d| format!(" ({d}ms)")).unwrap_or_default()
-                            ),
-                        });
-                    }
-                    let _ = tx.send(BridgeEvent::AgentStep(AgentStepTelemetry {
-                        role,
-                        model: tool_name,
-                        rule: "tool".to_string(),
-                        status: format!(
-                            "{status_str}: {summary}{}",
-                            duration_ms.map(|d| format!(" ({d}ms)")).unwrap_or_default()
-                        ),
-                        tokens: 0,
-                    }));
-                }
-                AdapterBridgeEvent::CycleUpdate { cycle, max_cycles } => {
-                    let _ = tx.send(BridgeEvent::HarnessCycleUpdate {
-                        session_id: req.session_id.clone(),
-                        cycle,
-                        max_cycles,
-                    });
-                }
-                AdapterBridgeEvent::ModelUsed {
-                    role, tier, model, timestamp, ..
-                } => {
-                    let _ = tx.send(BridgeEvent::HarnessModelUsed {
-                        session_id: req.session_id.clone(),
-                        role: role.clone(),
-                        tier: tier.clone(),
-                        model: model.clone(),
-                    });
-                    let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
-                        session_id: req.session_id.clone(),
-                        entry: AgentTimelineEntry {
-                            timestamp,
-                            role: role.clone(),
-                            package_id: None,
-                            kind: "model".to_string(),
-                            title: format!("Model: {model}"),
-                            detail: format!("tier={tier}"),
-                            status: "info".to_string(),
-                            duration_ms: None,
-                        },
-                    });
-                    let _ = tx.send(BridgeEvent::AgentStep(AgentStepTelemetry {
-                        role,
-                        model,
-                        rule: tier,
-                        status: "model_selected".to_string(),
-                        tokens: 0,
-                    }));
-                }
-                AdapterBridgeEvent::WorkflowUsage { usage } => {
-                    let total_tokens = usage
-                        .get("totalTokens")
-                        .or_else(|| usage.get("total_tokens"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let cost_usd = usage
-                        .get("estimatedCostUsd")
-                        .or_else(|| usage.get("costUsd"))
-                        .or_else(|| usage.get("totalCostUsd"))
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0);
-                    let _ = tx.send(BridgeEvent::HarnessUsageUpdate {
-                        session_id: req.session_id.clone(),
-                        total_tokens,
-                        cost_usd,
-                    });
-                }
-                AdapterBridgeEvent::ContextWindow { breakdown } => {
-                    let used_tokens = breakdown
-                        .get("usedTokens")
-                        .or_else(|| breakdown.get("totalTokens"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let max_tokens = breakdown
-                        .get("maxTokens")
-                        .or_else(|| breakdown.get("limitTokens"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let _ = tx.send(BridgeEvent::HarnessContextUpdate {
-                        session_id: req.session_id.clone(),
-                        used_tokens,
-                        max_tokens,
-                    });
-                }
-                AdapterBridgeEvent::PackageStatus {
-                    package_id,
-                    kind,
-                    title,
-                    specialty,
-                    status,
-                    cycle,
-                    error_summary,
-                } => {
-                    let kind_str = match kind {
-                        PackageKind::Developer => "developer",
-                        PackageKind::Tester => "tester",
-                    };
-                    let st = match status {
-                        PackageStatus::Pending => "pending",
-                        PackageStatus::Running => "running",
-                        PackageStatus::Passed => "passed",
-                        PackageStatus::Failed => "failed",
-                    };
-                    let detail = error_summary.clone().unwrap_or_default();
-                    let _ = tx.send(BridgeEvent::LogLine(format!(
-                        "[harness] Package `{title}` (cycle {cycle}): {st} {detail}"
-                    )));
-                    let _ = tx.send(BridgeEvent::HarnessPackageUpdate {
-                        session_id: req.session_id.clone(),
-                        package_id,
-                        kind: kind_str.to_string(),
-                        title,
-                        specialty,
-                        status: st.to_string(),
-                        cycle,
-                        error_summary,
-                    });
-                }
-                AdapterBridgeEvent::GateRequest {
-                    gate_id,
-                    kind,
-                    title,
-                    description,
-                    choices,
-                    default_value,
-                    allow_custom,
-                    is_deploy_gate,
-                    is_org_selection_gate,
-                    is_interactive_chat,
-                    pr_url,
-                } => {
-                    let _ = tx.send(BridgeEvent::HarnessGateRequest(HarnessGateRequestData {
-                        bridge: Arc::clone(&bridge),
-                        gate_id,
-                        kind,
-                        title,
-                        description,
-                        choices,
-                        default_value,
-                        allow_custom: allow_custom.unwrap_or(false),
-                        is_deploy_gate: is_deploy_gate.unwrap_or(false),
-                        is_org_selection_gate: is_org_selection_gate.unwrap_or(false),
-                        is_interactive_chat: is_interactive_chat.unwrap_or(false),
-                        pr_url,
-                    }));
-                }
-                AdapterBridgeEvent::GateResolved { gate_id } => {
-                    let _ = tx.send(BridgeEvent::HarnessGateResolved { gate_id });
-                }
-                AdapterBridgeEvent::SpecUpdated { spec } => {
-                    if let Some(summary) = parse_harness_spec_summary(&spec) {
-                        let _ = tx.send(BridgeEvent::HarnessSpecUpserted(summary));
-                    }
-                }
-                AdapterBridgeEvent::SpecsUpdated { specs } => {
-                    if let Some(arr) = specs.as_array() {
-                        let parsed: Vec<_> = arr.iter().filter_map(parse_harness_spec_summary).collect();
-                        let _ = tx.send(BridgeEvent::HarnessSpecsLoaded(parsed));
-                    }
-                }
-                AdapterBridgeEvent::BridgeError { message, .. } => {
-                    let _ = tx.send(BridgeEvent::LogLine(format!("[harness:error] {message}")));
-                    run_error.get_or_insert(message);
-                }
-                AdapterBridgeEvent::RunFinished {
-                    success,
-                    error,
-                    aborted,
-                } => {
-                    let is_aborted = aborted.unwrap_or(false);
-                    let _ = tx.send(BridgeEvent::LogLine(format!(
-                        "[harness] RunFinished success={success} aborted={is_aborted} err={}",
-                        error.as_deref().unwrap_or("")
-                    )));
-                    run_success = success;
-                    run_aborted = is_aborted;
-                    if error.is_some() {
-                        run_error = error;
-                    }
+            Ok(ev) => {
+                handle_harness_adapter_event(&mut state, ev, tx, &bridge);
+                if state.finished {
                     break;
                 }
-                _ => {}
-            },
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if cancel_deadline.is_some() {
+                    state.finished = true;
+                    state.clear_active_gate(tx);
+                } else {
+                    state.mark_disconnected(tx);
+                }
+                break;
+            }
         }
     }
 
     let _ = bridge.shutdown();
     let _ = tx.send(BridgeEvent::GitRefreshed);
-    HarnessRunOutcome {
-        started: true,
-        success: run_success,
-        aborted: run_aborted,
-        error: run_error,
-    }
+    state.outcome
 }
 
 fn build_offline_fallback_reply(req: &AgentTurnRequest) -> String {
@@ -933,9 +1266,14 @@ pub fn spawn_ghost_suggestion(
     });
 }
 
-pub fn spawn_test_connection(tx: Sender<BridgeEvent>, config: LlmConfig) {
+pub fn spawn_test_connection(tx: Sender<BridgeEvent>, config: LlmConfig, workspace_root: PathBuf) {
     thread::spawn(move || {
-        let res = LlmClient::test_connection(&config);
+        let res = if config.provider == AiProvider::CliHarness {
+            let model_override = (!config.model.trim().is_empty()).then_some(config.model.as_str());
+            crate::harness_bridge::probe_harness_bridge(&workspace_root, None, model_override)
+        } else {
+            LlmClient::test_connection(&config)
+        };
         match res {
             Ok(msg) => {
                 let _ = tx.send(BridgeEvent::AiConnectionTestResult { ok: true, message: msg });
@@ -974,7 +1312,35 @@ fn local_ghost_completion(target_file: &str, prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_harness_spec_summary;
+    use super::{
+        finalize_harness_reply, handle_harness_adapter_event, parse_harness_spec_summary,
+        HarnessBridgeSessionState, HarnessRunOutcome,
+    };
+    use crate::harness_bridge::BridgeEvent;
+    use billes_harness_adapter::{
+        BridgeConfig, BridgeEvent as AdapterBridgeEvent, GateKind as AdapterGateKind, HarnessBridge,
+    };
+    use std::sync::{mpsc, Arc};
+
+    fn dummy_bridge() -> Arc<HarnessBridge> {
+        #[cfg(windows)]
+        let cfg = BridgeConfig {
+            program: "cmd".to_string(),
+            base_args: vec!["/C".to_string(), "exit 0".to_string()],
+            workspace_root: std::env::temp_dir(),
+            provider: None,
+            model: None,
+        };
+        #[cfg(not(windows))]
+        let cfg = BridgeConfig {
+            program: "true".to_string(),
+            base_args: Vec::new(),
+            workspace_root: std::env::temp_dir(),
+            provider: None,
+            model: None,
+        };
+        Arc::new(HarnessBridge::spawn(cfg).expect("spawn dummy bridge"))
+    }
 
     #[test]
     fn parses_harness_spec_summary_variants() {
@@ -989,5 +1355,596 @@ mod tests {
         assert_eq!(summary.title, "Add Lead Scoring");
         assert_eq!(summary.flow_mode, "SDD");
         assert_eq!(summary.status, "running");
+    }
+
+    #[test]
+    fn start_run_bridge_error_with_matching_request_id_terminates_immediately() {
+        let (tx, rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-1".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::BridgeError {
+                request_id: Some("rust-1".to_string()),
+                message: "featureRequest or resumeSpecId is required".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+
+        assert!(state.finished);
+        assert!(!state.outcome.started);
+        assert!(!state.outcome.success);
+        assert_eq!(
+            state.outcome.error.as_deref(),
+            Some("featureRequest or resumeSpecId is required")
+        );
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessTimelineEvent { entry, .. }
+                if entry.kind == "error" && entry.title == "Bridge Error"
+        )));
+    }
+
+    #[test]
+    fn start_run_rejected_ack_with_matching_request_id_terminates_immediately() {
+        let (tx, rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-1".to_string(),
+            "rust-7".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::Ack {
+                request_id: Some("rust-7".to_string()),
+                ok: false,
+                detail: Some("Workspace locked".to_string()),
+            },
+            &tx,
+            &bridge,
+        );
+
+        assert!(state.finished);
+        assert!(!state.outcome.started);
+        assert!(!state.outcome.success);
+        assert_eq!(state.outcome.error.as_deref(), Some("Workspace locked"));
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessTimelineEvent { entry, .. }
+                if entry.kind == "error" && entry.title == "Command Rejected"
+        )));
+    }
+
+    #[test]
+    fn unrelated_request_id_bridge_error_does_not_abort_running_session() {
+        let (tx, _rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-1".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::RunStarted {
+                feature_request: "Add Apex trigger".to_string(),
+                flow_mode: Some("sdd".to_string()),
+                agent_role: Some("architect".to_string()),
+                resume_spec_id: None,
+                skip_tests: None,
+            },
+            &tx,
+            &bridge,
+        );
+        assert!(state.run_started);
+        assert!(!state.finished);
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::BridgeError {
+                request_id: Some("rust-99".to_string()),
+                message: "Transient API warning".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+
+        assert!(!state.finished);
+        assert!(state.outcome.started);
+        assert_eq!(state.outcome.error.as_deref(), Some("Transient API warning"));
+    }
+
+    #[test]
+    fn unexpected_disconnect_before_run_finished_marks_failure() {
+        let (tx, rx) = mpsc::channel();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-1".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+        state.bridge_ready = true;
+        state.run_started = true;
+
+        state.mark_disconnected(&tx);
+        assert!(state.finished);
+        assert!(!state.outcome.success);
+        assert!(state
+            .outcome
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("disconnected unexpectedly")));
+        assert!(rx.try_iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessTimelineEvent { entry, .. }
+                if entry.kind == "error" && entry.title == "Bridge Disconnected"
+        )));
+
+        // Calling mark_disconnected after RunFinished preserves success=true.
+        let (tx2, _rx2) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut completed = HarnessBridgeSessionState::new(
+            "sess-2".to_string(),
+            "rust-2".to_string(),
+            "gpt-5".to_string(),
+        );
+        handle_harness_adapter_event(
+            &mut completed,
+            AdapterBridgeEvent::RunFinished {
+                success: true,
+                error: None,
+                aborted: None,
+            },
+            &tx2,
+            &bridge,
+        );
+        completed.mark_disconnected(&tx2);
+        assert!(completed.outcome.success);
+    }
+
+    #[test]
+    fn gate_request_and_resolved_track_active_gate_and_timeline() {
+        let (tx, rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-gate".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::GateRequest {
+                gate_id: "gate-42".to_string(),
+                kind: AdapterGateKind::Approval,
+                title: "Approve Spec".to_string(),
+                description: "Ready to implement?".to_string(),
+                choices: None,
+                default_value: None,
+                allow_custom: None,
+                is_deploy_gate: None,
+                is_org_selection_gate: None,
+                is_interactive_chat: None,
+                pr_url: None,
+            },
+            &tx,
+            &bridge,
+        );
+
+        assert!(state.run_started);
+        assert_eq!(state.active_gate_id.as_deref(), Some("gate-42"));
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::GateResolved {
+                gate_id: "gate-42".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        assert_eq!(state.active_gate_id, None);
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessTimelineEvent { entry, .. }
+                if entry.kind == "gate" && entry.title == "Gate: Approve Spec" && entry.status == "running"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessTimelineEvent { entry, .. }
+                if entry.kind == "gate" && entry.title == "Gate Resolved" && entry.status == "done"
+        )));
+    }
+
+    #[test]
+    fn disconnect_reports_phase_diagnostics_and_clears_pending_gate() {
+        // Phase 1: disconnect before BridgeReady
+        let (tx1, _rx1) = mpsc::channel();
+        let mut pre_ready = HarnessBridgeSessionState::new(
+            "sess-1".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+        pre_ready.mark_disconnected(&tx1);
+        assert!(!pre_ready.outcome.started);
+        assert!(pre_ready
+            .outcome
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("BridgeReady")));
+
+        // Phase 2: disconnect after BridgeReady but before RunStarted
+        let (tx2, _rx2) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut pre_run = HarnessBridgeSessionState::new(
+            "sess-2".to_string(),
+            "rust-2".to_string(),
+            "gpt-5".to_string(),
+        );
+        handle_harness_adapter_event(
+            &mut pre_run,
+            AdapterBridgeEvent::BridgeReady {
+                protocol_version: "1.0".to_string(),
+                workspace_root: ".".to_string(),
+            },
+            &tx2,
+            &bridge,
+        );
+        pre_run.mark_disconnected(&tx2);
+        assert!(!pre_run.outcome.started);
+        assert!(pre_run
+            .outcome
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("RunStarted")));
+
+        // Phase 3: disconnect while a gate is pending clears the gate
+        let (tx3, rx3) = mpsc::channel();
+        let mut with_gate = HarnessBridgeSessionState::new(
+            "sess-3".to_string(),
+            "rust-3".to_string(),
+            "gpt-5".to_string(),
+        );
+        with_gate.bridge_ready = true;
+        with_gate.run_started = true;
+        with_gate.active_gate_id = Some("gate-stale".to_string());
+        with_gate.mark_disconnected(&tx3);
+        assert!(with_gate.active_gate_id.is_none());
+        assert!(rx3.try_iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessGateResolved { gate_id } if gate_id == "gate-stale"
+        )));
+    }
+
+    #[test]
+    fn unknown_bridge_event_warns_once_and_pong_logs() {
+        let (tx, rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-proto".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(&mut state, AdapterBridgeEvent::Unknown, &tx, &bridge);
+        handle_harness_adapter_event(&mut state, AdapterBridgeEvent::Unknown, &tx, &bridge);
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::Pong {
+                request_id: Some("ping-9".to_string()),
+                timestamp: "2026-12-29T00:00:00Z".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+
+        assert!(!state.finished);
+        let events: Vec<_> = rx.try_iter().collect();
+        let drift_warnings = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    BridgeEvent::HarnessTimelineEvent { entry, .. }
+                        if entry.kind == "warning" && entry.title == "Protocol Drift"
+                )
+            })
+            .count();
+        assert_eq!(drift_warnings, 1);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::LogLine(line) if line.contains("Pong (ping-9)")
+        )));
+    }
+
+    #[test]
+    fn bridge_ready_warns_on_unsupported_major_protocol_version() {
+        let (tx, rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-ver".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::BridgeReady {
+                protocol_version: "1.2.0".to_string(),
+                workspace_root: "/ws".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        let ok_events: Vec<_> = rx.try_iter().collect();
+        assert!(!ok_events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessTimelineEvent { entry, .. } if entry.title == "Protocol Version Mismatch"
+        )));
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::BridgeReady {
+                protocol_version: "2.0.0".to_string(),
+                workspace_root: "/ws".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        let warn_events: Vec<_> = rx.try_iter().collect();
+        assert!(warn_events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessTimelineEvent { entry, .. }
+                if entry.kind == "warning"
+                    && entry.title == "Protocol Version Mismatch"
+                    && entry.detail.contains("2.0.0")
+        )));
+    }
+
+    #[test]
+    fn workflow_usage_and_package_failure_propagate_to_run_outcome() {
+        use billes_harness_adapter::{PackageKind, PackageStatus};
+
+        let (tx, rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-usage".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::WorkflowUsage {
+                usage: serde_json::json!({
+                    "totalTokens": 12450,
+                    "estimatedCostUsd": 0.042
+                }),
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::PackageStatus {
+                package_id: "pkg-1".to_string(),
+                kind: PackageKind::Tester,
+                title: "Apex Unit Tests".to_string(),
+                specialty: Some("apex".to_string()),
+                status: PackageStatus::Failed,
+                cycle: 1,
+                error_summary: Some("NullPointerException in LeadTriggerTest".to_string()),
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::RunFinished {
+                success: false,
+                error: None,
+                aborted: None,
+            },
+            &tx,
+            &bridge,
+        );
+
+        assert!(state.finished);
+        assert!(!state.outcome.success);
+        assert_eq!(state.outcome.usage_tokens, 12450);
+        assert_eq!(
+            state.outcome.error.as_deref(),
+            Some("Apex Unit Tests: NullPointerException in LeadTriggerTest")
+        );
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessUsageUpdate { total_tokens: 12450, .. }
+        )));
+    }
+
+    #[test]
+    fn tool_activity_and_streaming_events_map_to_bridge_events() {
+        use billes_harness_adapter::ToolActivityStatus;
+
+        let (tx, rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-stream".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::Markdown {
+                chunk: "Analyzing Apex classes...".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::ToolActivity {
+                id: "tc-1".to_string(),
+                role: "developer".to_string(),
+                package_id: Some("pkg-1".to_string()),
+                tool_name: "read_file".to_string(),
+                summary: "force-app/main/default/classes/LeadService.cls".to_string(),
+                status: ToolActivityStatus::Running,
+                duration_ms: None,
+                timestamp: "00:01".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::ToolActivity {
+                id: "tc-1".to_string(),
+                role: "developer".to_string(),
+                package_id: Some("pkg-1".to_string()),
+                tool_name: "read_file".to_string(),
+                summary: "Read 84 lines".to_string(),
+                status: ToolActivityStatus::Done,
+                duration_ms: Some(19),
+                timestamp: "00:01".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::CycleUpdate {
+                cycle: 2,
+                max_cycles: 5,
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::ContextWindow {
+                breakdown: serde_json::json!({ "usedTokens": 4000, "maxTokens": 128000 }),
+            },
+            &tx,
+            &bridge,
+        );
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::AgentStreamDelta { delta, .. } if delta == "Analyzing Apex classes..."
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::AgentToolCall { call_id, tool_name, .. }
+                if call_id == "tc-1" && tool_name == "developer:read_file"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::AgentToolResult { call_id, ok: true, summary, .. }
+                if call_id == "tc-1" && summary.contains("19ms")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessCycleUpdate { cycle: 2, max_cycles: 5, .. }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessContextUpdate { used_tokens: 4000, max_tokens: 128000, .. }
+        )));
+    }
+
+    #[test]
+    fn finalize_harness_reply_preserves_streamed_markdown() {
+        let streamed_ok = HarnessRunOutcome {
+            started: true,
+            success: true,
+            aborted: false,
+            streamed_markdown: true,
+            error: None,
+            usage_tokens: 100,
+        };
+        assert_eq!(finalize_harness_reply(&streamed_ok), None);
+
+        let silent_ok = HarnessRunOutcome {
+            started: true,
+            success: true,
+            aborted: false,
+            streamed_markdown: false,
+            error: None,
+            usage_tokens: 0,
+        };
+        assert_eq!(
+            finalize_harness_reply(&silent_ok).as_deref(),
+            Some("Bille's Agent Harness run completed.")
+        );
+
+        let silent_aborted = HarnessRunOutcome {
+            aborted: true,
+            ..silent_ok
+        };
+        assert_eq!(
+            finalize_harness_reply(&silent_aborted).as_deref(),
+            Some("Bille's Agent Harness run cancelled.")
+        );
+
+        let failed = HarnessRunOutcome {
+            started: true,
+            success: false,
+            aborted: false,
+            streamed_markdown: true,
+            error: Some("boom".to_string()),
+            usage_tokens: 0,
+        };
+        assert_eq!(finalize_harness_reply(&failed), None);
+    }
+
+    #[test]
+    fn markdown_chunk_sets_streamed_markdown_flag() {
+        let (tx, _rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-md".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::Markdown {
+                chunk: String::new(),
+            },
+            &tx,
+            &bridge,
+        );
+        assert!(!state.outcome.streamed_markdown);
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::Markdown {
+                chunk: "Hello from harness".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        assert!(state.run_started);
+        assert!(state.outcome.streamed_markdown);
+        assert_eq!(finalize_harness_reply(&state.outcome), None);
     }
 }

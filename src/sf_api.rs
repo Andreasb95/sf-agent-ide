@@ -385,7 +385,7 @@ fn decrypt_sfdx_value(value: &str, key_opt: Option<&str>) -> Option<String> {
         }
         (
             key.as_bytes().to_vec(),
-            payload_hex[..12].as_bytes().to_vec(),
+            payload_hex.as_bytes()[..12].to_vec(),
             &payload_hex[12..],
         )
     };
