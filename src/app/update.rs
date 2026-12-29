@@ -83,6 +83,22 @@ impl eframe::App for SfAgentIdeApp {
                                             self.expanded_dirs.clear();
                                         }
                                         let filter_active = self.explorer_show_filter || !self.file_filter.trim().is_empty();
+                                        let mode_lbl = if self.explorer_sf_mode { "SF" } else { "Files" };
+                                        if ui
+                                            .selectable_label(self.explorer_sf_mode, RichText::new(mode_lbl).size(10.0).strong())
+                                            .on_hover_text("Toggle Files vs Salesforce Metadata tree")
+                                            .clicked()
+                                        {
+                                            self.explorer_sf_mode = !self.explorer_sf_mode;
+                                            self.explorer_tree = crate::workspace::build_explorer_tree_with_options(
+                                                &self.files,
+                                                &self.file_filter,
+                                                &self.git_summary.statuses,
+                                                self.explorer_sf_mode,
+                                                !self.explorer_sf_mode,
+                                            );
+                                            self.expanded_dirs = default_expanded_dirs(&self.explorer_tree);
+                                        }
                                         if crate::ui::components::icon_button(
                                             ui,
                                             crate::ui::icons::UiIcon::Search,
@@ -228,15 +244,27 @@ impl eframe::App for SfAgentIdeApp {
                                     let filter_resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.file_filter)
                                             .desired_width((ui.available_width() - 26.0).max(80.0))
-                                            .hint_text("Filter (.cls, .flow, .rs, .json)..."),
+                                            .hint_text("Filter (type:apex, type:lwc, git:changed, name)..."),
                                     );
                                     if filter_resp.changed() {
-                                        self.explorer_tree = build_explorer_tree(&self.files, &self.file_filter);
+                                        self.explorer_tree = crate::workspace::build_explorer_tree_with_options(
+                                            &self.files,
+                                            &self.file_filter,
+                                            &self.git_summary.statuses,
+                                            self.explorer_sf_mode,
+                                            !self.explorer_sf_mode,
+                                        );
                                     }
                                     if ui.small_button("×").on_hover_text("Clear & hide filter").clicked() {
                                         self.file_filter.clear();
                                         self.explorer_show_filter = false;
-                                        self.explorer_tree = build_explorer_tree(&self.files, "");
+                                        self.explorer_tree = crate::workspace::build_explorer_tree_with_options(
+                                            &self.files,
+                                            "",
+                                            &self.git_summary.statuses,
+                                            self.explorer_sf_mode,
+                                            !self.explorer_sf_mode,
+                                        );
                                     }
                                 });
                                 ui.add_space(4.0);
@@ -247,30 +275,62 @@ impl eframe::App for SfAgentIdeApp {
                             let mut copy_target: Option<String> = None;
                             let mut delete_target: Option<WorkspaceFile> = None;
                             let mut sf_file_action: Option<SfFileAction> = None;
+                            let mut pin_to_ai_rel: Option<String> = None;
                             let sf_busy = self.busy_task.is_some();
                             let sf_is_prod = is_production_org(&self.selected_org, &self.orgs);
                             let active_path = self.open_buffers.get(self.active_tab).map(|b| b.file.abs_path.clone());
                             let force_expand = !self.file_filter.trim().is_empty();
 
-                            egui::ScrollArea::vertical().id_salt("explorer_scroll").show(ui, |ui| {
-                                Self::render_explorer_nodes(
-                                    ui,
-                                    &self.explorer_tree,
-                                    0,
-                                    &mut self.expanded_dirs,
-                                    active_path.as_deref(),
-                                    &self.git_summary.statuses,
-                                    p,
-                                    force_expand,
-                                    sf_busy,
-                                    sf_is_prod,
-                                    &mut clicked_file,
-                                    &mut split_target,
-                                    &mut copy_target,
-                                    &mut delete_target,
-                                    &mut sf_file_action,
+                            if self.explorer_tree.is_empty() && !self.file_filter.trim().is_empty() {
+                                ui.add_space(16.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(RichText::new("No matching files").color(p.on_surface_variant).size(11.5));
+                                    ui.add_space(4.0);
+                                    if ui.small_button("Clear Filter (Esc)").clicked() {
+                                        self.file_filter.clear();
+                                        self.explorer_show_filter = false;
+                                        self.explorer_tree = crate::workspace::build_explorer_tree_with_options(
+                                            &self.files,
+                                            "",
+                                            &self.git_summary.statuses,
+                                            self.explorer_sf_mode,
+                                            !self.explorer_sf_mode,
+                                        );
+                                    }
+                                });
+                            } else {
+                                egui::ScrollArea::vertical().id_salt("explorer_scroll").show(ui, |ui| {
+                                    Self::render_explorer_nodes(
+                                        ui,
+                                        &self.explorer_tree,
+                                        0,
+                                        &mut self.expanded_dirs,
+                                        active_path.as_deref(),
+                                        &self.git_summary.statuses,
+                                        &self.apex_line_coverage,
+                                        p,
+                                        force_expand,
+                                        sf_busy,
+                                        sf_is_prod,
+                                        &mut clicked_file,
+                                        &mut split_target,
+                                        &mut copy_target,
+                                        &mut delete_target,
+                                        &mut sf_file_action,
+                                        &mut pin_to_ai_rel,
+                                    );
+                                });
+                            }
+
+                            if let Some(rel) = pin_to_ai_rel {
+                                crate::agent::context::toggle_context_mention(
+                                    &mut self.agent_prompt,
+                                    &format!("@file:{rel}"),
                                 );
-                            });
+                                self.show_right_panel = true;
+                                self.right_panel_tab = RightPanelTab::Chat;
+                                self.toast(ToastKind::Info, "AI Context", format!("Toggled @file:{rel}"));
+                            }
 
                             if let Some(action) = sf_file_action {
                                 match action {

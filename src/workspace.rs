@@ -252,6 +252,179 @@ pub fn build_explorer_tree(files: &[WorkspaceFile], filter: &str) -> Vec<Explore
     root.into_nodes("")
 }
 
+pub fn is_companion_meta_xml(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".cls-meta.xml")
+        || lower.ends_with(".trigger-meta.xml")
+        || lower.ends_with(".js-meta.xml")
+        || lower.ends_with(".page-meta.xml")
+        || lower.ends_with(".component-meta.xml")
+}
+
+pub fn dir_has_git_changes(nodes: &[ExplorerNode], git_statuses: &HashMap<String, char>) -> bool {
+    for n in nodes {
+        match n {
+            ExplorerNode::File(f) => {
+                if git_statuses.contains_key(&f.rel_path) {
+                    return true;
+                }
+            }
+            ExplorerNode::Dir { children, .. } => {
+                if dir_has_git_changes(children, git_statuses) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn matches_smart_filter(
+    file: &WorkspaceFile,
+    filter_lower: &str,
+    git_statuses: &HashMap<String, char>,
+) -> bool {
+    if filter_lower.is_empty() {
+        return true;
+    }
+    for token in filter_lower.split_whitespace() {
+        if let Some(t) = token.strip_prefix("type:") {
+            let ok = match t {
+                "apex" => matches!(file.kind, SfFileKind::ApexClass | SfFileKind::ApexTrigger),
+                "lwc" => file.kind == SfFileKind::LwcComponent,
+                "flow" => file.kind == SfFileKind::FlowMetadata,
+                "perm" | "perms" => {
+                    let l = file.rel_path.to_ascii_lowercase();
+                    l.ends_with(".permissionset-meta.xml") || l.ends_with(".profile-meta.xml")
+                }
+                _ => contains_case_insensitive(&file.rel_path, t),
+            };
+            if !ok {
+                return false;
+            }
+        } else if token == "git:changed" {
+            if !git_statuses.contains_key(&file.rel_path) {
+                return false;
+            }
+        } else if !contains_case_insensitive(&file.rel_path, token) {
+            return false;
+        }
+    }
+    true
+}
+
+fn compact_single_child_dirs(nodes: Vec<ExplorerNode>) -> Vec<ExplorerNode> {
+    nodes
+        .into_iter()
+        .map(|node| match node {
+            ExplorerNode::Dir {
+                mut name,
+                mut rel_path,
+                mut children,
+            } => {
+                children = compact_single_child_dirs(children);
+                while children.len() == 1 && matches!(&children[0], ExplorerNode::Dir { .. }) {
+                    if let Some(ExplorerNode::Dir {
+                        name: sub_name,
+                        rel_path: sub_rel,
+                        children: sub_children,
+                    }) = children.pop()
+                    {
+                        name = format!("{name}/{sub_name}");
+                        rel_path = sub_rel;
+                        children = sub_children;
+                    }
+                }
+                ExplorerNode::Dir {
+                    name,
+                    rel_path,
+                    children,
+                }
+            }
+            other => other,
+        })
+        .collect()
+}
+
+pub fn build_explorer_tree_with_options(
+    files: &[WorkspaceFile],
+    filter: &str,
+    git_statuses: &HashMap<String, char>,
+    sf_mode: bool,
+    compact_folders: bool,
+) -> Vec<ExplorerNode> {
+    let trimmed = filter.trim();
+    let filter_lower = if trimmed.is_empty() {
+        String::new()
+    } else {
+        trimmed.to_lowercase()
+    };
+
+    if sf_mode {
+        let mut apex_classes = Vec::new();
+        let mut apex_triggers = Vec::new();
+        let mut lwc = Vec::new();
+        let mut flows = Vec::new();
+        let mut perms = Vec::new();
+        let mut objects = Vec::new();
+        let mut other_meta = Vec::new();
+
+        for file in files {
+            if !matches_smart_filter(file, &filter_lower, git_statuses) {
+                continue;
+            }
+            let lower = file.rel_path.to_ascii_lowercase();
+            match file.kind {
+                SfFileKind::ApexClass => apex_classes.push(ExplorerNode::File(file.clone())),
+                SfFileKind::ApexTrigger => apex_triggers.push(ExplorerNode::File(file.clone())),
+                SfFileKind::LwcComponent => lwc.push(ExplorerNode::File(file.clone())),
+                SfFileKind::FlowMetadata => flows.push(ExplorerNode::File(file.clone())),
+                _ if lower.ends_with(".permissionset-meta.xml")
+                    || lower.ends_with(".profile-meta.xml") =>
+                {
+                    perms.push(ExplorerNode::File(file.clone()))
+                }
+                _ if lower.contains("/objects/") => objects.push(ExplorerNode::File(file.clone())),
+                _ if lower.ends_with("-meta.xml") => other_meta.push(ExplorerNode::File(file.clone())),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for (group_name, group_rel, items) in [
+            ("Apex Classes", "sf:classes", apex_classes),
+            ("Apex Triggers", "sf:triggers", apex_triggers),
+            ("LWC Components", "sf:lwc", lwc),
+            ("Flows", "sf:flows", flows),
+            ("PermSets & Profiles", "sf:perms", perms),
+            ("Objects & Fields", "sf:objects", objects),
+            ("Other Metadata", "sf:other", other_meta),
+        ] {
+            if !items.is_empty() {
+                out.push(ExplorerNode::Dir {
+                    name: group_name.to_string(),
+                    rel_path: group_rel.to_string(),
+                    children: items,
+                });
+            }
+        }
+        return out;
+    }
+
+    let mut root = DirBuilder::default();
+    for file in files {
+        if !matches_smart_filter(file, &filter_lower, git_statuses) {
+            continue;
+        }
+        root.insert_path(&file.rel_path, file.clone());
+    }
+    let nodes = root.into_nodes("");
+    if compact_folders {
+        compact_single_child_dirs(nodes)
+    } else {
+        nodes
+    }
+}
+
 pub fn default_expanded_dirs(nodes: &[ExplorerNode]) -> HashSet<String> {
     let mut set = HashSet::new();
     for node in nodes {
@@ -467,6 +640,44 @@ pub fn read_text_file(path: &Path) -> Result<String, String> {
 
 pub fn write_text_file(path: &Path, content: &str) -> Result<(), String> {
     fs::write(path, content).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod explorer_v2_tests {
+    use super::*;
+
+    #[test]
+    fn smart_filter_tokens_compact_folders_and_sf_mode() {
+        let files = vec![
+            WorkspaceFile {
+                name: "LeadSvc.cls".into(),
+                rel_path: "force-app/main/default/classes/LeadSvc.cls".into(),
+                abs_path: PathBuf::from("force-app/main/default/classes/LeadSvc.cls"),
+                kind: SfFileKind::ApexClass,
+            },
+            WorkspaceFile {
+                name: "leadCard.js".into(),
+                rel_path: "force-app/main/default/lwc/leadCard/leadCard.js".into(),
+                abs_path: PathBuf::from("force-app/main/default/lwc/leadCard/leadCard.js"),
+                kind: SfFileKind::LwcComponent,
+            },
+        ];
+        let mut git = HashMap::new();
+        git.insert("force-app/main/default/classes/LeadSvc.cls".into(), 'M');
+
+        let compact =
+            build_explorer_tree_with_options(&files, "type:apex git:changed", &git, false, true);
+        assert_eq!(compact.len(), 1);
+        match &compact[0] {
+            ExplorerNode::Dir { name, .. } => assert_eq!(name, "force-app/main/default/classes"),
+            _ => panic!("expected compacted dir"),
+        }
+
+        let sf_tree = build_explorer_tree_with_options(&files, "", &git, true, false);
+        assert_eq!(sf_tree.len(), 2);
+        assert!(dir_has_git_changes(&sf_tree, &git));
+        assert!(is_companion_meta_xml("LeadSvc.cls-meta.xml"));
+    }
 }
 
 #[cfg(test)]

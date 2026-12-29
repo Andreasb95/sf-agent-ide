@@ -1731,6 +1731,7 @@ impl SfAgentIdeApp {
         expanded_dirs: &mut HashSet<String>,
         active_path: Option<&std::path::Path>,
         git_statuses: &HashMap<String, char>,
+        apex_line_coverage: &HashMap<String, crate::test_suite::ClassLineCoverage>,
         p: CobaltForgePalette,
         force_expand: bool,
         sf_busy: bool,
@@ -1740,6 +1741,7 @@ impl SfAgentIdeApp {
         copy_target: &mut Option<String>,
         delete_target: &mut Option<WorkspaceFile>,
         sf_file_action: &mut Option<SfFileAction>,
+        pin_to_ai_rel: &mut Option<String>,
     ) {
         let indent_step = 13.0_f32;
         let indent = (depth as f32) * indent_step;
@@ -1778,7 +1780,12 @@ impl SfAgentIdeApp {
                                     toggle_dir = true;
                                 }
                                 if !is_open && !children.is_empty() {
+                                    let has_git = crate::workspace::dir_has_git_changes(children, git_statuses);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if has_git {
+                                            let (dot_r, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                                            ui.painter().circle_filled(dot_r.center(), 2.5, p.warning);
+                                        }
                                         ui.monospace(RichText::new(format!("{}", children.len())).color(p.outline).size(9.5));
                                     });
                                 }
@@ -1804,6 +1811,7 @@ impl SfAgentIdeApp {
                             expanded_dirs,
                             active_path,
                             git_statuses,
+                            apex_line_coverage,
                             p,
                             force_expand,
                             sf_busy,
@@ -1813,6 +1821,7 @@ impl SfAgentIdeApp {
                             copy_target,
                             delete_target,
                             sf_file_action,
+                            pin_to_ai_rel,
                         );
                     }
                 }
@@ -1840,8 +1849,11 @@ impl SfAgentIdeApp {
                                 }
                                 ui.add_space(4.0);
                                 let badge_col = paint_file_type_badge(ui, &file.name, p);
+                                let is_meta = crate::workspace::is_companion_meta_xml(&file.name);
                                 let name_color = if is_active {
                                     p.on_surface
+                                } else if is_meta {
+                                    p.outline
                                 } else if let Some(ch) = git_ch {
                                     if ch == 'A' || ch == '?' { p.success } else { p.warning }
                                 } else {
@@ -1870,6 +1882,10 @@ impl SfAgentIdeApp {
                                         *copy_target = Some(file.rel_path.clone());
                                         ui.close_menu();
                                     }
+                                    if ui.button("Pin to AI (@file:)").clicked() {
+                                        *pin_to_ai_rel = Some(file.rel_path.clone());
+                                        ui.close_menu();
+                                    }
                                     ui.separator();
                                     if ui.add_enabled(!sf_busy, egui::Button::new("SF: Validate (Dry-Run)")).clicked() {
                                         *sf_file_action = Some(SfFileAction::Validate(file.rel_path.clone()));
@@ -1889,15 +1905,31 @@ impl SfAgentIdeApp {
                                         ui.close_menu();
                                     }
                                 });
-                                if let Some(ch) = git_ch {
+                                let cov_pct = file
+                                    .name
+                                    .strip_suffix(".cls")
+                                    .or_else(|| file.name.strip_suffix(".trigger"))
+                                    .and_then(|cname| apex_line_coverage.get(cname))
+                                    .map(|c| c.percent());
+                                let row_hovered = resp.hovered();
+                                if git_ch.is_some() || cov_pct.is_some() || is_active || row_hovered {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let ch_col = if ch == 'A' { p.success } else if ch == 'D' { p.error } else { p.warning };
-                                        ui.monospace(RichText::new(ch.to_string()).color(ch_col).strong().size(10.0));
-                                    });
-                                } else if is_active {
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let (dot_r, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
-                                        ui.painter().circle_filled(dot_r.center(), 2.5, badge_col);
+                                        if let Some(ch) = git_ch {
+                                            let ch_col = if ch == 'A' { p.success } else if ch == 'D' { p.error } else { p.warning };
+                                            ui.monospace(RichText::new(ch.to_string()).color(ch_col).strong().size(10.0));
+                                        } else if is_active {
+                                            let (dot_r, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                                            ui.painter().circle_filled(dot_r.center(), 2.5, badge_col);
+                                        }
+                                        if let Some(pct) = cov_pct {
+                                            let pct_col = if pct >= 75.0 { p.success } else { p.warning };
+                                            ui.monospace(RichText::new(format!("{pct:.0}%")).color(pct_col).size(9.5));
+                                        }
+                                        if row_hovered
+                                            && ui.small_button(RichText::new("@").color(p.secondary).size(9.5)).on_hover_text("Pin @file to AI Chat").clicked()
+                                        {
+                                            *pin_to_ai_rel = Some(file.rel_path.clone());
+                                        }
                                     });
                                 }
                             });
