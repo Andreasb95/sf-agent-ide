@@ -20,6 +20,7 @@ use crate::agent::session::{AgentMode, SessionStore};
 use crate::harness_bridge::{BridgeEvent, spawn_run_unit_tests};
 use crate::lsp_dap::{DiagnosticItem, run_local_diagnostics};
 use crate::sf_devtools::run_local_metadata_preflight;
+use crate::sf_schema_cache::{OrgSchemaCache, apply_soql_suggestion, suggest_soql_at_end};
 use crate::terminal::PtyTerminalSession;
 use crate::test_suite::{TestFramework, TestStatus, TestSuiteGroup, discover_workspace_tests};
 use crate::workspace::{
@@ -292,6 +293,7 @@ pub struct EditorPanel {
     pub editor: Entity<EditorState>,
     pub dirty: bool,
     pub diagnostics: Vec<DiagnosticItem>,
+    pub schema_cache: OrgSchemaCache,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -336,6 +338,7 @@ impl EditorPanel {
             editor,
             dirty: false,
             diagnostics,
+            schema_cache: OrgSchemaCache::default(),
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub],
         }
@@ -410,6 +413,19 @@ impl Panel for EditorPanel {
 impl Render for EditorPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let lower_path = self.file.rel_path.to_ascii_lowercase();
+        let is_soql_capable = lower_path.ends_with(".cls")
+            || lower_path.ends_with(".trigger")
+            || lower_path.ends_with(".apex")
+            || lower_path.ends_with(".soql")
+            || lower_path.ends_with(".sql");
+        let suggest = if is_soql_capable {
+            let txt = self.editor.read(cx).value().to_string();
+            Some(suggest_soql_at_end(&txt, &self.schema_cache))
+        } else {
+            None
+        };
+
         v_flex()
             .size_full()
             .child(
@@ -447,6 +463,55 @@ impl Render for EditorPanel {
                     ),
             )
             .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).size_full()))
+            .when_some(
+                suggest.filter(|s| !s.items.is_empty()),
+                |box_, s| {
+                    let obj = s.target_sobject.unwrap_or_default();
+                    box_.child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_1()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .items_center()
+                            .bg(theme.title_bar)
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .child(
+                                Label::new(if obj.is_empty() {
+                                    "SOQL:".to_string()
+                                } else {
+                                    format!("SOQL ({obj}):")
+                                })
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(teal()),
+                            )
+                            .children(s.items.into_iter().enumerate().map(|(ix, item)| {
+                                let ins = item.insert_text.clone();
+                                Button::new(SharedString::from(format!("ed-soql-sug-{ix}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let cur = this.editor.read(cx).value().to_string();
+                                        let next = apply_soql_suggestion(&cur, &ins);
+                                        this.editor.update(cx, |ed, cx| {
+                                            ed.set_value(next, window, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(Label::new(item.insert_text).text_xs().font_semibold())
+                                            .child(Label::new(item.detail).text_xs().text_color(theme.muted_foreground)),
+                                    )
+                            })),
+                    )
+                },
+            )
     }
 }
 

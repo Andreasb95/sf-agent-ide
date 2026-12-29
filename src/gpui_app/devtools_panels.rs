@@ -29,7 +29,7 @@ use crate::sf_explorers::{
     describe_platform_event_full, discover_custom_rest_endpoints_full, discover_platform_events_full,
     publish_platform_event,
 };
-use crate::sf_schema_cache::OrgSchemaCache;
+use crate::sf_schema_cache::{OrgSchemaCache, apply_soql_suggestion, suggest_soql_at_end};
 use crate::workspace::GitSummary;
 
 use super::theme::{cobalt, danger_col, success_col, teal, warning_col};
@@ -91,6 +91,11 @@ impl SfDevToolsPanel {
                 .language("sql")
                 .line_number(true)
                 .default_value("SELECT Id, Name, Industry FROM Account LIMIT 10")
+        });
+        let soql_sub = cx.subscribe_in(&soql_editor, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
         });
         let anon_editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -166,7 +171,7 @@ impl SfDevToolsPanel {
             pe_payload_editor,
             pe_output: String::new(),
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![rest_search_sub],
+            _subscriptions: vec![rest_search_sub, soql_sub],
         }
     }
 
@@ -361,6 +366,9 @@ impl SfDevToolsPanel {
                 );
         }
 
+        let soql_text = self.soql_editor.read(cx).value().to_string();
+        let suggest = suggest_soql_at_end(&soql_text, &self.schema_cache);
+
         v_flex()
             .flex_1()
             .min_h_0()
@@ -374,6 +382,72 @@ impl SfDevToolsPanel {
                     .rounded_md()
                     .child(Editor::new(&self.soql_editor).size_full()),
             )
+            .when(!suggest.items.is_empty() || suggest.missing_cache_for_sobject, |box_| {
+                let target_obj = suggest.target_sobject.clone().unwrap_or_default();
+                let missing = suggest.missing_cache_for_sobject;
+                box_.child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .items_center()
+                        .bg(theme.title_bar)
+                        .border_1()
+                        .border_color(theme.border)
+                        .rounded_md()
+                        .child(
+                            Label::new(if target_obj.is_empty() {
+                                "SOQL:".to_string()
+                            } else {
+                                format!("SOQL ({target_obj}):")
+                            })
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(teal()),
+                        )
+                        .when(missing && !target_obj.is_empty(), |row| {
+                            let obj_for_desc = target_obj.clone();
+                            row.child(
+                                Button::new("soql-desc-missing")
+                                    .xsmall()
+                                    .label(format!("Describe {obj_for_desc} to load fields"))
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        if !this.selected_org.is_empty() {
+                                            spawn_sf_describe_sobject(
+                                                this.tx.clone(),
+                                                this.workspace_root.clone(),
+                                                this.selected_org.clone(),
+                                                obj_for_desc.clone(),
+                                            );
+                                        }
+                                    })),
+                            )
+                        })
+                        .children(suggest.items.into_iter().enumerate().map(|(ix, item)| {
+                            let ins = item.insert_text.clone();
+                            Button::new(SharedString::from(format!("soql-sug-{ix}")))
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let cur = this.soql_editor.read(cx).value().to_string();
+                                    let next = apply_soql_suggestion(&cur, &ins);
+                                    this.soql_editor.update(cx, |ed, cx| {
+                                        ed.set_value(next, window, cx);
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(Label::new(item.insert_text).text_xs().font_semibold())
+                                        .child(Label::new(item.detail).text_xs().text_color(theme.muted_foreground)),
+                                )
+                        })),
+                )
+            })
             .child(
                 h_flex()
                     .gap_3()

@@ -373,6 +373,181 @@ impl OrgSchemaCache {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoqlSuggestionKind {
+    SObject,
+    Field,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoqlSuggestion {
+    pub insert_text: String,
+    pub detail: String,
+    pub kind: SoqlSuggestionKind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SoqlSuggestionResult {
+    pub target_sobject: Option<String>,
+    pub partial: String,
+    pub missing_cache_for_sobject: bool,
+    pub items: Vec<SoqlSuggestion>,
+}
+
+const COMMON_STANDARD_SOBJECTS: &[&str] = &[
+    "Account",
+    "Contact",
+    "Opportunity",
+    "Case",
+    "Lead",
+    "Task",
+    "Event",
+    "User",
+    "Campaign",
+    "Contract",
+    "Order",
+    "Product2",
+];
+
+/// Extract SOQL SObject or field suggestions for the current text (evaluated at the end of `text`).
+pub fn suggest_soql_at_end(text: &str, cache: &OrgSchemaCache) -> SoqlSuggestionResult {
+    let trimmed_end = text.trim_end_matches(|c: char| c == ';' || c == ' ');
+    let upper = text.to_ascii_uppercase();
+    if !upper.contains("SELECT") && !upper.contains("FROM") {
+        return SoqlSuggestionResult::default();
+    }
+
+    // Extract partial identifier at the end of `text`
+    let partial_start = text
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let partial = text[partial_start..].to_string();
+    let before_partial = text[..partial_start].trim_end();
+    let prev_word = before_partial
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .rfind(|w| !w.is_empty())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+
+    // Detect `FROM <SObject>` in the query
+    let target_sobject = extract_from_sobject(trimmed_end);
+
+    if prev_word == "FROM" {
+        let mut items: Vec<SoqlSuggestion> = cache
+            .suggest_sobjects(&partial, 12)
+            .into_iter()
+            .map(|s| SoqlSuggestion {
+                insert_text: s.name.clone(),
+                detail: format!("{} fields", s.fields.len()),
+                kind: SoqlSuggestionKind::SObject,
+            })
+            .collect();
+        if items.is_empty() {
+            let p_low = partial.to_ascii_lowercase();
+            items = COMMON_STANDARD_SOBJECTS
+                .iter()
+                .filter(|name| p_low.is_empty() || name.to_ascii_lowercase().contains(&p_low))
+                .take(12)
+                .map(|name| SoqlSuggestion {
+                    insert_text: (*name).to_string(),
+                    detail: "SObject".to_string(),
+                    kind: SoqlSuggestionKind::SObject,
+                })
+                .collect();
+        }
+        return SoqlSuggestionResult {
+            target_sobject,
+            partial,
+            missing_cache_for_sobject: false,
+            items,
+        };
+    }
+
+    if let Some(ref obj) = target_sobject {
+        if let Some(schema) = cache.get_case_insensitive(obj) {
+            let p_low = partial.to_ascii_lowercase();
+            let mut items: Vec<SoqlSuggestion> = schema
+                .fields
+                .iter()
+                .filter(|f| {
+                    p_low.is_empty()
+                        || f.name.to_ascii_lowercase().contains(&p_low)
+                        || f.label.to_ascii_lowercase().contains(&p_low)
+                })
+                .take(14)
+                .map(|f| SoqlSuggestion {
+                    insert_text: f.name.clone(),
+                    detail: f.field_type.clone(),
+                    kind: SoqlSuggestionKind::Field,
+                })
+                .collect();
+            // Sort prefix matches first
+            if !p_low.is_empty() {
+                items.sort_by_key(|it| !it.insert_text.to_ascii_lowercase().starts_with(&p_low));
+            }
+            return SoqlSuggestionResult {
+                target_sobject: Some(schema.name.clone()),
+                partial,
+                missing_cache_for_sobject: false,
+                items,
+            };
+        }
+        return SoqlSuggestionResult {
+            target_sobject: Some(obj.clone()),
+            partial,
+            missing_cache_for_sobject: true,
+            items: Vec::new(),
+        };
+    }
+
+    let items = cache
+        .suggest_fields(&partial, 12)
+        .into_iter()
+        .map(|(obj, f)| SoqlSuggestion {
+            insert_text: f.name.clone(),
+            detail: format!("{obj} · {}", f.field_type),
+            kind: SoqlSuggestionKind::Field,
+        })
+        .collect();
+    SoqlSuggestionResult {
+        target_sobject: None,
+        partial,
+        missing_cache_for_sobject: false,
+        items,
+    }
+}
+
+/// Replace the trailing partial token in `text` with `insert_text`.
+pub fn apply_soql_suggestion(text: &str, insert_text: &str) -> String {
+    let partial_start = text
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    format!("{}{}", &text[..partial_start], insert_text)
+}
+
+fn extract_from_sobject(text: &str) -> Option<String> {
+    let tokens: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | ';' | '\''))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for pair in tokens.windows(2) {
+        if pair[0].eq_ignore_ascii_case("FROM") {
+            let candidate = pair[1];
+            if candidate
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !candidate.eq_ignore_ascii_case("WHERE")
+                && !candidate.eq_ignore_ascii_case("LIMIT")
+            {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +583,14 @@ mod tests {
 
         let field_contract = cache.format_field_contract("Account.Tier__c").unwrap();
         assert!(field_contract.contains("`Account.Tier__c`"));
+
+        let res = suggest_soql_at_end("SELECT Id, Tier FROM Account WHERE ", &cache);
+        assert_eq!(res.target_sobject.as_deref(), Some("Account"));
+        assert!(!res.missing_cache_for_sobject);
+        assert!(res.items.iter().any(|i| i.insert_text == "Tier__c"));
+
+        let completed = apply_soql_suggestion("SELECT Id, Ti", "Tier__c");
+        assert_eq!(completed, "SELECT Id, Tier__c");
         assert!(field_contract.contains("custom=true"));
     }
 

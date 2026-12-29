@@ -970,6 +970,7 @@ fn handle_harness_adapter_event(
                 });
             }
         }
+        _ => {}
     }
 }
 
@@ -1075,6 +1076,10 @@ fn try_run_cli_harness(
         dev_org: req.dev_org.clone().filter(|o| !o.is_empty()),
         base_branch: req.base_branch.clone().filter(|b| !b.is_empty()),
         skip_tests: req.skip_tests.then_some(true),
+        routing_profile: None,
+        use_worktrees: None,
+        auto_approve_spec: None,
+        force_spec_to_pr: None,
         workspace_root: Some(req.workspace_root.to_string_lossy().into_owned()),
         model_override: model_override.map(str::to_string),
         provider_override: provider_override.map(str::to_string),

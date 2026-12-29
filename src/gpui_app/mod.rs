@@ -362,6 +362,14 @@ impl BilleWorkspace {
                     sf.status_msg = format!("Described {sobject}");
                     cx.notify();
                 });
+                let updated_cache = self.sf_devtools.read(cx).schema_cache.clone();
+                let _ = updated_cache.save_default();
+                for ed in self.open_editors.values() {
+                    ed.update(cx, |panel, cx| {
+                        panel.schema_cache = updated_cache.clone();
+                        cx.notify();
+                    });
+                }
             }
             BridgeEvent::WorkspacePicked(path) => {
                 self.busy_task = None;
@@ -473,7 +481,11 @@ impl BilleWorkspace {
             });
             return;
         }
+        let cache = self.sf_devtools.read(cx).schema_cache.clone();
         let ed = cx.new(|cx| EditorPanel::new(&self.workspace_root, wf.clone(), window, cx));
+        ed.update(cx, |panel, _| {
+            panel.schema_cache = cache;
+        });
         let diags = ed.read(cx).diagnostics.clone();
         self.problems.update(cx, |p, cx| {
             p.items = diags;
