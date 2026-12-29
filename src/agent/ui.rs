@@ -6,6 +6,8 @@ use crate::harness_bridge::{HarnessSpecSummary, RoutingConfigSummary};
 use crate::theme::CobaltForgePalette;
 use crate::workspace::WorkspaceFile;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 #[derive(Default)]
 pub struct AiPanelActions {
@@ -635,6 +637,7 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                         divider,
                         session,
                         state.prompt,
+                        state.files,
                         state.paused,
                         state.busy,
                         state.routing_config,
@@ -654,6 +657,7 @@ fn render_session_body(
     divider: egui::Color32,
     session: &mut AgentSession,
     prompt_buf: &mut String,
+    files: &[WorkspaceFile],
     paused: bool,
     busy: bool,
     _routing_config: Option<&RoutingConfigSummary>,
@@ -907,6 +911,11 @@ fn render_session_body(
     }
 
     // 5. Conversation Messages + Streaming Buffer
+    let known_rel_paths: HashSet<&str> = if files.is_empty() {
+        HashSet::new()
+    } else {
+        files.iter().map(|f| f.rel_path.as_str()).collect()
+    };
     let msg_count = session.messages.len();
     for (idx, (role, text)) in session.messages.iter().enumerate() {
         let is_user = role == "User";
@@ -939,6 +948,7 @@ fn render_session_body(
                 });
                 ui.add_space(2.0);
                 render_markdown_message(ui, p, divider, text, actions);
+                render_mentioned_file_chips(ui, p, text, &known_rel_paths, actions);
             });
         ui.add_space(6.0);
     }
@@ -953,6 +963,7 @@ fn render_session_body(
                 ui.label(RichText::new("Agent Chat (streaming)").color(p.secondary).strong().size(10.5));
                 ui.add_space(2.0);
                 render_markdown_message(ui, p, divider, &session.streaming_buffer, actions);
+                render_mentioned_file_chips(ui, p, &session.streaming_buffer, &known_rel_paths, actions);
             });
         ui.add_space(6.0);
     }
@@ -960,6 +971,115 @@ fn render_session_body(
     if session.mode == AgentMode::Ask && ui.small_button("Send Last Question to Agent Mode").clicked() {
         actions.send_last_ask_to_agent = true;
     }
+}
+
+fn render_mentioned_file_chips(
+    ui: &mut egui::Ui,
+    p: CobaltForgePalette,
+    text: &str,
+    known_rel_paths: &HashSet<&str>,
+    actions: &mut AiPanelActions,
+) {
+    let mentioned = extract_mentioned_workspace_files(text, known_rel_paths, 6);
+    if mentioned.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Files:").color(p.on_surface_variant).size(9.5));
+        for rel in mentioned {
+            let display_name = rel.rsplit('/').next().unwrap_or(rel);
+            let btn = egui::Button::new(
+                RichText::new(format!("📄 {display_name}"))
+                    .color(p.accent_cyan)
+                    .size(9.8),
+            )
+            .fill(p.surface_container)
+            .stroke(Stroke::new(1.0_f32, p.accent_cyan.gamma_multiply(0.35)))
+            .corner_radius(CornerRadius::same(4));
+            if ui
+                .add(btn)
+                .on_hover_text(format!("Open {rel} in editor"))
+                .clicked()
+            {
+                actions.open_file_rel = Some(rel.to_string());
+            }
+        }
+    });
+}
+
+fn match_workspace_rel_path<'a>(token: &str, known_rel_paths: &HashSet<&'a str>) -> Option<&'a str> {
+    const TRIM_CHARS: &[char] = &[
+        '`', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', ',', ';', '.', ':', '*', '~',
+    ];
+    let mut s = token.trim_matches(TRIM_CHARS);
+    if let Some((before_anchor, _)) = s.split_once('#') {
+        s = before_anchor;
+    }
+    // Strip up to two trailing :digits suffixes (e.g. :42 or :42:10).
+    for _ in 0..2 {
+        if let Some((head, tail)) = s.rsplit_once(':')
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            s = head;
+        } else {
+            break;
+        }
+    }
+    let s = s.trim_matches(TRIM_CHARS);
+    if s.is_empty() {
+        return None;
+    }
+    let normalized: Cow<'_, str> = if s.contains('\\') {
+        Cow::Owned(s.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(s)
+    };
+    let candidate = normalized.as_ref();
+    if let Some(&exact) = known_rel_paths.get(candidate) {
+        return Some(exact);
+    }
+    for prefix in ["./", "a/", "b/"] {
+        if let Some(stripped) = candidate.strip_prefix(prefix)
+            && let Some(&matched) = known_rel_paths.get(stripped)
+        {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+/// Extracts up to `limit` unique workspace-relative file paths mentioned in `text`,
+/// preserving order of first appearance.
+pub fn extract_mentioned_workspace_files<'a>(
+    text: &str,
+    known_rel_paths: &HashSet<&'a str>,
+    limit: usize,
+) -> Vec<&'a str> {
+    if known_rel_paths.is_empty() || text.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for raw_tok in text.split_whitespace() {
+        let mut try_push = |slice: &str| {
+            if out.len() < limit
+                && let Some(matched) = match_workspace_rel_path(slice, known_rel_paths)
+                && !out.contains(&matched)
+            {
+                out.push(matched);
+            }
+        };
+        if let Some((_, target)) = raw_tok.split_once("](") {
+            try_push(target);
+        } else {
+            try_push(raw_tok);
+        }
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1162,5 +1282,48 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].0, "/harness");
         assert!(match_slash_commands("hello /ha").is_empty());
+    }
+
+    #[test]
+    fn extract_mentioned_workspace_files_handles_backticks_lines_markdown_and_windows_paths() {
+        let known: HashSet<&str> = [
+            "src/agent/ui.rs",
+            "src/app/update.rs",
+            "Cargo.toml",
+            "force-app/main/default/classes/AccountService.cls",
+        ]
+        .into_iter()
+        .collect();
+        let text = "Check `src/agent/ui.rs:42:10`, [update](src/app/update.rs#L1476), \
+                    a/Cargo.toml, and src\\agent\\ui.rs. Also see \
+                    (force-app/main/default/classes/AccountService.cls).";
+        let found = extract_mentioned_workspace_files(text, &known, 3);
+        assert_eq!(
+            found,
+            vec!["src/agent/ui.rs", "src/app/update.rs", "Cargo.toml"]
+        );
+
+        let all = extract_mentioned_workspace_files(text, &known, 10);
+        assert_eq!(
+            all,
+            vec![
+                "src/agent/ui.rs",
+                "src/app/update.rs",
+                "Cargo.toml",
+                "force-app/main/default/classes/AccountService.cls"
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_mentioned_workspace_files_ignores_unknown_and_empty() {
+        let known: HashSet<&str> = ["src/main.rs"].into_iter().collect();
+        assert!(extract_mentioned_workspace_files("", &known, 6).is_empty());
+        assert!(extract_mentioned_workspace_files("src/main.rs", &HashSet::new(), 6).is_empty());
+        assert!(extract_mentioned_workspace_files("src/main.rs", &known, 0).is_empty());
+        assert!(
+            extract_mentioned_workspace_files("Check src/other.rs:12 and README.md.", &known, 6)
+                .is_empty()
+        );
     }
 }
