@@ -1195,6 +1195,7 @@ impl SfAgentIdeApp {
             ("Theme: Cycle Theme Preset".to_string(), "View", "", "theme".to_string()),
             ("Search: Global Project Search".to_string(), "Editor", "Ctrl+Shift+F", "global_search".to_string()),
             ("Git: Refresh Status".to_string(), "Git", "", "git_refresh".to_string()),
+            ("Git: Open Git Cockpit (Graph, Delta, Worktrees)".to_string(), "Git", "", "git_cockpit".to_string()),
             ("Explorer: Refresh Workspace Files".to_string(), "View", "", "refresh".to_string()),
         ];
 
@@ -1526,6 +1527,9 @@ impl SfAgentIdeApp {
                     self.busy_task = Some(format!("git checkout {branch}"));
                     spawn_git_command(self.tx.clone(), self.workspace_root.clone(), vec!["checkout".into(), branch.to_string()]);
                 }
+            } else if act == "git_cockpit" {
+                self.show_git_cockpit = true;
+                self.refresh_git_cockpit();
             } else if let Some(tool_key) = act.strip_prefix("sf_tool:") {
                 self.left_tab = LeftTab::SfDevTools;
                 self.show_left_sidebar = true;

@@ -568,18 +568,45 @@ impl eframe::App for SfAgentIdeApp {
                             );
                             ui.add_space(4.0);
                             let can_commit = self.busy_task.is_none() && !self.commit_message.trim().is_empty();
-                            if ui
-                                .add_enabled(
-                                    can_commit,
-                                    egui::Button::new(RichText::new("Commit Staged").color(p.on_primary).strong()).fill(p.primary_container),
-                                )
-                                .clicked()
-                            {
-                                let msg = self.commit_message.trim().to_string();
-                                self.commit_message.clear();
-                                self.busy_task = Some("git commit".to_string());
-                                spawn_git_command(self.tx.clone(), self.workspace_root.clone(), vec!["commit".into(), "-m".into(), msg]);
-                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        can_commit,
+                                        egui::Button::new(RichText::new("Commit Staged").color(p.on_primary).strong()).fill(p.primary_container),
+                                    )
+                                    .clicked()
+                                {
+                                    let msg = self.commit_message.trim().to_string();
+                                    self.commit_message.clear();
+                                    self.busy_task = Some("git commit".to_string());
+                                    spawn_git_command(self.tx.clone(), self.workspace_root.clone(), vec!["commit".into(), "-m".into(), msg]);
+                                }
+                                if ui
+                                    .small_button("AI Commit Msg")
+                                    .on_hover_text("Generate Conventional Commit message from staged files")
+                                    .clicked()
+                                {
+                                    let staged: Vec<String> = self
+                                        .git_summary
+                                        .changes
+                                        .iter()
+                                        .filter(|c| c.staged)
+                                        .map(|c| c.path.clone())
+                                        .collect();
+                                    self.commit_message = crate::git_cockpit::suggest_conventional_commit(
+                                        &staged,
+                                        &self.git_summary.branch,
+                                    );
+                                }
+                                if ui
+                                    .small_button("Open Git Cockpit")
+                                    .on_hover_text("Open GPU Commit Graph, Branch Delta Deploy, Worktrees & Reflog")
+                                    .clicked()
+                                {
+                                    self.show_git_cockpit = true;
+                                    self.refresh_git_cockpit();
+                                }
+                            });
                             ui.separator();
 
                             let changes = self.git_summary.changes.clone();
@@ -2341,6 +2368,11 @@ impl eframe::App for SfAgentIdeApp {
                         }
                         DiffAction::None => {}
                     }
+                    return;
+                }
+
+                if self.show_git_cockpit {
+                    self.render_git_cockpit(ui, p);
                     return;
                 }
 

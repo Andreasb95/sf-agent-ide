@@ -1,6 +1,7 @@
 mod bridge_handlers;
 mod chrome;
 mod editor_pane;
+mod git_cockpit_ui;
 mod modals;
 mod sf_panels;
 mod state;
@@ -418,6 +419,16 @@ pub struct SfAgentIdeApp {
     gen_sobject: String,
     perm_matrix_sobject: String,
     doctor_results: Vec<crate::env_doctor::DoctorCheckItem>,
+    show_git_cockpit: bool,
+    git_cockpit_tab: usize,
+    git_graph_nodes: Vec<crate::git_cockpit::CommitGraphNode>,
+    git_selected_commit: Option<String>,
+    git_worktrees: Vec<crate::git_cockpit::WorktreeEntry>,
+    git_reflog: Vec<crate::git_cockpit::ReflogEntry>,
+    git_delta_base: String,
+    git_delta_target: String,
+    git_delta_files: Vec<String>,
+    git_file_history: Vec<crate::git_cockpit::FileHistoryEntry>,
     test_filter_text: String,
     test_status_filter: Option<TestStatus>,
     selected_test_id: Option<String>,
@@ -872,6 +883,16 @@ impl SfAgentIdeApp {
             gen_sobject: "Account".to_string(),
             perm_matrix_sobject: "Account".to_string(),
             doctor_results: Vec::new(),
+            show_git_cockpit: false,
+            git_cockpit_tab: 0,
+            git_graph_nodes: Vec::new(),
+            git_selected_commit: None,
+            git_worktrees: Vec::new(),
+            git_reflog: Vec::new(),
+            git_delta_base: String::new(),
+            git_delta_target: String::new(),
+            git_delta_files: Vec::new(),
+            git_file_history: Vec::new(),
             test_filter_text: String::new(),
             test_status_filter: None,
             selected_test_id: None,

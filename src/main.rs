@@ -5,6 +5,7 @@ mod code_index;
 mod deploy_workflow;
 mod editor;
 mod env_doctor;
+mod git_cockpit;
 mod harness_bridge;
 mod lsp_dap;
 mod lwc_validator;
