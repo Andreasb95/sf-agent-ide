@@ -101,10 +101,40 @@ pub struct TraceFlagRecord {
     pub expiration_date: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GovernorLimitBar {
+    pub name: String,
+    pub used: u64,
+    pub max: u64,
+}
+
+impl GovernorLimitBar {
+    pub fn ratio(&self) -> f32 {
+        if self.max == 0 {
+            0.0
+        } else {
+            (self.used as f32 / self.max as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionTreeNode {
+    pub kind: String,
+    pub label: String,
+    pub depth: usize,
+    pub line_number: usize,
+    pub duration_ns: u64,
+    pub is_bottleneck: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ParsedApexExecutionLog {
     pub user_debugs: Vec<String>,
     pub governor_limits: Vec<String>,
+    pub limit_bars: Vec<GovernorLimitBar>,
+    pub execution_tree: Vec<ExecutionTreeNode>,
+    pub top_bottleneck: Option<String>,
     pub exceptions: Vec<String>,
     pub raw_lines: usize,
 }
@@ -162,11 +192,35 @@ fn extract_method_name_from_sig(line: &str) -> Option<String> {
     }
 }
 
+fn parse_log_timestamp_ns(line: &str) -> Option<u64> {
+    let open = line.find('(')?;
+    let close = line[open + 1..].find(')')?;
+    line[open + 1..open + 1 + close].trim().parse::<u64>().ok()
+}
+
+fn parse_governor_limit_bar(trimmed: &str) -> Option<GovernorLimitBar> {
+    let (name_part, rest) = trimmed.split_once(':')?;
+    let (used_str, max_str) = rest.split_once("out of")?;
+    let used = used_str.trim().parse::<u64>().ok()?;
+    let max_tok = max_str.split_whitespace().next()?;
+    let max = max_tok.trim().parse::<u64>().ok()?;
+    Some(GovernorLimitBar {
+        name: name_part.trim().to_string(),
+        used,
+        max,
+    })
+}
+
 pub fn parse_apex_execution_log(raw_log: &str) -> ParsedApexExecutionLog {
     let mut out = ParsedApexExecutionLog::default();
     let mut in_limits = false;
-    for line in raw_log.lines() {
+    let mut stack: Vec<(usize, u64)> = Vec::new();
+    let mut best_dur: u64 = 0;
+    let mut best_label: Option<String> = None;
+
+    for (idx, line) in raw_log.lines().enumerate() {
         out.raw_lines += 1;
+        let line_no = idx + 1;
         if line.contains("|USER_DEBUG|") {
             let msg = line
                 .split("|USER_DEBUG|")
@@ -188,9 +242,81 @@ pub fn parse_apex_execution_log(raw_log: &str) -> ParsedApexExecutionLog {
                 in_limits = false;
             } else {
                 out.governor_limits.push(trimmed.to_string());
+                if let Some(bar) = parse_governor_limit_bar(trimmed) {
+                    out.limit_bars.push(bar);
+                }
+            }
+        }
+
+        let ts = parse_log_timestamp_ns(line).unwrap_or(0);
+        if let Some((kind, label)) = if line.contains("|CODE_UNIT_STARTED|") {
+            Some((
+                "CODE_UNIT",
+                line.split('|').next_back().unwrap_or(line).trim().to_string(),
+            ))
+        } else if line.contains("|METHOD_ENTRY|") || line.contains("|CONSTRUCTOR_ENTRY|") {
+            Some((
+                "METHOD",
+                line.split('|').next_back().unwrap_or(line).trim().to_string(),
+            ))
+        } else if line.contains("|SOQL_EXECUTE_BEGIN|") {
+            Some((
+                "SOQL",
+                line.split('|').next_back().unwrap_or(line).trim().to_string(),
+            ))
+        } else if line.contains("|DML_BEGIN|") {
+            Some((
+                "DML",
+                line.split('|').next_back().unwrap_or(line).trim().to_string(),
+            ))
+        } else if line.contains("|FLOW_START_INTERVIEW_BEGIN|") {
+            Some((
+                "FLOW",
+                line.split('|').next_back().unwrap_or(line).trim().to_string(),
+            ))
+        } else {
+            None
+        } {
+            let depth = stack.len();
+            let node_idx = out.execution_tree.len();
+            let is_bottleneck = kind == "SOQL" || kind == "DML";
+            out.execution_tree.push(ExecutionTreeNode {
+                kind: kind.to_string(),
+                label,
+                depth,
+                line_number: line_no,
+                duration_ns: 0,
+                is_bottleneck,
+            });
+            stack.push((node_idx, ts));
+        } else if (line.contains("|CODE_UNIT_FINISHED|")
+            || line.contains("|METHOD_EXIT|")
+            || line.contains("|CONSTRUCTOR_EXIT|")
+            || line.contains("|SOQL_EXECUTE_END|")
+            || line.contains("|DML_END|")
+            || line.contains("|FLOW_START_INTERVIEW_END|"))
+            && let Some((node_idx, start_ts)) = stack.pop()
+        {
+            let dur = ts.saturating_sub(start_ts);
+            if let Some(node) = out.execution_tree.get_mut(node_idx) {
+                node.duration_ns = dur;
+                if dur >= 25_000_000 {
+                    node.is_bottleneck = true;
+                }
+                if dur > best_dur {
+                    best_dur = dur;
+                    best_label = Some(format!(
+                        "[{}] {} ({:.1} ms, line {})",
+                        node.kind,
+                        node.label,
+                        dur as f64 / 1_000_000.0,
+                        node.line_number
+                    ));
+                }
             }
         }
     }
+    out.top_bottleneck = best_label;
     out
 }
 
@@ -426,7 +552,31 @@ mod tests {
         let parsed = parse_apex_execution_log(log);
         assert_eq!(parsed.user_debugs.len(), 1);
         assert_eq!(parsed.governor_limits.len(), 2);
+        assert_eq!(parsed.limit_bars.len(), 2);
+        assert_eq!(parsed.limit_bars[0].used, 1);
+        assert_eq!(parsed.limit_bars[0].max, 100);
         assert_eq!(parsed.exceptions.len(), 1);
+    }
+
+    #[test]
+    fn builds_execution_tree_and_identifies_bottleneck() {
+        let log = "\
+10:00:00.0 (1000000)|CODE_UNIT_STARTED|[EXTERNAL]|AccountTrigger
+10:00:00.0 (2000000)|METHOD_ENTRY|[10]|AccountService.recalc
+10:00:00.0 (3000000)|SOQL_EXECUTE_BEGIN|[12]|SELECT Id FROM Account
+10:00:00.0 (45000000)|SOQL_EXECUTE_END|[12]|Rows:10
+10:00:00.0 (50000000)|METHOD_EXIT|[10]|AccountService.recalc
+10:00:00.0 (55000000)|CODE_UNIT_FINISHED|AccountTrigger
+";
+        let parsed = parse_apex_execution_log(log);
+        assert_eq!(parsed.execution_tree.len(), 3);
+        assert_eq!(parsed.execution_tree[0].depth, 0);
+        assert_eq!(parsed.execution_tree[1].depth, 1);
+        assert_eq!(parsed.execution_tree[2].depth, 2);
+        assert_eq!(parsed.execution_tree[2].kind, "SOQL");
+        assert_eq!(parsed.execution_tree[2].duration_ns, 42_000_000);
+        assert!(parsed.execution_tree[2].is_bottleneck);
+        assert!(parsed.top_bottleneck.as_deref().unwrap_or("").contains("AccountTrigger"));
     }
 
     #[test]

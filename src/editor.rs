@@ -1333,6 +1333,173 @@ fn is_single_word_char_delta(prev: &str, next: &str) -> bool {
     changed_char.is_some_and(|c| !c.is_whitespace() && c != '\n' && c != '\r')
 }
 
+/// Returns up to 2 sticky-scroll header `(line_no, trimmed_signature)` pairs
+/// for the enclosing class/method/block scopes above `top_visible_line` (1-indexed).
+pub fn compute_sticky_scroll_headers(
+    text: &str,
+    symbols: &[CodeSymbol],
+    top_visible_line: usize,
+) -> Vec<(usize, String)> {
+    if top_visible_line <= 1 {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut headers: Vec<(usize, String)> = Vec::new();
+
+    // Find the last class/struct/enum/interface symbol above top_visible_line,
+    // plus the last method/function symbol above top_visible_line.
+    let mut class_sym: Option<&CodeSymbol> = None;
+    let mut fn_sym: Option<&CodeSymbol> = None;
+    for sym in symbols {
+        if sym.line >= top_visible_line {
+            break;
+        }
+        let kind_lower = sym.kind.to_ascii_lowercase();
+        if kind_lower.contains("class")
+            || kind_lower.contains("struct")
+            || kind_lower.contains("interface")
+            || kind_lower.contains("enum")
+            || kind_lower.contains("trigger")
+        {
+            class_sym = Some(sym);
+            fn_sym = None;
+        } else if kind_lower.contains("method")
+            || kind_lower.contains("fn")
+            || kind_lower.contains("func")
+            || kind_lower.contains("constructor")
+        {
+            fn_sym = Some(sym);
+        }
+    }
+
+    for sym in [class_sym, fn_sym].into_iter().flatten() {
+        if let Some(raw) = lines.get(sym.line.saturating_sub(1)) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                headers.push((sym.line, trimmed.to_string()));
+            }
+        }
+    }
+    headers
+}
+
+/// Structurally expands a `(start_char, end_char)` selection:
+/// empty -> word -> full line -> enclosing `{ ... }` block -> entire buffer.
+pub fn expand_selection_range(text: &str, start_char: usize, end_char: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let s = start_char.min(len);
+    let e = end_char.min(len);
+    let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
+
+    // 1. Empty selection -> word under cursor
+    if lo == hi
+        && let Some((ws, we, _)) = word_at_char_idx(text, lo)
+        && ws < we
+    {
+        return (ws, we);
+    }
+
+    // 2. Within a single line -> expand to full line (excluding trailing \n)
+    let line_start = chars[..lo]
+        .iter()
+        .rposition(|&c| c == '\n')
+        .map_or(0, |i| i + 1);
+    let line_end = chars[hi..]
+        .iter()
+        .position(|&c| c == '\n')
+        .map_or(len, |i| hi + i);
+    if lo > line_start || hi < line_end {
+        return (line_start, line_end);
+    }
+
+    // 3. Full line(s) -> expand to enclosing `{ ... }` block
+    let mut depth = 0i32;
+    let mut open_pos = None;
+    for i in (0..lo).rev() {
+        match chars[i] {
+            '}' => depth += 1,
+            '{' => {
+                if depth == 0 {
+                    open_pos = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(op) = open_pos {
+        let mut d = 0i32;
+        for (j, &ch) in chars.iter().enumerate().skip(op) {
+            match ch {
+                '{' => d += 1,
+                '}' => {
+                    d -= 1;
+                    if d == 0 {
+                        let close_end = j + 1;
+                        if op < lo || close_end > hi {
+                            return (op, close_end);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (0, len)
+}
+
+/// Finds the next occurrence of `query` after `after_char` (wrapping around),
+/// returning `(start_char, end_char)`.
+pub fn find_next_occurrence_char_range(
+    text: &str,
+    after_char: usize,
+    query: &str,
+) -> Option<(usize, usize)> {
+    if query.is_empty() {
+        return None;
+    }
+    let query_chars = query.chars().count();
+    let after_byte = text
+        .char_indices()
+        .nth(after_char)
+        .map_or(text.len(), |(b, _)| b);
+    let found_byte = text[after_byte..]
+        .find(query)
+        .map(|rel| after_byte + rel)
+        .or_else(|| text[..after_byte].find(query))?;
+    let start_char = text[..found_byte].chars().count();
+    Some((start_char, start_char + query_chars))
+}
+
+/// Splits off the next word (including leading whitespace) from a ghost suggestion
+/// for `Ctrl+Right` word-by-word partial acceptance.
+pub fn accept_ghost_next_word(ghost_text: &str) -> (&str, &str) {
+    if ghost_text.is_empty() {
+        return ("", "");
+    }
+    let mut seen_non_ws = false;
+    let mut split_byte = ghost_text.len();
+    for (idx, ch) in ghost_text.char_indices() {
+        if ch.is_whitespace() {
+            if seen_non_ws {
+                split_byte = idx;
+                break;
+            }
+        } else {
+            seen_non_ws = true;
+            if idx > 0 && !ch.is_alphanumeric() && ch != '_' {
+                split_byte = idx;
+                break;
+            }
+        }
+    }
+    (&ghost_text[..split_byte], &ghost_text[split_byte..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1557,6 +1724,32 @@ mod tests {
         let open_sq = code.chars().position(|c| c == '[').unwrap();
         let close_sq = code.chars().position(|c| c == ']').unwrap();
         assert_eq!(find_matching_bracket(code, open_sq), Some((open_sq, close_sq)));
+    }
+
+    #[test]
+    fn sticky_scroll_expand_selection_next_occurrence_and_partial_ghost() {
+        let code = "public class Svc {\n    public void run() {\n        Integer total = 1;\n        total += 2;\n    }\n}\n";
+        let syms = extract_symbols(code, &SfFileKind::ApexClass);
+        let sticky = compute_sticky_scroll_headers(code, &syms, 4);
+        assert_eq!(sticky.len(), 2);
+        assert_eq!(sticky[0].0, 1);
+        assert_eq!(sticky[1].0, 2);
+
+        // Word -> line -> block
+        let tot_idx = code.find("total").unwrap();
+        let (ws, we) = expand_selection_range(code, tot_idx + 2, tot_idx + 2);
+        assert_eq!(&code[ws..we], "total");
+        let (ls, le) = expand_selection_range(code, ws, we);
+        assert_eq!(code[ls..le].trim(), "Integer total = 1;");
+        let (bs, be) = expand_selection_range(code, ls, le);
+        assert!(code[bs..be].starts_with('{') && code[bs..be].ends_with('}'));
+
+        let next = find_next_occurrence_char_range(code, we, "total").unwrap();
+        assert!(next.0 > we);
+
+        let (chunk, rest) = accept_ghost_next_word("  return total;");
+        assert_eq!(chunk, "  return");
+        assert_eq!(rest, " total;");
     }
 
     #[test]

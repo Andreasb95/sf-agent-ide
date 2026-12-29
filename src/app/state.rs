@@ -26,6 +26,7 @@ pub(super) struct OpenBuffer {
     pub(super) diagnostics: Vec<DiagnosticItem>,
     pub(super) flow_nodes: Vec<FlowNodeSummary>,
     pub(super) md_preview: bool,
+    pub(super) multi_cursor_ranges: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,7 +84,11 @@ pub(super) enum SfDevToolTab {
     DebugCenter,
     RestExplorer,
     PlatformEvents,
+    AsyncMonitor,
+    OrgCompare,
+    BulkStudio,
     PermBuilder,
+    Generators,
     PrettierHub,
 }
 
@@ -144,6 +149,9 @@ pub(super) struct BufferPaneActions {
     pub(super) toggle_minimap: bool,
     pub(super) copy_path: bool,
     pub(super) run_apex_tests: bool,
+    pub(super) refresh_apex_coverage: bool,
+    pub(super) cover_uncovered_branches: bool,
+    pub(super) escalate_inline_ai_prompt: Option<String>,
     pub(super) open_deploy_wizard: bool,
     pub(super) open_debug_logs: bool,
     pub(super) sf_validate_file: bool,
@@ -160,6 +168,7 @@ pub(super) struct BufferPaneActions {
     pub(super) select_all: bool,
     pub(super) ai_draft_suggestion: Option<String>,
     pub(super) dismiss_ai_suggestion: bool,
+    pub(super) accept_ghost_word: bool,
     pub(super) go_to_definition: bool,
     pub(super) find_references: Option<String>,
     pub(super) toggle_comment: bool,

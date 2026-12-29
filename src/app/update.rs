@@ -16,6 +16,12 @@ impl eframe::App for SfAgentIdeApp {
         };
         let divider = p.subtle_divider(self.theme_preset.is_dark());
         self.handle_shortcuts(ctx);
+        if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)) {
+            self.jump_back();
+        }
+        if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)) {
+            self.jump_forward();
+        }
         let t_pre = frame_t0.elapsed().as_secs_f32() * 1000.0;
 
         let t_bars_start = std::time::Instant::now();
@@ -1193,6 +1199,8 @@ impl eframe::App for SfAgentIdeApp {
                                     attach_diagnostics: &mut self.agent_attach_diagnostics,
                                     attach_git_diff: &mut self.agent_attach_git_diff,
                                     attach_org: &mut self.agent_attach_org,
+                                    pinned_sobjects: &mut self.agent_pinned_sobjects,
+                                    schema_cache: &self.schema_cache,
                                     diags_count,
                                     git_changes_count,
                                     selected_org: &self.selected_org,
@@ -1618,6 +1626,42 @@ impl eframe::App for SfAgentIdeApp {
                                             spawn_sf_apex_tests(self.tx.clone(), self.workspace_root.clone(), self.selected_org.clone());
                                         }
                                     } else if self.bottom_tab == BottomTab::Terminal {
+                                        let pty_tail_opt = self
+                                            .pty_sessions
+                                            .get(self.active_pty)
+                                            .and_then(|s| s.output.lock().ok().map(|g| g.clone()));
+                                        if let Some(tail) = &pty_tail_opt {
+                                            let lower = tail.to_ascii_lowercase();
+                                            let has_err = lower.contains("error")
+                                                || lower.contains("failed")
+                                                || lower.contains("exception")
+                                                || lower.contains("exit code");
+                                            let btn_lbl = if has_err {
+                                                "Send Error to Agent"
+                                            } else {
+                                                "Send Tail to Agent"
+                                            };
+                                            let btn_col = if has_err { p.error } else { p.secondary };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(btn_lbl).color(p.surface_lowest).size(10.0).strong(),
+                                                    )
+                                                    .fill(btn_col)
+                                                    .small(),
+                                                )
+                                                .on_hover_text("Attach recent terminal output to Agent Chat")
+                                                .clicked()
+                                            {
+                                                let recent: Vec<&str> = tail.lines().rev().take(35).collect();
+                                                let snippet: String = recent.into_iter().rev().collect::<Vec<_>>().join("\n");
+                                                self.agent_prompt = format!(
+                                                    "Diagnose and fix this terminal output (@terminal):\n```\n{snippet}\n```"
+                                                );
+                                                self.show_right_panel = true;
+                                                self.right_panel_tab = RightPanelTab::Chat;
+                                            }
+                                        }
                                         if ui.small_button("Ctrl+C").on_hover_text("Send Ctrl+C to active shell").clicked()
                                             && let Some(s) = self.pty_sessions.get(self.active_pty) {
                                                 s.send_ctrl_c();
@@ -2626,6 +2670,22 @@ impl eframe::App for SfAgentIdeApp {
                     let mut left_act = BufferPaneActions::default();
                     let mut right_act = BufferPaneActions::default();
                     let req_focus = std::mem::take(&mut self.request_editor_focus);
+                    let left_cov_lines = self.apex_line_coverage.get(
+                        self.open_buffers[active_idx]
+                            .file
+                            .name
+                            .strip_suffix(".cls")
+                            .or_else(|| self.open_buffers[active_idx].file.name.strip_suffix(".trigger"))
+                            .unwrap_or(&self.open_buffers[active_idx].file.name),
+                    );
+                    let right_cov_lines = self.apex_line_coverage.get(
+                        self.open_buffers[split_idx]
+                            .file
+                            .name
+                            .strip_suffix(".cls")
+                            .or_else(|| self.open_buffers[split_idx].file.name.strip_suffix(".trigger"))
+                            .unwrap_or(&self.open_buffers[split_idx].file.name),
+                    );
                     ui.columns(2, |cols| {
                         left_act = Self::render_buffer_pane(
                             &mut cols[0],
@@ -2641,6 +2701,7 @@ impl eframe::App for SfAgentIdeApp {
                             left_ai,
                             left_refs,
                             left_cov,
+                            left_cov_lines,
                             self.find_open,
                             &self.find_query,
                             self.find_regex,
@@ -2671,6 +2732,7 @@ impl eframe::App for SfAgentIdeApp {
                             right_ai,
                             right_refs,
                             right_cov,
+                            right_cov_lines,
                             self.find_open,
                             &self.find_query,
                             self.find_regex,
@@ -2776,6 +2838,15 @@ impl eframe::App for SfAgentIdeApp {
                     }
 
                     let req_focus = std::mem::take(&mut self.request_editor_focus);
+                    let single_cov_lines = self.open_buffers.get(active_idx).and_then(|b| {
+                        let cname = b
+                            .file
+                            .name
+                            .strip_suffix(".cls")
+                            .or_else(|| b.file.name.strip_suffix(".trigger"))
+                            .unwrap_or(&b.file.name);
+                        self.apex_line_coverage.get(cname)
+                    });
                     if let Some(buf_mut) = self.open_buffers.get_mut(active_idx) {
                         act = Self::render_buffer_pane(
                             ui,
@@ -2791,6 +2862,7 @@ impl eframe::App for SfAgentIdeApp {
                             show_ai_here,
                             apex_refs,
                             apex_cov,
+                            single_cov_lines,
                             self.find_open,
                             &self.find_query,
                             self.find_regex,

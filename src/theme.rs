@@ -475,16 +475,16 @@ pub fn apply_theme_visuals_with_motion(
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(ForgeDesignTokens::RADIUS_MD);
 
     visuals.widgets.inactive.bg_fill = p.surface_high;
-    visuals.widgets.inactive.weak_bg_fill = p.surface_high;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, hairline);
+    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::TRANSPARENT);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.on_surface);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(ForgeDesignTokens::RADIUS_MD);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(ForgeDesignTokens::RADIUS_SM);
 
     visuals.widgets.hovered.bg_fill = p.surface_highest;
-    visuals.widgets.hovered.weak_bg_fill = p.surface_highest;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.outline);
+    visuals.widgets.hovered.weak_bg_fill = p.surface_high;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, hairline);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.on_surface);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(ForgeDesignTokens::RADIUS_MD);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(ForgeDesignTokens::RADIUS_SM);
 
     visuals.widgets.active.bg_fill = p.primary_container;
     visuals.widgets.active.weak_bg_fill = p.primary_container;

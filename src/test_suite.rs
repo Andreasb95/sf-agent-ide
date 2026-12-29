@@ -81,6 +81,53 @@ pub struct CoverageEntry {
     pub percent: f32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClassLineCoverage {
+    pub covered: std::collections::HashSet<usize>,
+    pub uncovered: std::collections::HashSet<usize>,
+}
+
+impl ClassLineCoverage {
+    pub fn percent(&self) -> f32 {
+        let total = self.covered.len() + self.uncovered.len();
+        if total == 0 {
+            0.0
+        } else {
+            (self.covered.len() as f32 / total as f32) * 100.0
+        }
+    }
+}
+
+pub fn format_uncovered_ranges(uncovered: &std::collections::HashSet<usize>) -> String {
+    if uncovered.is_empty() {
+        return String::new();
+    }
+    let mut sorted: Vec<usize> = uncovered.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut ranges = Vec::new();
+    let mut start = sorted[0];
+    let mut end = sorted[0];
+    for &ln in &sorted[1..] {
+        if ln == end + 1 {
+            end = ln;
+        } else {
+            if start == end {
+                ranges.push(start.to_string());
+            } else {
+                ranges.push(format!("{start}-{end}"));
+            }
+            start = ln;
+            end = ln;
+        }
+    }
+    if start == end {
+        ranges.push(start.to_string());
+    } else {
+        ranges.push(format!("{start}-{end}"));
+    }
+    ranges.join(", ")
+}
+
 /// Discovers unit test suites locally across Apex (`@isTest`), LWC Jest (`__tests__/*.test.js`),
 /// Vitest/Jest (`*.test.ts`/`*.spec.ts`/`*.test.js`), and Rust (`#[test]`).
 pub fn discover_workspace_tests(root: &Path, files: &[WorkspaceFile]) -> Vec<TestSuiteGroup> {
@@ -350,5 +397,14 @@ describe('ModelRouter', () => {
         let rs_suite = parse_rust_test_file("src/demo.rs", rs).unwrap();
         assert_eq!(rs_suite.tests.len(), 1);
         assert_eq!(rs_suite.tests[0].name, "works_fine");
+    }
+
+    #[test]
+    fn formats_uncovered_line_ranges_compactly() {
+        let mut cov = ClassLineCoverage::default();
+        cov.covered.extend([10, 11]);
+        cov.uncovered.extend([12, 13, 14, 20, 25, 26]);
+        assert_eq!(format_uncovered_ranges(&cov.uncovered), "12-14, 20, 25-26");
+        assert!((cov.percent() - 25.0).abs() < 0.01);
     }
 }

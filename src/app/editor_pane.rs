@@ -1,4 +1,8 @@
 use super::*;
+use crate::editor::{
+    accept_ghost_next_word, compute_sticky_scroll_headers, expand_selection_range,
+    find_next_occurrence_char_range,
+};
 
 impl SfAgentIdeApp {
     pub(super) fn find_apex_lsp_jar() -> Option<PathBuf> {
@@ -170,6 +174,7 @@ impl SfAgentIdeApp {
         show_ai_suggestion: bool,
         apex_refs: usize,
         apex_coverage: Option<f32>,
+        apex_line_cov: Option<&crate::test_suite::ClassLineCoverage>,
         find_open: bool,
         find_query: &str,
         find_regex: bool,
@@ -389,15 +394,25 @@ impl SfAgentIdeApp {
                         if ui.add(egui::Button::new(RichText::new("▶ Run Tests").color(p.success).size(10.8)).frame(false)).clicked() {
                             actions.run_apex_tests = true;
                         }
-                        let cov_txt = apex_coverage
+                        let effective_cov = apex_coverage.or_else(|| apex_line_cov.map(|c| c.percent()));
+                        let cov_txt = effective_cov
                             .map(|c| format!("Coverage: {c:.0}%"))
                             .unwrap_or_else(|| "Coverage: —".to_string());
-                        let cov_col = match apex_coverage {
+                        let cov_col = match effective_cov {
                             Some(c) if c >= 75.0 => p.success,
                             Some(_) => p.warning,
                             None => p.on_surface_variant,
                         };
                         ui.monospace(RichText::new(cov_txt).color(cov_col).size(10.5));
+                        if ui.add(egui::Button::new(RichText::new("↻ Cov").color(p.on_surface_variant).size(10.2)).frame(false)).on_hover_text("Fetch ApexCodeCoverageAggregate from active org").clicked() {
+                            actions.refresh_apex_coverage = true;
+                        }
+                        if let Some(lc) = apex_line_cov
+                            && !lc.uncovered.is_empty()
+                            && ui.add(egui::Button::new(RichText::new("Cover Uncovered Branches").color(p.secondary).size(10.5).strong()).frame(false)).on_hover_text("Send uncovered lines to Agent / Harness to write tests").clicked()
+                        {
+                            actions.cover_uncovered_branches = true;
+                        }
                         ui.monospace(RichText::new(format!("Refs: {apex_refs}")).color(p.primary).size(10.5));
                         if ui.add(egui::Button::new(RichText::new("Deploy Workflow").color(p.accent_cyan).size(10.8)).frame(false)).clicked() {
                             actions.open_deploy_wizard = true;
@@ -586,8 +601,74 @@ impl SfAgentIdeApp {
             }
         }
 
+        // 3b. Multi-cursor / Ctrl+D occurrence highlights
+        let mc_bg = Color32::from_rgba_unmultiplied(p.secondary.r(), p.secondary.g(), p.secondary.b(), 44);
+        for &(mc_s, mc_e) in &buf.multi_cursor_ranges {
+            let s_b = char_to_byte(&buf.buf.text_cache, mc_s);
+            let e_b = char_to_byte(&buf.buf.text_cache, mc_e);
+            if s_b < e_b {
+                layout_overlays.push(HighlightOverlay {
+                    byte_range: s_b..e_b,
+                    background: Some(mc_bg),
+                    underline: Some(Stroke::new(1.0_f32, p.secondary)),
+                });
+            }
+        }
+
         // Consume Tab / Shift+Tab inside focused editor for selection-aware indentation (unless autocomplete is open)
         let editor_focused = ui.ctx().memory(|m| m.has_focus(editor_id));
+        if editor_focused {
+            if ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::D)) {
+                ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D));
+                let query = if buf.selection_chars > 0 {
+                    buf.buf
+                        .text_cache
+                        .chars()
+                        .skip(buf.selection_start_char)
+                        .take(buf.selection_chars)
+                        .collect::<String>()
+                } else if let Some((ws, we, word)) = word_at_char_idx(&buf.buf.text_cache, buf.cursor_char_idx) {
+                    buf.multi_cursor_ranges.clear();
+                    buf.multi_cursor_ranges.push((ws, we));
+                    *pending_select_range = Some((ws, we));
+                    word
+                } else {
+                    String::new()
+                };
+                if !query.is_empty() {
+                    let after = buf
+                        .multi_cursor_ranges
+                        .last()
+                        .map_or(buf.selection_end_char, |&(_, e)| e);
+                    if let Some((ns, ne)) = find_next_occurrence_char_range(&buf.buf.text_cache, after, &query)
+                        && !buf.multi_cursor_ranges.contains(&(ns, ne))
+                    {
+                        buf.multi_cursor_ranges.push((ns, ne));
+                        *pending_select_range = Some((ns, ne));
+                    }
+                }
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !buf.multi_cursor_ranges.is_empty() {
+                buf.multi_cursor_ranges.clear();
+            }
+            if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp)) {
+                ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
+                let (ns, ne) = expand_selection_range(
+                    &buf.buf.text_cache,
+                    buf.selection_start_char,
+                    buf.selection_end_char,
+                );
+                *pending_select_range = Some((ns, ne));
+            }
+            if let Some(gs) = ghost_suggestion
+                && gs.target_file == buf.file.rel_path
+                && gs.char_idx == buf.cursor_char_idx
+                && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::ArrowRight))
+            {
+                ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowRight));
+                actions.accept_ghost_word = true;
+            }
+        }
         let mut tab_indent_delta: Option<(bool, usize, usize)> = None;
         if editor_focused && !autocomplete_open && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
             let unindent = ui.input(|i| i.modifiers.shift);
@@ -707,6 +788,19 @@ impl SfAgentIdeApp {
                                                     let (bar_r, _) = ui.allocate_exact_size(egui::vec2(3.0, row_height), egui::Sense::hover());
                                                     if bar_col != Color32::TRANSPARENT {
                                                         ui.painter().rect_filled(bar_r, 1.0, bar_col);
+                                                    }
+                                                    if let Some(lc) = apex_line_cov {
+                                                        let cov_bar_col = if lc.covered.contains(&line_no) {
+                                                            p.success.gamma_multiply(0.85)
+                                                        } else if lc.uncovered.contains(&line_no) {
+                                                            p.error.gamma_multiply(0.85)
+                                                        } else {
+                                                            Color32::TRANSPARENT
+                                                        };
+                                                        let (cov_r, _) = ui.allocate_exact_size(egui::vec2(3.0, row_height), egui::Sense::hover());
+                                                        if cov_bar_col != Color32::TRANSPARENT {
+                                                            ui.painter().rect_filled(cov_r, 1.0, cov_bar_col);
+                                                        }
                                                     }
                                                 });
                                                 if target_goto == Some(line_no) {
@@ -836,6 +930,33 @@ impl SfAgentIdeApp {
                                                 .copied()
                                                 .unwrap_or(0);
                                             let first_visible = galley.rows.partition_point(|r| gpos.y + r.rect.bottom() < edit_rect.top());
+                                            let sticky_headers = compute_sticky_scroll_headers(
+                                                &buf.buf.text_cache,
+                                                &buf.symbols,
+                                                first_visible + 1,
+                                            );
+                                            if !sticky_headers.is_empty() {
+                                                let sticky_h = (sticky_headers.len() as f32) * 18.0 + 4.0;
+                                                let sticky_rect = egui::Rect::from_min_size(
+                                                    edit_rect.left_top(),
+                                                    egui::vec2(edit_rect.width(), sticky_h),
+                                                );
+                                                painter.rect_filled(sticky_rect, 0.0, p.surface.gamma_multiply(0.96));
+                                                painter.line_segment(
+                                                    [sticky_rect.left_bottom(), sticky_rect.right_bottom()],
+                                                    Stroke::new(1.0_f32, p.outline_variant),
+                                                );
+                                                for (si, (sln, sig)) in sticky_headers.iter().enumerate() {
+                                                    let ty = sticky_rect.top() + 2.0 + (si as f32) * 18.0;
+                                                    painter.text(
+                                                        egui::pos2(edit_rect.left() + 8.0, ty),
+                                                        egui::Align2::LEFT_TOP,
+                                                        format!("{sln:>4}  {sig}"),
+                                                        egui::FontId::monospace((font_size - 1.5).max(10.0)),
+                                                        p.on_surface_variant,
+                                                    );
+                                                }
+                                            }
                                             for (offset, row) in galley.rows[first_visible..].iter().enumerate() {
                                                 let Some(&levels) = levels_per_line.get(first_visible + offset) else {
                                                     break;
@@ -1169,10 +1290,18 @@ impl SfAgentIdeApp {
                                                                             });
                                                                         });
                                                                     ui.add_space(6.0);
+                                                                    let preflight_count = ai
+                                                                        .proposed_full
+                                                                        .as_deref()
+                                                                        .map(|full| run_local_diagnostics(&buf.file.rel_path, full).len())
+                                                                        .unwrap_or(0);
                                                                     ui.horizontal(|ui| {
+                                                                        if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+                                                                            accept_inline = true;
+                                                                        }
                                                                         if ui
                                                                             .add(
-                                                                                egui::Button::new(RichText::new("✓ Accept").color(p.on_primary).strong().size(11.0))
+                                                                                egui::Button::new(RichText::new("✓ Accept (Tab)").color(p.on_primary).strong().size(11.0))
                                                                                     .fill(p.success)
                                                                                     .stroke(Stroke::NONE),
                                                                             )
@@ -1180,7 +1309,16 @@ impl SfAgentIdeApp {
                                                                         {
                                                                             accept_inline = true;
                                                                         }
+                                                                        if preflight_count == 0 {
+                                                                            ui.label(RichText::new("✓ SF Preflight OK").color(p.success).size(10.0).strong());
+                                                                        } else {
+                                                                            ui.label(RichText::new(format!("⚠ {preflight_count} Issue(s)")).color(p.warning).size(10.0).strong());
+                                                                        }
                                                                         if ui.button("Reject (Esc)").clicked() {
+                                                                            close_inline = true;
+                                                                        }
+                                                                        if ui.small_button("Escalate to Harness").on_hover_text("Promote this task to Harness Agent mode").clicked() {
+                                                                            actions.escalate_inline_ai_prompt = Some(ai.prompt.clone());
                                                                             close_inline = true;
                                                                         }
                                                                     });
@@ -1278,7 +1416,7 @@ impl SfAgentIdeApp {
                                                     painter.text(
                                                         ghost_pos,
                                                         egui::Align2::LEFT_TOP,
-                                                        format!("{first_line}  [Tab]"),
+                                                        format!("{first_line}  [Tab / Ctrl+→]"),
                                                         egui::FontId::monospace(font_size),
                                                         p.on_surface_variant.gamma_multiply(0.60),
                                                     );
@@ -1449,6 +1587,18 @@ impl SfAgentIdeApp {
             self.last_edit_time = self.last_time;
             self.ghost_requested_for_edit = false;
             self.ghost_suggestion = None;
+            if let Some(buf) = self.open_buffers.get_mut(buf_idx)
+                && (buf.file.rel_path.ends_with(".js") || buf.file.rel_path.ends_with(".ts"))
+            {
+                let lwc_diags = crate::lwc_validator::validate_lwc_contracts(
+                    &self.workspace_root,
+                    &buf.file.rel_path,
+                    &buf.buf.text_cache,
+                    &self.schema_cache,
+                );
+                buf.diagnostics.retain(|d| !d.message.starts_with("LWC "));
+                buf.diagnostics.extend(lwc_diags);
+            }
         }
         if act.copy_path
             && let Some(buf) = self.open_buffers.get(buf_idx) {
@@ -1491,6 +1641,40 @@ impl SfAgentIdeApp {
                     });
                 }
             }
+        if act.refresh_apex_coverage {
+            crate::harness_bridge::spawn_sf_fetch_apex_coverage(
+                self.tx.clone(),
+                self.selected_org.clone(),
+            );
+        }
+        if act.cover_uncovered_branches
+            && let Some(buf) = self.open_buffers.get(buf_idx)
+        {
+            let class_name = buf
+                .file
+                .name
+                .strip_suffix(".cls")
+                .or_else(|| buf.file.name.strip_suffix(".trigger"))
+                .unwrap_or(&buf.file.name);
+            let ranges = self
+                .apex_line_coverage
+                .get(class_name)
+                .map(|c| crate::test_suite::format_uncovered_ranges(&c.uncovered))
+                .unwrap_or_default();
+            self.agent_prompt = format!(
+                "Write/extend Apex unit tests to cover uncovered branches in `{}` (@file:{}) on lines: {}.\nEnsure >= 75% code coverage and meaningful assertions.",
+                class_name, buf.file.rel_path, ranges
+            );
+            self.show_right_panel = true;
+            self.right_panel_tab = RightPanelTab::Chat;
+        }
+        if let Some(inline_prompt) = act.escalate_inline_ai_prompt
+            && let Some(buf) = self.open_buffers.get(buf_idx)
+        {
+            self.agent_prompt = format!("{} (@file:{})", inline_prompt.trim(), buf.file.rel_path);
+            self.show_right_panel = true;
+            self.right_panel_tab = RightPanelTab::Chat;
+        }
         if act.sf_validate_file
             && let Some(rel) = self.open_buffers.get(buf_idx).map(|b| b.file.rel_path.clone()) {
                 self.trigger_sf_deploy_file(rel, true);
@@ -1620,7 +1804,36 @@ impl SfAgentIdeApp {
             && let Some(buf) = self.open_buffers.get(buf_idx) {
                 self.dismissed_ai_suggestion_file = Some(buf.file.rel_path.clone());
             }
+        if act.accept_ghost_word
+            && let Some(gs) = self.ghost_suggestion.take()
+            && let Some(buf) = self.open_buffers.get_mut(buf_idx)
+            && gs.target_file == buf.file.rel_path
+        {
+            let (word_chunk, rest) = accept_ghost_next_word(&gs.text);
+            if !word_chunk.is_empty() {
+                let prev = buf.buf.text_cache.clone();
+                let byte_pos = buf
+                    .buf
+                    .text_cache
+                    .char_indices()
+                    .nth(gs.char_idx)
+                    .map_or(buf.buf.text_cache.len(), |(b, _)| b);
+                buf.buf.text_cache.insert_str(byte_pos, word_chunk);
+                buf.buf.apply_edit(prev);
+                buf.dirty = true;
+                let next_char = gs.char_idx + word_chunk.chars().count();
+                self.pending_select_range = Some((next_char, next_char));
+                if !rest.is_empty() {
+                    self.ghost_suggestion = Some(GhostSuggestion {
+                        target_file: gs.target_file,
+                        char_idx: next_char,
+                        text: rest.to_string(),
+                    });
+                }
+            }
+        }
         if act.go_to_definition {
+            self.push_jump_location();
             self.go_to_definition_at(buf_idx);
         }
         if let Some(word) = act.find_references {
@@ -1750,6 +1963,16 @@ impl SfAgentIdeApp {
             return;
         };
         let rel = buf.file.rel_path.clone();
+        if let Some((cls_rel, ln)) = crate::lwc_validator::find_lwc_apex_definition(
+            &self.workspace_root,
+            &buf.buf.text_cache,
+            buf.cursor_line,
+        )
+            && let Some(wf) = self.files.iter().find(|f| f.rel_path == cls_rel).cloned()
+        {
+            self.open_file_at_line(wf, ln);
+            return;
+        }
         let Some((_, _, word)) = word_at_char_idx(&buf.buf.text_cache, buf.cursor_char_idx) else {
             self.toast(ToastKind::Info, "Go to Definition", "Place cursor on a symbol name");
             return;

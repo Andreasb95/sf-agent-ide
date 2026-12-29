@@ -859,7 +859,11 @@ impl SfAgentIdeApp {
             SfDevToolTab::DebugCenter => ("Debug & TraceFlags", "Manage TraceFlags & read Apex debug logs"),
             SfDevToolTab::RestExplorer => ("REST Explorer", "Test Salesforce & custom Apex REST endpoints"),
             SfDevToolTab::PlatformEvents => ("Platform Events", "Subscribe to channels & publish test events"),
-            SfDevToolTab::PermBuilder => ("PermSet Builder", "Edit Permission Sets & field-level access"),
+            SfDevToolTab::AsyncMonitor => ("Async Apex Monitor", "Inspect Queueables, Batches & Scheduled Jobs"),
+            SfDevToolTab::OrgCompare => ("Org Compare", "Compare cached org schemas & metadata drift"),
+            SfDevToolTab::BulkStudio => ("Bulk API 2.0 Studio", "CSV mapping & Bulk v2 ingest jobs"),
+            SfDevToolTab::PermBuilder => ("PermSet Builder", "Edit Permission Sets & 2D field-level matrix"),
+            SfDevToolTab::Generators => ("Apex & LWC Generators", "Scaffold classes, triggers & LWC bundles"),
             SfDevToolTab::PrettierHub => ("Prettier & LWC", "Format LWC/Apex & check Prettier status"),
         }
     }
@@ -941,6 +945,7 @@ impl SfAgentIdeApp {
                                         &[
                                             (SfDevToolTab::Soql, "SOQL"),
                                             (SfDevToolTab::Describe, "Describe"),
+                                            (SfDevToolTab::BulkStudio, "Bulk API 2.0"),
                                         ],
                                     ),
                                     (
@@ -948,6 +953,7 @@ impl SfAgentIdeApp {
                                         &[
                                             (SfDevToolTab::AnonApex, "Anon Apex"),
                                             (SfDevToolTab::DebugCenter, "Debug & TraceFlags"),
+                                            (SfDevToolTab::Generators, "Generators"),
                                             (SfDevToolTab::PrettierHub, "Prettier & LWC"),
                                         ],
                                     ),
@@ -956,6 +962,7 @@ impl SfAgentIdeApp {
                                         &[
                                             (SfDevToolTab::RestExplorer, "REST Explorer"),
                                             (SfDevToolTab::PlatformEvents, "Platform Events"),
+                                            (SfDevToolTab::AsyncMonitor, "Async Jobs"),
                                         ],
                                     ),
                                     (
@@ -963,10 +970,37 @@ impl SfAgentIdeApp {
                                         &[
                                             (SfDevToolTab::DeployList, "Deploy List"),
                                             (SfDevToolTab::RetrieveMetadata, "Org Metadata"),
+                                            (SfDevToolTab::OrgCompare, "Org Compare"),
                                             (SfDevToolTab::PermBuilder, "PermSet Builder"),
                                         ],
                                     ),
                                 ];
+
+                                let pinned_tools: &[(SfDevToolTab, &str)] = &[
+                                    (SfDevToolTab::Soql, "SOQL"),
+                                    (SfDevToolTab::AnonApex, "Anon Apex"),
+                                    (SfDevToolTab::DebugCenter, "Debug & TraceFlags"),
+                                    (SfDevToolTab::DeployList, "Deploy List"),
+                                ];
+                                ui.label(
+                                    RichText::new("PINNED")
+                                        .color(p.outline)
+                                        .size(9.5)
+                                        .strong(),
+                                );
+                                ui.add_space(2.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for (ptab, plabel) in pinned_tools {
+                                        let active = self.sf_devtool_tab == *ptab;
+                                        if ui
+                                            .selectable_label(active, RichText::new(*plabel).size(10.0))
+                                            .clicked()
+                                        {
+                                            self.sf_devtool_tab = *ptab;
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
 
                                 for (ci, (cat, items)) in categories.iter().enumerate() {
                                     if ci > 0 {
@@ -979,16 +1013,30 @@ impl SfAgentIdeApp {
                                             .strong(),
                                     );
                                     ui.add_space(3.0);
+                                    let cat_accent = match *cat {
+                                        "APIS & EVENTS" => p.secondary,
+                                        "CODE & DEBUG" => p.primary,
+                                        _ => p.accent_cyan,
+                                    };
                                     for (tab, label) in *items {
                                         let active = self.sf_devtool_tab == *tab;
-                                        let badge = if *tab == SfDevToolTab::Soql {
-                                            self.soql_result.as_ref().map(|r| r.total_size.to_string())
-                                        } else if *tab == SfDevToolTab::Describe
-                                            && !self.describe_fields.is_empty()
-                                        {
-                                            Some(self.describe_fields.len().to_string())
-                                        } else {
-                                            None
+                                        let badge = match *tab {
+                                            SfDevToolTab::Soql => {
+                                                self.soql_result.as_ref().map(|r| r.total_size.to_string())
+                                            }
+                                            SfDevToolTab::Describe if !self.describe_fields.is_empty() => {
+                                                Some(self.describe_fields.len().to_string())
+                                            }
+                                            SfDevToolTab::AsyncMonitor if !self.async_jobs.is_empty() => {
+                                                Some(self.async_jobs.len().to_string())
+                                            }
+                                            SfDevToolTab::PlatformEvents if !self.pe_events.is_empty() => {
+                                                Some(self.pe_events.len().to_string())
+                                            }
+                                            SfDevToolTab::PermBuilder if !self.perm_files.is_empty() => {
+                                                Some(self.perm_files.len().to_string())
+                                            }
+                                            _ => None,
                                         };
 
                                         let row_w = ui.available_width();
@@ -1002,7 +1050,7 @@ impl SfAgentIdeApp {
                                                 rect.min,
                                                 egui::vec2(2.5, rect.height()),
                                             );
-                                            ui.painter().rect_filled(accent, 1.0, p.primary);
+                                            ui.painter().rect_filled(accent, 1.0, cat_accent);
                                         } else if resp.hovered() {
                                             ui.painter().rect_filled(rect, 4.0, p.surface_low);
                                         }
@@ -1022,7 +1070,7 @@ impl SfAgentIdeApp {
                                                 egui::Align2::RIGHT_CENTER,
                                                 b,
                                                 egui::FontId::monospace(10.0),
-                                                if active { p.primary } else { p.outline },
+                                                if active { cat_accent } else { p.outline },
                                             );
                                         }
 
@@ -1054,8 +1102,24 @@ impl SfAgentIdeApp {
             }))
             .show_inside(ui, |ui| {
                 let (title, subtitle) = Self::sf_tool_meta(self.sf_devtool_tab);
+                let cat_prefix = match self.sf_devtool_tab {
+                    SfDevToolTab::Soql | SfDevToolTab::Describe | SfDevToolTab::BulkStudio => "DATA",
+                    SfDevToolTab::AnonApex
+                    | SfDevToolTab::DebugCenter
+                    | SfDevToolTab::Generators
+                    | SfDevToolTab::PrettierHub => "CODE & DEBUG",
+                    SfDevToolTab::RestExplorer
+                    | SfDevToolTab::PlatformEvents
+                    | SfDevToolTab::AsyncMonitor => "APIS & EVENTS",
+                    SfDevToolTab::DeployList
+                    | SfDevToolTab::RetrieveMetadata
+                    | SfDevToolTab::OrgCompare
+                    | SfDevToolTab::PermBuilder => "ORG & SECURITY",
+                };
+                let is_prod = crate::sf_devtools::is_production_org(&self.selected_org, &self.orgs)
+                    || self.is_org_write_protected(&self.selected_org);
 
-                // Tool Header Bar
+                // Unified DevToolHeader
                 egui::Frame::new()
                     .fill(p.surface)
                     .stroke(egui::Stroke::new(1.0_f32, p.outline_variant))
@@ -1063,6 +1127,11 @@ impl SfAgentIdeApp {
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            ui.monospace(
+                                RichText::new(format!("{cat_prefix} /"))
+                                    .color(p.on_surface_variant)
+                                    .size(11.0),
+                            );
                             ui.label(
                                 RichText::new(title)
                                     .strong()
@@ -1070,6 +1139,69 @@ impl SfAgentIdeApp {
                                     .size(13.0),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let org_label = if self.selected_org.is_empty() {
+                                    "DevSandbox"
+                                } else {
+                                    self.selected_org.as_str()
+                                };
+                                let org_col = if is_prod { p.error } else { p.accent_cyan };
+                                egui::Frame::new()
+                                    .fill(p.surface_high)
+                                    .stroke(egui::Stroke::new(1.0_f32, org_col.gamma_multiply(0.5)))
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        let pill = if is_prod {
+                                            format!("PROD: {org_label}")
+                                        } else {
+                                            org_label.to_string()
+                                        };
+                                        ui.label(
+                                            RichText::new(pill)
+                                                .monospace()
+                                                .color(org_col)
+                                                .size(10.0),
+                                        );
+                                    });
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Pin to AI")
+                                                .color(p.secondary)
+                                                .size(10.5)
+                                                .strong(),
+                                        )
+                                        .stroke(egui::Stroke::new(1.0_f32, p.secondary.gamma_multiply(0.5)))
+                                        .small(),
+                                    )
+                                    .on_hover_text("Send current DevTool context to Agent Chat")
+                                    .clicked()
+                                {
+                                    self.agent_prompt = match self.sf_devtool_tab {
+                                        SfDevToolTab::Soql => format!(
+                                            "Help with this SOQL query on @org:\n```sql\n{}\n```",
+                                            self.soql_query
+                                        ),
+                                        SfDevToolTab::Describe => {
+                                            let obj = if self.described_sobject_name.is_empty() {
+                                                self.describe_sobject.clone()
+                                            } else {
+                                                self.described_sobject_name.clone()
+                                            };
+                                            self.toggle_pinned_sobject(&obj);
+                                            format!("Use @SObject:{obj} on @org to help me with ")
+                                        }
+                                        SfDevToolTab::AnonApex => format!(
+                                            "Review this Anonymous Apex + @Log:latest on @org:\n```apex\n{}\n```",
+                                            self.anon_apex_code
+                                        ),
+                                        _ => format!("Assist with {title} on @org"),
+                                    };
+                                    self.show_right_panel = true;
+                                    self.right_panel_tab = crate::app::RightPanelTab::Chat;
+                                }
+
                                 if let Some(task) = &self.busy_task {
                                     ui.label(
                                         RichText::new(format!("Running: {task}"))
@@ -1077,25 +1209,6 @@ impl SfAgentIdeApp {
                                             .color(p.warning)
                                             .size(10.5),
                                     );
-                                } else {
-                                    let org_label = if self.selected_org.is_empty() {
-                                        "DevSandbox"
-                                    } else {
-                                        self.selected_org.as_str()
-                                    };
-                                    egui::Frame::new()
-                                        .fill(p.surface_high)
-                                        .stroke(egui::Stroke::new(1.0_f32, p.outline_variant))
-                                        .corner_radius(egui::CornerRadius::same(4))
-                                        .inner_margin(egui::Margin::symmetric(6, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(org_label)
-                                                    .monospace()
-                                                    .color(p.secondary)
-                                                    .size(10.0),
-                                            );
-                                        });
                                 }
                             });
                         });
@@ -1166,10 +1279,48 @@ impl SfAgentIdeApp {
                                     );
                                 }
                                 ui.checkbox(&mut self.soql_use_tooling, "Tooling API");
+                                if !self.schema_cache.sobjects.is_empty() {
+                                    ui.menu_button("Insert SObject", |ui| {
+                                        for name in self.schema_cache.cached_sobject_names() {
+                                            if ui.button(&name).clicked() {
+                                                self.soql_query = format!("SELECT Id, Name FROM {name} LIMIT 25");
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                    let detected_obj = self
+                                        .soql_query
+                                        .split_whitespace()
+                                        .skip_while(|w| !w.eq_ignore_ascii_case("FROM"))
+                                        .nth(1)
+                                        .unwrap_or(self.describe_sobject.as_str())
+                                        .to_string();
+                                    if let Some(schema) = self.schema_cache.get_case_insensitive(&detected_obj) {
+                                        let field_names: Vec<String> =
+                                            schema.fields.iter().take(40).map(|f| f.name.clone()).collect();
+                                        ui.menu_button(format!("+ Field ({})", schema.name), |ui| {
+                                            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                                for fname in field_names {
+                                                    if ui.button(&fname).clicked() {
+                                                        if let Some(from_idx) = self.soql_query.to_ascii_uppercase().find(" FROM ") {
+                                                            self.soql_query.insert_str(from_idx, &format!(", {fname}"));
+                                                        } else {
+                                                            self.soql_query.push_str(&format!(" {fname}"));
+                                                        }
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    }
+                                }
+                                if ui.small_button("SOSL").on_hover_text("Insert SOSL search template").clicked() {
+                                    self.soql_query = "FIND {Acme*} IN ALL FIELDS RETURNING Account(Id, Name), Contact(Id, Email)".to_string();
+                                }
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.soql_save_name)
                                         .hint_text("Save query name...")
-                                        .desired_width(130.0),
+                                        .desired_width(120.0),
                                 );
                                 if ui.small_button("Save").clicked()
                                     && !self.soql_save_name.trim().is_empty()
@@ -1181,6 +1332,34 @@ impl SfAgentIdeApp {
                                     });
                                     let _ = save_soql_library(&self.workspace_root, &self.soql_library);
                                     self.soql_save_name.clear();
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("AI Query:").color(p.secondary).size(10.5).strong());
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.soql_nl_prompt)
+                                        .hint_text("Describe query in plain language (uses cached org schema)...")
+                                        .desired_width((editor_w - 170.0).max(140.0)),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !self.soql_nl_prompt.trim().is_empty(),
+                                        egui::Button::new("Ask Agent to write SOQL").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let nl = self.soql_nl_prompt.trim().to_string();
+                                    let mut obj_tags = String::new();
+                                    for sobj in self.agent_pinned_sobjects.iter().take(4) {
+                                        obj_tags.push_str(&format!(" @SObject:{sobj}"));
+                                    }
+                                    self.agent_prompt = format!(
+                                        "Write a valid Salesforce SOQL query for: {nl}. Use @org{obj_tags} and explain any fields/relationships."
+                                    );
+                                    self.show_right_panel = true;
+                                    self.right_panel_tab = crate::app::RightPanelTab::Chat;
+                                    self.dispatch_agent();
                                 }
                             });
                         },
@@ -1253,6 +1432,17 @@ impl SfAgentIdeApp {
                 if let Some(res) = &self.soql_result {
                     ui.add_space(8.0);
                     ui.separator();
+                    let row_filter_lower = self.soql_result_filter.trim().to_ascii_lowercase();
+                    let filtered_rows: Vec<usize> = res
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| {
+                            row_filter_lower.is_empty()
+                                || row.iter().any(|c| c.to_ascii_lowercase().contains(&row_filter_lower))
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Results")
@@ -1261,10 +1451,15 @@ impl SfAgentIdeApp {
                                 .size(11.5),
                         );
                         ui.label(
-                            RichText::new(format!("{} rows", res.total_size))
+                            RichText::new(format!("{} / {} rows", filtered_rows.len(), res.total_size))
                                 .monospace()
                                 .color(p.success)
                                 .size(10.5),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.soql_result_filter)
+                                .hint_text("Filter rows...")
+                                .desired_width(140.0),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Export JSON").clicked() {
@@ -1281,7 +1476,7 @@ impl SfAgentIdeApp {
                             egui::ScrollArea::vertical()
                                 .id_salt("soql_grid_scroll")
                                 .max_height(320.0)
-                                .show_rows(ui, 18.0, res.rows.len(), |ui, row_range| {
+                                .show_rows(ui, 18.0, filtered_rows.len(), |ui, row_range| {
                                     egui::Grid::new("soql_result_grid")
                                         .striped(true)
                                         .show(ui, |ui| {
@@ -1289,7 +1484,8 @@ impl SfAgentIdeApp {
                                                 ui.strong(col);
                                             }
                                             ui.end_row();
-                                            for row in &res.rows[row_range] {
+                                            for &row_idx in &filtered_rows[row_range] {
+                                                let row = &res.rows[row_idx];
                                                 for (ci, cell) in row.iter().enumerate() {
                                                     let is_id = res.columns.get(ci).is_some_and(|c| c == "Id")
                                                         && (cell.len() == 15 || cell.len() == 18);
@@ -1331,6 +1527,27 @@ impl SfAgentIdeApp {
                     if ui.small_button("Refresh SObject Index (Ctrl+Alt+R)").clicked() {
                         spawn_sf_refresh_sobjects(self.tx.clone(), self.selected_org.clone());
                     }
+                    let target_sobj = if self.described_sobject_name.is_empty() {
+                        self.describe_sobject.clone()
+                    } else {
+                        self.described_sobject_name.clone()
+                    };
+                    let is_pinned = !target_sobj.is_empty()
+                        && self
+                            .agent_pinned_sobjects
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(&target_sobj));
+                    let pin_lbl = if is_pinned { "Pinned to AI ✓" } else { "Pin to AI" };
+                    if ui
+                        .add_enabled(!target_sobj.is_empty(), egui::Button::new(pin_lbl).small())
+                        .on_hover_text("Pin this SObject's cached schema contract to AI Context")
+                        .clicked()
+                    {
+                        self.toggle_pinned_sobject(&target_sobj);
+                    }
+                    if !self.schema_cache.sobjects.is_empty() {
+                        ui.small(format!("Cached: {}", self.schema_cache.sobjects.len()));
+                    }
                 });
                 let filter_lower = self.describe_filter.to_lowercase();
                 let filtered_indices: Vec<usize> = self
@@ -1361,6 +1578,31 @@ impl SfAgentIdeApp {
                     });
             }
             SfDevToolTab::AnonApex => {
+                let is_prod = crate::sf_devtools::is_production_org(&self.selected_org, &self.orgs)
+                    || self.is_org_write_protected(&self.selected_org);
+                if is_prod {
+                    egui::Frame::new()
+                        .fill(p.error.gamma_multiply(0.12))
+                        .stroke(egui::Stroke::new(1.0_f32, p.error.gamma_multiply(0.5)))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "PROD GUARD: '{}' is write-protected. Unlock below to run Anonymous Apex.",
+                                        self.selected_org
+                                    ))
+                                    .color(p.error)
+                                    .size(10.5)
+                                    .strong(),
+                                );
+                                ui.checkbox(&mut self.anon_prod_unlocked, "Unlock Prod Execution");
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                let can_exec = self.busy_task.is_none() && (!is_prod || self.anon_prod_unlocked);
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut self.anon_apex_code)
@@ -1369,7 +1611,7 @@ impl SfAgentIdeApp {
                             .font(egui::TextStyle::Monospace),
                     );
                     ui.vertical(|ui| {
-                        if ui.add_enabled(self.busy_task.is_none(), egui::Button::new("Execute Apex")).clicked() {
+                        if ui.add_enabled(can_exec, egui::Button::new("Execute Apex")).clicked() {
                             self.busy_task = Some("sf apex run".to_string());
                             spawn_sf_anon_apex(
                                 self.tx.clone(),
@@ -1414,7 +1656,7 @@ impl SfAgentIdeApp {
                     });
                 });
                 ui.horizontal(|ui| {
-                    for f in ["All", "USER_DEBUG", "Limits", "Exceptions"] {
+                    for f in ["All", "Tree", "Limits", "USER_DEBUG", "Exceptions"] {
                         if ui
                             .selectable_label(self.anon_log_filter == f, f)
                             .clicked()
@@ -1422,19 +1664,125 @@ impl SfAgentIdeApp {
                             self.anon_log_filter = f.to_string();
                         }
                     }
+                    if let Some(parsed) = &self.anon_apex_parsed
+                        && let Some(bn) = &parsed.top_bottleneck
+                    {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Send bottleneck to Agent").clicked() {
+                                self.agent_prompt = format!(
+                                    "Analyze and optimize this Apex debug log bottleneck on @org:\n{bn}\n\n@Log:latest"
+                                );
+                                self.show_right_panel = true;
+                                self.right_panel_tab = crate::app::RightPanelTab::Chat;
+                            }
+                        });
+                    }
                 });
+                let mut send_node_prompt: Option<String> = None;
                 egui::ScrollArea::vertical()
                     .id_salt("anon_apex_scroll")
-                    .max_height(80.0)
+                    .max_height(150.0)
                     .show(ui, |ui| {
                         if let Some(parsed) = &self.anon_apex_parsed {
                             match self.anon_log_filter.as_str() {
+                                "Tree" => {
+                                    if parsed.execution_tree.is_empty() {
+                                        ui.weak("No execution tree frames found in log.");
+                                    } else {
+                                        let total_frames = parsed.execution_tree.len();
+                                        if self.anon_replay_idx >= total_frames {
+                                            self.anon_replay_idx = 0;
+                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new("Replay:").color(p.secondary).size(10.0).strong());
+                                            if ui.small_button("◀ Step").clicked() && self.anon_replay_idx > 0 {
+                                                self.anon_replay_idx -= 1;
+                                            }
+                                            if ui.small_button("Step ▶").clicked() && self.anon_replay_idx + 1 < total_frames {
+                                                self.anon_replay_idx += 1;
+                                            }
+                                            if ui.small_button("Next SOQL").clicked()
+                                                && let Some(pos) = parsed.execution_tree[self.anon_replay_idx + 1..]
+                                                    .iter()
+                                                    .position(|n| n.kind == "SOQL")
+                                            {
+                                                self.anon_replay_idx += 1 + pos;
+                                            }
+                                            if ui.small_button("Next DML").clicked()
+                                                && let Some(pos) = parsed.execution_tree[self.anon_replay_idx + 1..]
+                                                    .iter()
+                                                    .position(|n| n.kind == "DML")
+                                            {
+                                                self.anon_replay_idx += 1 + pos;
+                                            }
+                                            ui.monospace(RichText::new(format!("{}/{}", self.anon_replay_idx + 1, total_frames)).size(10.0));
+                                        });
+                                        for (n_idx, node) in parsed.execution_tree.iter().enumerate() {
+                                            let is_replay_cur = n_idx == self.anon_replay_idx;
+                                            let row_bg = if is_replay_cur {
+                                                p.surface_high
+                                            } else {
+                                                egui::Color32::TRANSPARENT
+                                            };
+                                            egui::Frame::new().fill(row_bg).inner_margin(egui::Margin::symmetric(2, 1)).show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_space((node.depth.min(10) * 12) as f32);
+                                                let badge_col = match node.kind.as_str() {
+                                                    "SOQL" => p.warning,
+                                                    "DML" => p.error,
+                                                    "FLOW" => p.accent_cyan,
+                                                    _ => p.primary,
+                                                };
+                                                ui.monospace(RichText::new(format!("[{}]", node.kind)).color(badge_col).size(10.0).strong());
+                                                ui.monospace(RichText::new(&node.label).color(p.on_surface).size(10.5));
+                                                if node.duration_ns > 0 {
+                                                    ui.monospace(
+                                                        RichText::new(format!("{:.1}ms", node.duration_ns as f64 / 1_000_000.0))
+                                                            .color(if node.is_bottleneck { p.warning } else { p.on_surface_variant })
+                                                            .size(10.0),
+                                                    );
+                                                }
+                                                if node.is_bottleneck && ui.small_button("→ Agent").clicked() {
+                                                    send_node_prompt = Some(format!(
+                                                        "Inspect this {} node from Apex debug log (line {}, {:.1} ms): `{}`\n@Log:latest @org",
+                                                        node.kind,
+                                                        node.line_number,
+                                                        node.duration_ns as f64 / 1_000_000.0,
+                                                        node.label
+                                                    ));
+                                                }
+                                            });
+                                            });
+                                        }
+                                    }
+                                }
                                 "USER_DEBUG" => {
                                     for l in &parsed.user_debugs {
                                         ui.monospace(RichText::new(l).color(p.accent_cyan));
                                     }
                                 }
                                 "Limits" => {
+                                    if !parsed.limit_bars.is_empty() {
+                                        for bar in &parsed.limit_bars {
+                                            let ratio = bar.ratio();
+                                            let col = if ratio >= 0.8 {
+                                                p.error
+                                            } else if ratio >= 0.5 {
+                                                p.warning
+                                            } else {
+                                                p.success
+                                            };
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(&bar.name).size(10.5).color(p.on_surface));
+                                                ui.add(
+                                                    egui::ProgressBar::new(ratio)
+                                                        .desired_width(140.0)
+                                                        .fill(col)
+                                                        .text(format!("{} / {}", bar.used, bar.max)),
+                                                );
+                                            });
+                                        }
+                                    }
                                     for l in &parsed.governor_limits {
                                         ui.monospace(RichText::new(l).color(p.secondary));
                                     }
@@ -1452,6 +1800,11 @@ impl SfAgentIdeApp {
                             ui.monospace(&self.anon_apex_output);
                         }
                     });
+                if let Some(prompt) = send_node_prompt {
+                    self.agent_prompt = prompt;
+                    self.show_right_panel = true;
+                    self.right_panel_tab = crate::app::RightPanelTab::Chat;
+                }
             }
             SfDevToolTab::DeployList => {
                 // Dual-mode Cockpit Header (matching deployComponentsWebview.ts)
@@ -2272,6 +2625,112 @@ impl SfAgentIdeApp {
                     );
                 });
             }
+            SfDevToolTab::AsyncMonitor => {
+                let is_prod = crate::sf_devtools::is_production_org(&self.selected_org, &self.orgs)
+                    || self.is_org_write_protected(&self.selected_org);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(self.busy_task.is_none(), egui::Button::new("🔄 Refresh Async Jobs"))
+                        .clicked()
+                    {
+                        self.busy_task = Some("AsyncApexJob".to_string());
+                        crate::harness_bridge::spawn_sf_fetch_async_jobs(
+                            self.tx.clone(),
+                            self.selected_org.clone(),
+                        );
+                    }
+                    for st in ["All", "Failed", "Processing", "Queued", "Completed"] {
+                        if ui
+                            .selectable_label(self.async_jobs_filter == st, st)
+                            .clicked()
+                        {
+                            self.async_jobs_filter = st.to_string();
+                        }
+                    }
+                    if is_prod {
+                        ui.checkbox(&mut self.async_jobs_prod_unlocked, "Unlock Abort (Prod)");
+                    }
+                });
+                ui.separator();
+                if self.async_jobs.is_empty() {
+                    ui.weak("No AsyncApexJob rows loaded yet. Click 'Refresh Async Jobs' to query the active org.");
+                } else {
+                    let mut abort_id: Option<String> = None;
+                    let mut send_err_prompt: Option<String> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("async_jobs_scroll")
+                        .max_height(340.0)
+                        .show(ui, |ui| {
+                            for job in &self.async_jobs {
+                                if self.async_jobs_filter != "All"
+                                    && !job.status.eq_ignore_ascii_case(&self.async_jobs_filter)
+                                {
+                                    continue;
+                                }
+                                let st_col = match job.status.as_str() {
+                                    "Failed" | "Aborted" => p.error,
+                                    "Completed" => p.success,
+                                    "Processing" | "Preparing" | "Queued" => p.warning,
+                                    _ => p.on_surface_variant,
+                                };
+                                egui::Frame::new()
+                                    .fill(p.surface)
+                                    .stroke(egui::Stroke::new(1.0_f32, p.outline_variant))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.monospace(RichText::new(&job.status).color(st_col).strong().size(10.5));
+                                            ui.label(RichText::new(&job.job_type).color(p.secondary).size(10.5));
+                                            ui.monospace(RichText::new(&job.apex_class).color(p.on_surface).strong().size(11.0));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                let can_abort = matches!(job.status.as_str(), "Queued" | "Preparing" | "Processing" | "Holding")
+                                                    && (!is_prod || self.async_jobs_prod_unlocked);
+                                                if can_abort && ui.small_button("Abort").clicked() {
+                                                    abort_id = Some(job.id.clone());
+                                                }
+                                                if !job.extended_status.trim().is_empty()
+                                                    && ui.small_button("Send to Agent").clicked()
+                                                {
+                                                    send_err_prompt = Some(format!(
+                                                        "Diagnose this failed Salesforce {} job (`{}` / `{}`) on @org:\nStatus: {}\nErrors: {}\nExtendedStatus: {}",
+                                                        job.job_type,
+                                                        job.apex_class,
+                                                        job.id,
+                                                        job.status,
+                                                        job.number_of_errors,
+                                                        job.extended_status
+                                                    ));
+                                                }
+                                            });
+                                        });
+                                        if !job.extended_status.trim().is_empty() {
+                                            ui.monospace(RichText::new(&job.extended_status).color(p.error).size(10.0));
+                                        }
+                                        ui.monospace(
+                                            RichText::new(format!("{} | errors: {} | {}", job.id, job.number_of_errors, job.created_date))
+                                                .color(p.on_surface_variant)
+                                                .size(9.5),
+                                        );
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                    if let Some(jid) = abort_id {
+                        self.busy_task = Some(format!("Abort {jid}"));
+                        crate::harness_bridge::spawn_sf_abort_async_job(
+                            self.tx.clone(),
+                            self.selected_org.clone(),
+                            jid,
+                        );
+                    }
+                    if let Some(prompt) = send_err_prompt {
+                        self.agent_prompt = prompt;
+                        self.show_right_panel = true;
+                        self.right_panel_tab = crate::app::RightPanelTab::Chat;
+                    }
+                }
+            }
             SfDevToolTab::PlatformEvents => {
                 // Auto-discover all live Platform Events on org change / first open
                 if self.pe_discovered_org != self.selected_org && self.busy_task.is_none() {
@@ -2559,6 +3018,199 @@ impl SfAgentIdeApp {
                     );
                 });
             }
+            SfDevToolTab::OrgCompare => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Source: {}", self.selected_org)).color(p.accent_cyan).strong());
+                    ui.label("vs Target:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.org_compare_target)
+                            .hint_text("target org alias...")
+                            .desired_width(150.0),
+                    );
+                    for o in &self.orgs {
+                        let d = o.display_name().to_string();
+                        if d != self.selected_org && ui.small_button(&d).clicked() {
+                            self.org_compare_target = d;
+                        }
+                    }
+                    if ui
+                        .add_enabled(!self.org_compare_target.trim().is_empty(), egui::Button::new("Compare Cached Schemas"))
+                        .clicked()
+                    {
+                        let tgt_cache = crate::sf_schema_cache::OrgSchemaCache::load_for_org(&self.org_compare_target);
+                        self.org_compare_rows = crate::sf_org_compare::diff_org_schemas(&self.schema_cache, &tgt_cache);
+                    }
+                    if !self.org_compare_rows.is_empty() && ui.small_button("Explain Risk with Agent").clicked() {
+                        let summary: String = self
+                            .org_compare_rows
+                            .iter()
+                            .take(25)
+                            .map(|r| format!("- {:?} `{}` {:?}: {}", r.kind, r.sobject, r.field, r.detail))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.agent_prompt = format!(
+                            "Explain the deployment risk of this schema drift between `{}` and `{}`:\n{summary}",
+                            self.selected_org, self.org_compare_target
+                        );
+                        self.show_right_panel = true;
+                        self.right_panel_tab = crate::app::RightPanelTab::Chat;
+                    }
+                });
+                ui.separator();
+                if self.org_compare_rows.is_empty() {
+                    ui.weak("Select a target org and click 'Compare Cached Schemas' (describe SObjects on both orgs first).");
+                } else {
+                    egui::ScrollArea::vertical().id_salt("org_compare_scroll").max_height(320.0).show(ui, |ui| {
+                        for r in &self.org_compare_rows {
+                            let col = match r.kind {
+                                crate::sf_org_compare::SchemaDiffKind::OnlyInSource => p.success,
+                                crate::sf_org_compare::SchemaDiffKind::OnlyInTarget => p.error,
+                                crate::sf_org_compare::SchemaDiffKind::TypeChanged => p.warning,
+                            };
+                            ui.horizontal(|ui| {
+                                ui.monospace(RichText::new(format!("{:?}", r.kind)).color(col).size(10.0).strong());
+                                let target_lbl = match &r.field {
+                                    Some(f) => format!("{}.{}", r.sobject, f),
+                                    None => r.sobject.clone(),
+                                };
+                                ui.monospace(RichText::new(target_lbl).color(p.on_surface).size(10.5));
+                                ui.label(RichText::new(&r.detail).color(p.on_surface_variant).size(10.0));
+                            });
+                        }
+                    });
+                }
+            }
+            SfDevToolTab::BulkStudio => {
+                let is_prod = crate::sf_devtools::is_production_org(&self.selected_org, &self.orgs)
+                    || self.is_org_write_protected(&self.selected_org);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("SObject:");
+                    ui.add(egui::TextEdit::singleline(&mut self.bulk_sobject).desired_width(120.0));
+                    for op in [
+                        crate::sf_bulk_api::BulkOperation::Insert,
+                        crate::sf_bulk_api::BulkOperation::Update,
+                        crate::sf_bulk_api::BulkOperation::Upsert,
+                        crate::sf_bulk_api::BulkOperation::Delete,
+                    ] {
+                        ui.selectable_value(&mut self.bulk_op, op, op.api_str());
+                    }
+                    if self.bulk_op == crate::sf_bulk_api::BulkOperation::Upsert {
+                        ui.label("Ext ID:");
+                        ui.add(egui::TextEdit::singleline(&mut self.bulk_ext_id).desired_width(110.0));
+                    }
+                    if is_prod {
+                        ui.checkbox(&mut self.bulk_prod_unlocked, "Unlock Prod Bulk Write");
+                    }
+                });
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.bulk_csv_input)
+                        .desired_rows(4)
+                        .desired_width(ui.available_width() - 8.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+                let (headers, preview_rows) = crate::sf_bulk_api::parse_csv_headers_and_preview(&self.bulk_csv_input, 5);
+                let schema_opt = self.schema_cache.get_case_insensitive(&self.bulk_sobject);
+                let mappings = crate::sf_bulk_api::auto_map_csv_headers(&headers, schema_opt);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Auto-Map:").color(p.secondary).size(10.0).strong());
+                    for m in &mappings {
+                        let col = if m.sobject_field.is_some() { p.success } else { p.warning };
+                        let tgt = m.sobject_field.as_deref().unwrap_or("unmapped");
+                        ui.monospace(RichText::new(format!("{}→{}", m.csv_header, tgt)).color(col).size(10.0));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let can_run = crate::sf_devtools_bus::enforce_prod_guard(&self.selected_org, is_prod, self.bulk_prod_unlocked).is_ok();
+                    if ui
+                        .add_enabled(can_run && !headers.is_empty(), egui::Button::new("Create Bulk v2 Ingest Job"))
+                        .clicked()
+                    {
+                        match crate::sf_bulk_api::create_bulk_ingest_job(
+                            &self.selected_org,
+                            &self.bulk_sobject,
+                            self.bulk_op,
+                            Some(&self.bulk_ext_id),
+                        ) {
+                            Ok(jid) => {
+                                self.bulk_status_msg = format!("Created Bulk v2 job {jid} ({} preview rows)", preview_rows.len());
+                            }
+                            Err(err) => {
+                                self.bulk_status_msg = format!("Error: {err}");
+                            }
+                        }
+                    }
+                    if ui.small_button("Ask Agent to validate/fix CSV").clicked() {
+                        self.agent_prompt = format!(
+                            "Validate and clean this Bulk API 2.0 CSV for `{}` ({:?}) on @org @SObject:{}:\n```csv\n{}\n```",
+                            self.bulk_sobject, self.bulk_op, self.bulk_sobject, self.bulk_csv_input
+                        );
+                        self.show_right_panel = true;
+                        self.right_panel_tab = crate::app::RightPanelTab::Chat;
+                    }
+                });
+                if !self.bulk_status_msg.is_empty() {
+                    ui.monospace(RichText::new(&self.bulk_status_msg).color(p.accent_cyan).size(10.5));
+                }
+            }
+            SfDevToolTab::Generators => {
+                ui.horizontal_wrapped(|ui| {
+                    for kind in [
+                        crate::sf_generators::GeneratorKind::ApexTriggerHandler,
+                        crate::sf_generators::GeneratorKind::ApexService,
+                        crate::sf_generators::GeneratorKind::ApexTestClass,
+                        crate::sf_generators::GeneratorKind::LwcBundle,
+                    ] {
+                        ui.selectable_value(&mut self.gen_kind, kind, kind.label());
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Name:");
+                    ui.add(egui::TextEdit::singleline(&mut self.gen_name).desired_width(170.0));
+                    ui.label("SObject:");
+                    ui.add(egui::TextEdit::singleline(&mut self.gen_sobject).desired_width(130.0));
+                });
+                let schema_opt = self.schema_cache.get_case_insensitive(&self.gen_sobject);
+                let generated = crate::sf_generators::generate_salesforce_artifact(
+                    self.gen_kind,
+                    &self.gen_name,
+                    &self.gen_sobject,
+                    schema_opt,
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Write to Workspace").clicked() {
+                        let mut wrote = 0usize;
+                        for (rel, body) in &generated {
+                            let abs = self.workspace_root.join(rel);
+                            if let Some(parent) = abs.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if std::fs::write(&abs, body).is_ok() {
+                                wrote += 1;
+                            }
+                        }
+                        let _ = self.tx.send(BridgeEvent::FilesChanged);
+                        self.toast(ToastKind::Success, "Generator", format!("Wrote {wrote} file(s)"));
+                    }
+                    if ui.small_button("Customize with Agent").clicked() {
+                        self.agent_prompt = format!(
+                            "Extend this generated {:?} for `{}` (@SObject:{}):\n```\n{}\n```",
+                            self.gen_kind,
+                            self.gen_name,
+                            self.gen_sobject,
+                            generated.first().map(|(_, b)| b.as_str()).unwrap_or("")
+                        );
+                        self.show_right_panel = true;
+                        self.right_panel_tab = crate::app::RightPanelTab::Chat;
+                    }
+                });
+                egui::ScrollArea::vertical().id_salt("gen_preview_scroll").max_height(260.0).show(ui, |ui| {
+                    for (rel, body) in &generated {
+                        ui.monospace(RichText::new(rel).color(p.accent_cyan).strong().size(10.5));
+                        ui.monospace(RichText::new(body).color(p.on_surface).size(10.0));
+                        ui.add_space(6.0);
+                    }
+                });
+            }
             SfDevToolTab::PermBuilder => {
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
@@ -2605,6 +3257,50 @@ impl SfAgentIdeApp {
                     }
                 });
                 if let Some(mut doc) = self.active_perm_doc.take() {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("2D Field Matrix SObject:").color(p.secondary).size(10.0).strong());
+                        ui.add(egui::TextEdit::singleline(&mut self.perm_matrix_sobject).desired_width(120.0));
+                        if ui.small_button("Grant Read All").clicked() {
+                            doc.bulk_set_fields(Some(&self.perm_matrix_sobject), true, false);
+                        }
+                        if ui.small_button("Ask Agent (Least Privilege)").clicked() {
+                            self.agent_prompt = format!(
+                                "Review `{}` for least-privilege FLS on `{}` (@SObject:{}).",
+                                doc.rel_path, self.perm_matrix_sobject, self.perm_matrix_sobject
+                            );
+                            self.show_right_panel = true;
+                            self.right_panel_tab = crate::app::RightPanelTab::Chat;
+                        }
+                    });
+                    if let Some(schema) = self.schema_cache.get_case_insensitive(&self.perm_matrix_sobject) {
+                        egui::ScrollArea::vertical().id_salt("perm_2d_matrix").max_height(110.0).show(ui, |ui| {
+                            for f in schema.fields.iter().take(25) {
+                                let full_field = format!("{}.{}", schema.name, f.name);
+                                let entry_idx = doc.field_perms.iter().position(|fp| fp.field.eq_ignore_ascii_case(&full_field));
+                                let (mut r, mut e) = entry_idx
+                                    .map(|idx| (doc.field_perms[idx].readable, doc.field_perms[idx].editable))
+                                    .unwrap_or((false, false));
+                                ui.horizontal(|ui| {
+                                    ui.monospace(RichText::new(&f.name).size(10.0));
+                                    let rc = ui.checkbox(&mut r, "R").changed();
+                                    let ec = ui.checkbox(&mut e, "E").changed();
+                                    if rc || ec {
+                                        if let Some(idx) = entry_idx {
+                                            doc.field_perms[idx].readable = r || e;
+                                            doc.field_perms[idx].editable = e;
+                                        } else {
+                                            doc.field_perms.push(crate::sf_perm_builder::FieldPermEntry {
+                                                field: full_field,
+                                                readable: r || e,
+                                                editable: e,
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
                     ui.separator();
                     let dirty = doc.to_xml() != doc.original_xml;
                     ui.horizontal_wrapped(|ui| {

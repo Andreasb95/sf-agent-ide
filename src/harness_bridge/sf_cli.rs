@@ -1247,6 +1247,91 @@ pub fn spawn_sf_load_sobject_sample(tx: Sender<BridgeEvent>, org: String, sobjec
     });
 }
 
+pub fn spawn_sf_fetch_apex_coverage(tx: Sender<BridgeEvent>, org: String) {
+    thread::spawn(move || {
+        if org.trim().is_empty() || org == "No Org" {
+            return;
+        }
+        let q = crate::sf_api::url_encode(
+            "SELECT ApexClassOrTrigger.Name, Coverage FROM ApexCodeCoverageAggregate",
+        );
+        match crate::sf_api::sf_api().rest_json(&org, "GET", &format!("tooling/query/?q={q}"), None) {
+            Ok(json) => {
+                let mut map = std::collections::HashMap::new();
+                if let Some(records) = json.get("records").and_then(|v| v.as_array()) {
+                    for rec in records {
+                        let Some(name) = rec
+                            .pointer("/ApexClassOrTrigger/Name")
+                            .and_then(|v| v.as_str())
+                        else {
+                            continue;
+                        };
+                        let mut entry = crate::test_suite::ClassLineCoverage::default();
+                        if let Some(cov_arr) = rec
+                            .pointer("/Coverage/coveredLines")
+                            .and_then(|v| v.as_array())
+                        {
+                            for ln in cov_arr.iter().filter_map(|v| v.as_u64()) {
+                                entry.covered.insert(ln as usize);
+                            }
+                        }
+                        if let Some(uncov_arr) = rec
+                            .pointer("/Coverage/uncoveredLines")
+                            .and_then(|v| v.as_array())
+                        {
+                            for ln in uncov_arr.iter().filter_map(|v| v.as_u64()) {
+                                entry.uncovered.insert(ln as usize);
+                            }
+                        }
+                        map.insert(name.to_string(), entry);
+                    }
+                }
+                let _ = tx.send(BridgeEvent::ApexLineCoverageLoaded(map));
+            }
+            Err(err) => {
+                let _ = tx.send(BridgeEvent::LogLine(format!(
+                    "[coverage] Failed to fetch ApexCodeCoverageAggregate: {err}"
+                )));
+            }
+        }
+    });
+}
+
+pub fn spawn_sf_fetch_async_jobs(tx: Sender<BridgeEvent>, org: String) {
+    thread::spawn(move || {
+        if org.trim().is_empty() || org == "No Org" {
+            let _ = tx.send(BridgeEvent::CommandFinished);
+            return;
+        }
+        match crate::sf_async_monitor::fetch_async_apex_jobs(&org) {
+            Ok(rows) => {
+                let _ = tx.send(BridgeEvent::AsyncJobsLoaded(rows));
+            }
+            Err(err) => {
+                emit_sf_error(&tx, "AsyncApexJob Query Error", err);
+            }
+        }
+        let _ = tx.send(BridgeEvent::CommandFinished);
+    });
+}
+
+pub fn spawn_sf_abort_async_job(tx: Sender<BridgeEvent>, org: String, job_id: String) {
+    thread::spawn(move || {
+        match crate::sf_async_monitor::abort_async_apex_job(&org, &job_id) {
+            Ok(msg) => {
+                let _ = tx.send(BridgeEvent::AsyncJobAborted {
+                    job_id,
+                    message: msg,
+                });
+            }
+            Err(err) => {
+                emit_sf_error(&tx, "Abort Async Job Error", err);
+            }
+        }
+        let _ = tx.send(BridgeEvent::CommandFinished);
+    });
+}
+
 pub fn spawn_sf_discover_platform_events(tx: Sender<BridgeEvent>, root: PathBuf, org: String) {
     thread::spawn(move || {
         let events = crate::sf_explorers::discover_platform_events_full(&root, &org);

@@ -115,6 +115,8 @@ pub struct SfAgentIdeApp {
     split_tab: Option<usize>,
     scratchpad_counter: usize,
     pending_goto_line: Option<usize>,
+    jump_back_stack: Vec<(String, usize)>,
+    jump_forward_stack: Vec<(String, usize)>,
     request_editor_focus: bool,
 
     // Appearance & layout
@@ -217,6 +219,8 @@ pub struct SfAgentIdeApp {
     agent_attach_diagnostics: bool,
     agent_attach_git_diff: bool,
     agent_attach_org: bool,
+    agent_pinned_sobjects: Vec<String>,
+    schema_cache: crate::sf_schema_cache::OrgSchemaCache,
     agent_history: Vec<(String, String)>,
     agent_sessions: SessionStore,
     active_agent_handle: Option<AgentTurnHandle>,
@@ -269,6 +273,8 @@ pub struct SfAgentIdeApp {
     soql_use_tooling: bool,
     soql_library: Vec<crate::sf_explorers::SavedSoqlQuery>,
     soql_save_name: String,
+    soql_nl_prompt: String,
+    soql_result_filter: String,
     describe_sobject: String,
     described_sobject_name: String,
     describe_filter: String,
@@ -279,6 +285,7 @@ pub struct SfAgentIdeApp {
     anon_log_filter: String,
     anon_script_name: String,
     anon_saved_scripts: Vec<String>,
+    anon_prod_unlocked: bool,
     // Bille's DevTools extended state
     protected_org_confirm: Option<ProtectedOrgConfirm>,
     show_org_manager: bool,
@@ -393,6 +400,23 @@ pub struct SfAgentIdeApp {
     active_blame: Option<(String, BlameLines)>,
     test_suites: Vec<TestSuiteGroup>,
     test_coverage: Vec<CoverageEntry>,
+    apex_line_coverage: HashMap<String, crate::test_suite::ClassLineCoverage>,
+    async_jobs: Vec<crate::sf_async_monitor::AsyncApexJobRow>,
+    async_jobs_filter: String,
+    async_jobs_prod_unlocked: bool,
+    anon_replay_idx: usize,
+    org_compare_target: String,
+    org_compare_rows: Vec<crate::sf_org_compare::OrgSchemaDiffRow>,
+    bulk_sobject: String,
+    bulk_op: crate::sf_bulk_api::BulkOperation,
+    bulk_csv_input: String,
+    bulk_ext_id: String,
+    bulk_prod_unlocked: bool,
+    bulk_status_msg: String,
+    gen_kind: crate::sf_generators::GeneratorKind,
+    gen_name: String,
+    gen_sobject: String,
+    perm_matrix_sobject: String,
     test_filter_text: String,
     test_status_filter: Option<TestStatus>,
     selected_test_id: Option<String>,
@@ -562,6 +586,8 @@ impl SfAgentIdeApp {
             split_tab: None,
             scratchpad_counter: 1,
             pending_goto_line: None,
+            jump_back_stack: Vec::new(),
+            jump_forward_stack: Vec::new(),
             request_editor_focus: false,
             theme_preset,
             show_left_sidebar: true,
@@ -650,6 +676,8 @@ impl SfAgentIdeApp {
             agent_attach_diagnostics: true,
             agent_attach_git_diff: false,
             agent_attach_org: is_sfdx,
+            agent_pinned_sobjects: Vec::new(),
+            schema_cache: crate::sf_schema_cache::OrgSchemaCache::load_for_org("No Org"),
             agent_history: Vec::new(),
             agent_sessions,
             active_agent_handle: None,
@@ -703,6 +731,8 @@ impl SfAgentIdeApp {
             soql_use_tooling: false,
             soql_library: crate::sf_explorers::load_soql_library(&workspace_root),
             soql_save_name: String::new(),
+            soql_nl_prompt: String::new(),
+            soql_result_filter: String::new(),
             describe_sobject: "Account".to_string(),
             described_sobject_name: String::new(),
             describe_filter: String::new(),
@@ -713,6 +743,7 @@ impl SfAgentIdeApp {
             anon_log_filter: "All".to_string(),
             anon_script_name: "scratch".to_string(),
             anon_saved_scripts: crate::sf_debug_center::list_anon_apex_scripts(&workspace_root),
+            anon_prod_unlocked: false,
             protected_org_confirm: None,
             show_org_manager: false,
             org_login_alias: String::new(),
@@ -822,6 +853,23 @@ impl SfAgentIdeApp {
             active_blame: None,
             test_suites,
             test_coverage: Vec::new(),
+            apex_line_coverage: HashMap::new(),
+            async_jobs: Vec::new(),
+            async_jobs_filter: "All".to_string(),
+            async_jobs_prod_unlocked: false,
+            anon_replay_idx: 0,
+            org_compare_target: String::new(),
+            org_compare_rows: Vec::new(),
+            bulk_sobject: "Account".to_string(),
+            bulk_op: crate::sf_bulk_api::BulkOperation::Insert,
+            bulk_csv_input: "Name,Industry\nAcme Corp,Technology\n".to_string(),
+            bulk_ext_id: String::new(),
+            bulk_prod_unlocked: false,
+            bulk_status_msg: String::new(),
+            gen_kind: crate::sf_generators::GeneratorKind::ApexService,
+            gen_name: "AccountLookupService".to_string(),
+            gen_sobject: "Account".to_string(),
+            perm_matrix_sobject: "Account".to_string(),
             test_filter_text: String::new(),
             test_status_filter: None,
             selected_test_id: None,
@@ -1043,6 +1091,7 @@ impl SfAgentIdeApp {
             diagnostics,
             flow_nodes,
             md_preview: false,
+            multi_cursor_ranges: Vec::new(),
         });
         self.active_diff = None;
         self.active_tab = self.open_buffers.len() - 1;
@@ -1096,6 +1145,7 @@ impl SfAgentIdeApp {
                     diagnostics,
                     flow_nodes,
                     md_preview: false,
+                    multi_cursor_ranges: Vec::new(),
                 });
                 self.active_tab = self.open_buffers.len() - 1;
                 self.request_editor_focus = true;
@@ -1342,7 +1392,71 @@ impl SfAgentIdeApp {
             .collect()
     }
 
+    pub(super) fn push_jump_location(&mut self) {
+        if let Some(buf) = self.open_buffers.get(self.active_tab) {
+            let loc = (buf.file.rel_path.clone(), buf.cursor_line.max(1));
+            if self.jump_back_stack.last() != Some(&loc) {
+                self.jump_back_stack.push(loc);
+                if self.jump_back_stack.len() > 64 {
+                    self.jump_back_stack.remove(0);
+                }
+            }
+            self.jump_forward_stack.clear();
+        }
+    }
+
+    pub(super) fn jump_back(&mut self) {
+        let Some((rel, ln)) = self.jump_back_stack.pop() else {
+            return;
+        };
+        if let Some(buf) = self.open_buffers.get(self.active_tab) {
+            self.jump_forward_stack
+                .push((buf.file.rel_path.clone(), buf.cursor_line.max(1)));
+        }
+        if let Some(wf) = self.files.iter().find(|f| f.rel_path == rel).cloned() {
+            self.open_file_at_line(wf, ln);
+        }
+    }
+
+    pub(super) fn jump_forward(&mut self) {
+        let Some((rel, ln)) = self.jump_forward_stack.pop() else {
+            return;
+        };
+        if let Some(buf) = self.open_buffers.get(self.active_tab) {
+            self.jump_back_stack
+                .push((buf.file.rel_path.clone(), buf.cursor_line.max(1)));
+        }
+        if let Some(wf) = self.files.iter().find(|f| f.rel_path == rel).cloned() {
+            self.open_file_at_line(wf, ln);
+        }
+    }
+
+    fn sync_schema_cache_for_selected_org(&mut self) {
+        if self.schema_cache.org != self.selected_org {
+            self.schema_cache = crate::sf_schema_cache::OrgSchemaCache::load_for_org(&self.selected_org);
+            self.cached_context_budget = None;
+        }
+    }
+
+    fn toggle_pinned_sobject(&mut self, sobject: &str) {
+        let trimmed = sobject.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .agent_pinned_sobjects
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(trimmed))
+        {
+            self.agent_pinned_sobjects.remove(pos);
+        } else {
+            self.agent_pinned_sobjects.push(trimmed.to_string());
+        }
+        self.cached_context_budget = None;
+    }
+
     fn cached_context_budget(&mut self) -> ContextBudget {
+        self.sync_schema_cache_for_selected_org();
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.active_tab.hash(&mut hasher);
@@ -1355,6 +1469,8 @@ impl SfAgentIdeApp {
         self.agent_attach_diagnostics.hash(&mut hasher);
         self.agent_attach_git_diff.hash(&mut hasher);
         self.agent_attach_org.hash(&mut hasher);
+        self.agent_pinned_sobjects.hash(&mut hasher);
+        self.schema_cache.revision.hash(&mut hasher);
         self.git_summary.changes.len().hash(&mut hasher);
         self.agent_sessions.active().messages.len().hash(&mut hasher);
         self.selected_org.hash(&mut hasher);
@@ -1385,6 +1501,11 @@ impl SfAgentIdeApp {
             .iter()
             .map(|(_, m)| m.len())
             .sum();
+        let active_spec = self
+            .harness_specs
+            .first()
+            .map(|s| format!("{} ({})", s.title, s.id));
+        let latest_log = (!self.anon_apex_output.trim().is_empty()).then_some(self.anon_apex_output.as_str());
         let (_packet, budget) = assemble_context_packet(ContextAssemblyInput {
             workspace_root: &self.workspace_root,
             prompt: &self.agent_prompt,
@@ -1399,6 +1520,10 @@ impl SfAgentIdeApp {
             selected_org: &self.selected_org,
             terminal_tail: "",
             history_chars,
+            pinned_sobjects: &self.agent_pinned_sobjects,
+            schema_cache: Some(&self.schema_cache),
+            active_spec_summary: active_spec.as_deref(),
+            latest_log_summary: latest_log,
         });
         self.cached_context_budget = Some((key, budget.clone()));
         budget
@@ -1429,6 +1554,11 @@ impl SfAgentIdeApp {
             .map(|(_, m)| m.len())
             .sum();
 
+        let active_spec = self
+            .harness_specs
+            .first()
+            .map(|s| format!("{} ({})", s.title, s.id));
+        let latest_log = (!self.anon_apex_output.trim().is_empty()).then_some(self.anon_apex_output.as_str());
         let (mut packet, budget) = assemble_context_packet(ContextAssemblyInput {
             workspace_root: &self.workspace_root,
             prompt: &self.agent_prompt,
@@ -1443,6 +1573,10 @@ impl SfAgentIdeApp {
             selected_org: &self.selected_org,
             terminal_tail: &terminal_tail,
             history_chars,
+            pinned_sobjects: &self.agent_pinned_sobjects,
+            schema_cache: Some(&self.schema_cache),
+            active_spec_summary: active_spec.as_deref(),
+            latest_log_summary: latest_log,
         });
         let scored = self.code_index.build_scored_context(
             &self.workspace_root,

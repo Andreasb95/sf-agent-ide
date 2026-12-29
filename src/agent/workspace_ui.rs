@@ -123,10 +123,91 @@ pub fn render_agent_workspace(
                     if let Some((cycle, max_cycles)) = session.harness_cycle {
                         ui.label(
                             RichText::new(format!("Cycle {cycle} / {max_cycles}"))
-                                .color(p.accent_cyan)
+                                .color(p.on_surface_variant)
                                 .size(10.5),
                         );
                     }
+
+                    // SDD 4-Stage Control Plane & Live Swarm Activity Card
+                    ui.add_space(6.0);
+                    let patch_count = session
+                        .pending_changeset
+                        .as_ref()
+                        .map_or(0, |cs| cs.patches.len());
+                    let active_sdd_stage: usize = if patch_count > 0
+                        || session.harness_stage.as_ref().is_some_and(|(s, _)| *s >= 3)
+                    {
+                        3
+                    } else if session.harness_stage.as_ref().is_some_and(|(s, _)| *s >= 2)
+                        || !session.harness_packages.is_empty()
+                    {
+                        2
+                    } else if pending_gate_title.is_some()
+                        || session.harness_stage.as_ref().is_some_and(|(s, _)| *s >= 1)
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    let sdd_steps = [
+                        "1. Spec",
+                        "2. Architect + Gate",
+                        "3. Parallel Tasks",
+                        "4. Quarantine",
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, lbl) in sdd_steps.iter().enumerate() {
+                            let (col, bg) = if idx < active_sdd_stage {
+                                (p.success, p.surface_container)
+                            } else if idx == active_sdd_stage && (busy || pending_gate_title.is_some()) {
+                                (p.primary, p.surface_high)
+                            } else {
+                                (p.on_surface_variant, p.surface_container)
+                            };
+                            egui::Frame::new()
+                                .fill(bg)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.4)))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(*lbl).color(col).size(9.5).strong());
+                                });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let running_tools = session
+                            .tool_activities
+                            .iter()
+                            .filter(|t| t.status.eq_ignore_ascii_case("running"))
+                            .count();
+                        let failed_tools = session
+                            .tool_activities
+                            .iter()
+                            .filter(|t| t.status.eq_ignore_ascii_case("error") || t.status.eq_ignore_ascii_case("failed"))
+                            .count();
+                        ui.monospace(
+                            RichText::new(format!(
+                                "Tools: {} ({} active, {} err) | Patches: {}",
+                                session.tool_activities.len(),
+                                running_tools,
+                                failed_tools,
+                                patch_count
+                            ))
+                            .color(p.on_surface_variant)
+                            .size(9.8),
+                        );
+                        if !busy
+                            && let Some(latest_cp) = checkpoints.first()
+                            && ui
+                                .small_button(format!("▶ Resume {}", latest_cp.checkpoint_id))
+                                .on_hover_text("Resume from latest harness checkpoint")
+                                .clicked()
+                        {
+                            actions.resume_checkpoint =
+                                Some((latest_cp.spec_id.clone(), latest_cp.checkpoint_id.clone()));
+                        }
+                    });
 
                     if let Some(gate_title) = pending_gate_title {
                         ui.add_space(6.0);
@@ -982,6 +1063,52 @@ pub fn render_batch_diff_review_modal(
                     });
                 });
                 cols[1].separator();
+                if crate::sf_semantic_diff::is_semantic_metadata_path(&patch.file_path) {
+                    let current = std::fs::read_to_string(workspace_root.join(&patch.file_path))
+                        .unwrap_or_default();
+                    if let Some(entries) = crate::sf_semantic_diff::compute_semantic_diff(
+                        &patch.file_path,
+                        &current,
+                        &patch.proposed_text,
+                    ) {
+                        egui::Frame::new()
+                            .fill(p.surface_low)
+                            .stroke(Stroke::new(1.0_f32, p.accent_cyan.gamma_multiply(0.4)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(8))
+                            .show(&mut cols[1], |ui| {
+                                ui.label(
+                                    RichText::new(format!("SEMANTIC METADATA DIFF ({})", entries.len()))
+                                        .color(p.accent_cyan)
+                                        .size(10.0)
+                                        .strong(),
+                                );
+                                if entries.is_empty() {
+                                    ui.weak("No semantic Flow/Permission changes detected.");
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("semantic_diff_scroll")
+                                        .max_height(100.0)
+                                        .show(ui, |ui| {
+                                            for entry in entries.iter().take(40) {
+                                                let col = match entry.kind {
+                                                    crate::sf_semantic_diff::SemanticDiffKind::Added => p.success,
+                                                    crate::sf_semantic_diff::SemanticDiffKind::Removed => p.error,
+                                                    crate::sf_semantic_diff::SemanticDiffKind::Modified => p.warning,
+                                                };
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.monospace(RichText::new(entry.kind.symbol()).color(col).strong());
+                                                    ui.label(RichText::new(&entry.category).color(p.on_surface_variant).size(10.0));
+                                                    ui.monospace(RichText::new(&entry.target).color(p.on_surface).size(10.5).strong());
+                                                    ui.label(RichText::new(&entry.detail).color(p.on_surface_variant).size(10.0));
+                                                });
+                                            }
+                                        });
+                                }
+                            });
+                        cols[1].add_space(4.0);
+                    }
+                }
                 egui::ScrollArea::both()
                     .id_salt("diff_review_body")
                     .max_height(400.0)

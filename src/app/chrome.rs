@@ -778,6 +778,8 @@ impl SfAgentIdeApp {
 
     pub(super) fn render_status_bar(&mut self, ctx: &egui::Context, p: CobaltForgePalette) {
         let divider = p.subtle_divider(self.theme_preset.is_dark());
+        let is_prod = crate::sf_devtools::is_production_org(&self.selected_org, &self.orgs)
+            || self.is_org_write_protected(&self.selected_org);
         egui::TopBottomPanel::bottom("status_bar")
             .exact_height(26.0)
             .frame(
@@ -788,9 +790,14 @@ impl SfAgentIdeApp {
             )
             .show(ctx, |ui| {
                 let r = ui.max_rect().expand2(egui::vec2(14.0, 3.0));
+                let top_stroke = if is_prod {
+                    Stroke::new(2.0_f32, p.error)
+                } else {
+                    Stroke::new(1.0_f32, divider)
+                };
                 ui.painter().line_segment(
                     [egui::pos2(r.left(), r.top()), egui::pos2(r.right(), r.top())],
-                    Stroke::new(1.0_f32, divider),
+                    top_stroke,
                 );
                 ui.horizontal_centered(|ui| {
                     if self.zen_mode {
@@ -835,7 +842,13 @@ impl SfAgentIdeApp {
                     if ui
                         .link(
                             RichText::new(format!("SF: {org_disp}"))
-                                .color(if self.selected_org.is_empty() { p.on_surface_variant } else { p.accent_cyan })
+                                .color(if is_prod {
+                                    p.error
+                                } else if self.selected_org.is_empty() {
+                                    p.on_surface_variant
+                                } else {
+                                    p.accent_cyan
+                                })
                                 .strong()
                                 .monospace()
                                 .size(11.0),
@@ -845,6 +858,16 @@ impl SfAgentIdeApp {
                         .clicked()
                     {
                         self.show_org_manager = true;
+                    }
+                    if is_prod {
+                        egui::Frame::new()
+                            .fill(p.error.gamma_multiply(0.18))
+                            .stroke(Stroke::new(1.0_f32, p.error.gamma_multiply(0.65)))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.monospace(RichText::new("PROD").color(p.error).size(9.5).strong());
+                            });
                     }
                     if let Some(buf) = self.open_buffers.get(self.active_tab) {
                         let rel_l = buf.file.rel_path.to_ascii_lowercase();
@@ -1182,6 +1205,24 @@ impl SfAgentIdeApp {
             let name = org.display_name().to_string();
             command_entries.push((format!("Org: Switch to {name}"), "Org", "", format!("org_switch:{name}")));
         }
+        for (label, id) in [
+            ("SF DevTools: SOQL / SOSL Workbench", "sf_tool:soql"),
+            ("SF DevTools: Describe SObject", "sf_tool:describe"),
+            ("SF DevTools: Bulk API 2.0 Studio", "sf_tool:bulk"),
+            ("SF DevTools: Anonymous Apex", "sf_tool:anon"),
+            ("SF DevTools: Debug & TraceFlags", "sf_tool:debug"),
+            ("SF DevTools: Apex & LWC Generators", "sf_tool:generators"),
+            ("SF DevTools: Prettier & LWC", "sf_tool:prettier"),
+            ("SF DevTools: REST Explorer", "sf_tool:rest"),
+            ("SF DevTools: Platform Events", "sf_tool:events"),
+            ("SF DevTools: Async Jobs Monitor", "sf_tool:async"),
+            ("SF DevTools: Deploy List", "sf_tool:deploy"),
+            ("SF DevTools: Org Metadata", "sf_tool:retrieve"),
+            ("SF DevTools: Org Compare", "sf_tool:compare"),
+            ("SF DevTools: PermSet Builder & 2D Matrix", "sf_tool:perm"),
+        ] {
+            command_entries.push((label.to_string(), "Salesforce", "", id.to_string()));
+        }
 
         let mut filtered_cmds: Vec<(i32, String, &'static str, &'static str, String)> =
             if mode_symbols || mode_line || mode_agent {
@@ -1485,6 +1526,26 @@ impl SfAgentIdeApp {
                     self.busy_task = Some(format!("git checkout {branch}"));
                     spawn_git_command(self.tx.clone(), self.workspace_root.clone(), vec!["checkout".into(), branch.to_string()]);
                 }
+            } else if let Some(tool_key) = act.strip_prefix("sf_tool:") {
+                self.left_tab = LeftTab::SfDevTools;
+                self.show_left_sidebar = true;
+                self.sf_devtool_tab = match tool_key {
+                    "soql" => SfDevToolTab::Soql,
+                    "describe" => SfDevToolTab::Describe,
+                    "bulk" => SfDevToolTab::BulkStudio,
+                    "anon" => SfDevToolTab::AnonApex,
+                    "debug" => SfDevToolTab::DebugCenter,
+                    "generators" => SfDevToolTab::Generators,
+                    "prettier" => SfDevToolTab::PrettierHub,
+                    "rest" => SfDevToolTab::RestExplorer,
+                    "events" => SfDevToolTab::PlatformEvents,
+                    "async" => SfDevToolTab::AsyncMonitor,
+                    "deploy" => SfDevToolTab::DeployList,
+                    "retrieve" => SfDevToolTab::RetrieveMetadata,
+                    "compare" => SfDevToolTab::OrgCompare,
+                    "perm" => SfDevToolTab::PermBuilder,
+                    _ => SfDevToolTab::Soql,
+                };
             } else if let Some(org_name) = act.strip_prefix("org_switch:") {
                 self.selected_org = org_name.to_string();
                 self.toast(ToastKind::Info, "Target Org", format!("Switched to {org_name}"));

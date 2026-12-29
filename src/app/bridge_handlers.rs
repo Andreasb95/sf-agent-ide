@@ -143,16 +143,41 @@ impl SfAgentIdeApp {
                     self.show_terminal = true;
                     self.toast(ToastKind::Success, "SOQL Query", format!("{total} record(s) returned"));
                 }
+                BridgeEvent::ApexLineCoverageLoaded(map) => {
+                    let count = map.len();
+                    self.apex_line_coverage = map;
+                    self.toast(
+                        ToastKind::Success,
+                        "Coverage",
+                        format!("Loaded line coverage for {count} Apex class(es)"),
+                    );
+                }
+                BridgeEvent::AsyncJobsLoaded(rows) => {
+                    let count = rows.len();
+                    self.async_jobs = rows;
+                    self.toast(ToastKind::Info, "Async Jobs", format!("Loaded {count} AsyncApexJob(s)"));
+                }
+                BridgeEvent::AsyncJobAborted { job_id, message } => {
+                    self.toast(ToastKind::Success, "Async Job Aborted", message);
+                    self.async_jobs.retain(|j| j.id != job_id);
+                }
                 BridgeEvent::SObjectDescribed { sobject, fields } => {
                     let count = fields.len();
+                    self.sync_schema_cache_for_selected_org();
+                    self.schema_cache.upsert_from_field_info(&sobject, &fields);
+                    let _ = self.schema_cache.save_default();
+                    self.cached_context_budget = None;
                     self.described_sobject_name = sobject.clone();
                     self.describe_fields = fields;
                     self.left_tab = LeftTab::SfDevTools;
                     self.sf_devtool_tab = SfDevToolTab::Describe;
-                    self.toast(ToastKind::Success, "Describe", format!("{sobject}: {count} field(s)"));
+                    self.toast(ToastKind::Success, "Describe", format!("{sobject}: {count} field(s) cached"));
                 }
                 BridgeEvent::AnonApexOutput(out) => {
                     let parsed = crate::sf_debug_center::parse_apex_execution_log(&out);
+                    if !parsed.execution_tree.is_empty() {
+                        self.anon_log_filter = "Tree".to_string();
+                    }
                     self.push_apex_execution_tab(out, Some(parsed));
                     self.toast(ToastKind::Info, "Anonymous Apex", "Execution finished");
                 }

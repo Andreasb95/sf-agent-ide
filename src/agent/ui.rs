@@ -1,9 +1,10 @@
 use crate::agent::client::{AiProvider, LlmConfig};
 use crate::agent::context::{
-    ContextBudget, extract_active_mention_query, has_context_mention, suggest_mentions,
+    ContextBudget, extract_active_mention_query, has_context_mention, suggest_mentions_with_schema,
     toggle_context_mention,
 };
 use crate::agent::session::{AgentMode, AgentSession, SessionStore};
+use crate::sf_schema_cache::OrgSchemaCache;
 use crate::editor::CodeSymbol;
 use crate::harness_bridge::{HarnessSpecSummary, RoutingConfigSummary};
 use crate::theme::CobaltForgePalette;
@@ -61,6 +62,8 @@ pub struct AiPanelViewState<'a> {
     pub attach_diagnostics: &'a mut bool,
     pub attach_git_diff: &'a mut bool,
     pub attach_org: &'a mut bool,
+    pub pinned_sobjects: &'a mut Vec<String>,
+    pub schema_cache: &'a OrgSchemaCache,
     pub diags_count: usize,
     pub git_changes_count: usize,
     pub selected_org: &'a str,
@@ -474,7 +477,12 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
             let slash_candidates = match_slash_commands(state.prompt);
             let mention_match = if slash_candidates.is_empty() {
                 extract_active_mention_query(state.prompt).and_then(|(at_byte, query)| {
-                    let cands: Vec<_> = suggest_mentions(&query, state.files, state.active_symbols)
+                    let cands: Vec<_> = suggest_mentions_with_schema(
+                        &query,
+                        state.files,
+                        state.active_symbols,
+                        Some(state.schema_cache),
+                    )
                         .into_iter()
                         .take(6)
                         .collect();
@@ -804,6 +812,66 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                 }
             });
 
+            // Pinned SObject schema contracts + quick pin selector
+            if !state.pinned_sobjects.is_empty() || !state.schema_cache.sobjects.is_empty() {
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Schema:")
+                            .color(p.on_surface_variant)
+                            .size(9.5),
+                    );
+                    let mut remove_idx: Option<usize> = None;
+                    for (idx, sobj) in state.pinned_sobjects.iter().enumerate() {
+                        let field_cnt = state
+                            .schema_cache
+                            .get_case_insensitive(sobj)
+                            .map(|s| s.fields.len());
+                        let chip_lbl = match field_cnt {
+                            Some(n) => format!("@SObject:{sobj} ({n}) ×"),
+                            None => format!("@SObject:{sobj} ×"),
+                        };
+                        if ui
+                            .small_button(chip_lbl)
+                            .on_hover_text("Click to unpin SObject schema from AI context")
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    }
+                    if let Some(idx) = remove_idx {
+                        state.pinned_sobjects.remove(idx);
+                    }
+                    if !state.schema_cache.sobjects.is_empty() {
+                        ui.menu_button("+ Pin SObject", |ui| {
+                            for name in state.schema_cache.cached_sobject_names() {
+                                let already = state
+                                    .pinned_sobjects
+                                    .iter()
+                                    .any(|s| s.eq_ignore_ascii_case(&name));
+                                let lbl = if already {
+                                    format!("✓ {name}")
+                                } else {
+                                    name.clone()
+                                };
+                                if ui.button(lbl).clicked() {
+                                    if let Some(pos) = state
+                                        .pinned_sobjects
+                                        .iter()
+                                        .position(|s| s.eq_ignore_ascii_case(&name))
+                                    {
+                                        state.pinned_sobjects.remove(pos);
+                                    } else {
+                                        state.pinned_sobjects.push(name);
+                                    }
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+
             // Explicitly attached files
             let attached_files = &mut state.store.active_mut().attached_files;
             if !attached_files.is_empty() {
@@ -975,9 +1043,10 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                         );
                         ui.monospace(RichText::new(tok_display).color(p.on_surface_variant).size(10.0))
                             .on_hover_text(format!(
-                                "Rules: {} | Files: {} | Diags: {} | Git/Org: {} | History: {}",
+                                "Rules: {} | Files: {} | Schema: {} | Diags: {} | Git/Org: {} | History: {}",
                                 state.budget.rules_tokens,
                                 state.budget.files_tokens,
+                                state.budget.schema_tokens,
                                 state.budget.diagnostics_tokens,
                                 state.budget.git_tokens,
                                 state.budget.history_tokens
