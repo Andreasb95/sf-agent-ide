@@ -392,6 +392,13 @@ impl SfAgentIdeApp {
                                 *st = "done".to_string();
                             }
                         }
+                        if ok
+                            && !has_pending
+                            && self.active_harness_gate.is_none()
+                            && !sess.queued_prompts.is_empty()
+                        {
+                            self.pending_queued_dispatch_session = Some(session_id.clone());
+                        }
                     }
                     self.agent_sessions.save_for_workspace(&self.workspace_root);
                 }
@@ -756,6 +763,17 @@ impl SfAgentIdeApp {
                 BridgeEvent::CommandFinished => {
                     self.busy_task = None;
                     self.active_agent_handle = None;
+                    if let Some(sess_id) = self.pending_queued_dispatch_session.take()
+                        && let Some(idx) = self.agent_sessions.sessions.iter().position(|s| s.id == sess_id)
+                    {
+                        self.agent_sessions.active_idx = idx;
+                        if let Some(next_prompt) = self.agent_sessions.active_mut().dequeue_next_prompt() {
+                            let saved_draft = std::mem::take(&mut self.agent_prompt);
+                            self.agent_prompt = next_prompt;
+                            self.dispatch_agent();
+                            self.agent_prompt = saved_draft;
+                        }
+                    }
                 }
             }
             ctx.request_repaint();

@@ -38,6 +38,12 @@ pub struct AiPanelActions {
     pub refresh_harness_specs: bool,
     pub focus_harness_gate: bool,
     pub open_file_rel: Option<String>,
+    pub queue_prompt: Option<String>,
+    pub remove_queued_idx: Option<usize>,
+    pub edit_queued_idx: Option<usize>,
+    pub promote_queued_idx: Option<usize>,
+    pub clear_queued: bool,
+    pub run_next_queued: bool,
 }
 
 pub struct AiPanelViewState<'a> {
@@ -523,6 +529,81 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                 });
             }
 
+            if !state.store.active().queued_prompts.is_empty() {
+                ui.add_space(6.0);
+                let queued_count = state.store.active().queued_prompts.len();
+                egui::Frame::new()
+                    .fill(p.surface_low)
+                    .stroke(Stroke::new(1.0_f32, p.secondary.gamma_multiply(0.35)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("QUEUED FOLLOW-UPS ({queued_count})"))
+                                    .color(p.secondary)
+                                    .strong()
+                                    .size(9.5),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if queued_count > 1
+                                    && ui
+                                        .small_button("Clear")
+                                        .on_hover_text("Clear all queued follow-ups")
+                                        .clicked()
+                                {
+                                    actions.clear_queued = true;
+                                }
+                                if !state.busy
+                                    && ui
+                                        .small_button("▶ Run Next")
+                                        .on_hover_text("Dispatch the next queued follow-up now")
+                                        .clicked()
+                                {
+                                    actions.run_next_queued = true;
+                                }
+                            });
+                        });
+                        ui.add_space(3.0);
+                        for (idx, q) in state.store.active().queued_prompts.iter().enumerate() {
+                            let preview = queued_prompt_preview(q, 54);
+                            ui.horizontal(|ui| {
+                                ui.monospace(
+                                    RichText::new(format!("{}.", idx + 1))
+                                        .color(p.on_surface_variant)
+                                        .size(9.5),
+                                );
+                                ui.label(RichText::new(preview).color(p.on_surface).size(10.0))
+                                    .on_hover_text(q);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Remove from queue")
+                                        .clicked()
+                                    {
+                                        actions.remove_queued_idx = Some(idx);
+                                    }
+                                    if ui
+                                        .small_button("Edit")
+                                        .on_hover_text("Move back to composer to edit")
+                                        .clicked()
+                                    {
+                                        actions.edit_queued_idx = Some(idx);
+                                    }
+                                    if idx > 0
+                                        && ui
+                                            .small_button("↑")
+                                            .on_hover_text("Move up in queue")
+                                            .clicked()
+                                    {
+                                        actions.promote_queued_idx = Some(idx);
+                                    }
+                                });
+                            });
+                        }
+                    });
+            }
+
             ui.add_space(6.0);
             let mode = state.store.active().mode;
             let enter_send = ui.input(|i| {
@@ -542,16 +623,21 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                 .corner_radius(CornerRadius::same(crate::theme::ForgeDesignTokens::RADIUS_LG))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
+                    let hint = if state.busy {
+                        "Agent is running — type a follow-up to queue (Enter to queue, Shift+Enter newline)..."
+                    } else {
+                        match mode {
+                            AgentMode::Ask => "Ask Agent Chat (Enter to send, Shift+Enter newline, / for commands)...",
+                            AgentMode::Agent => "Instruct Agent (Enter to send, @file, /harness)...",
+                            AgentMode::Harness => "Describe feature for Bille's Agent Harness (or pick Resume Spec)...",
+                        }
+                    };
                     let te = ui.add(
                         egui::TextEdit::multiline(state.prompt)
                             .desired_rows(2)
                             .desired_width(f32::INFINITY)
                             .frame(false)
-                            .hint_text(match mode {
-                                AgentMode::Ask => "Ask Agent Chat (Enter to send, Shift+Enter newline, / for commands)...",
-                                AgentMode::Agent => "Instruct Agent (Enter to send, @file, /harness)...",
-                                AgentMode::Harness => "Describe feature for Bille's Agent Harness (or pick Resume Spec)...",
-                            }),
+                            .hint_text(hint),
                     );
                     composer_focused = te.has_focus();
                     ui.ctx().data_mut(|d| d.insert_temp(composer_id, composer_focused));
@@ -588,6 +674,23 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                                 {
                                     actions.stop_agent = true;
                                 }
+                                let can_queue = !state.prompt.trim().is_empty();
+                                let q_btn = egui::Button::new(
+                                    RichText::new("+ Queue")
+                                        .color(if can_queue { p.on_secondary_container } else { p.on_surface_variant })
+                                        .strong()
+                                        .size(11.0),
+                                )
+                                .fill(if can_queue { p.secondary_container } else { p.surface_high })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(crate::theme::ForgeDesignTokens::RADIUS_MD));
+                                if ui
+                                    .add_enabled(can_queue, q_btn)
+                                    .on_hover_text("Queue follow-up prompt to run automatically when this turn finishes")
+                                    .clicked()
+                                {
+                                    actions.queue_prompt = Some(std::mem::take(state.prompt));
+                                }
                             } else {
                                 let btn_lbl = match mode {
                                     AgentMode::Ask => "Send",
@@ -610,12 +713,16 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                     });
                 });
 
-            if composer_focused && enter_send && !state.busy {
+            if composer_focused && enter_send {
                 // Trim trailing newline added by Enter key press
                 while state.prompt.ends_with('\n') || state.prompt.ends_with('\r') {
                     state.prompt.pop();
                 }
-                if !handle_instant_slash_command(state.prompt, state.store.active_mut(), &mut actions) {
+                if state.busy {
+                    if !state.prompt.trim().is_empty() {
+                        actions.queue_prompt = Some(std::mem::take(state.prompt));
+                    }
+                } else if !handle_instant_slash_command(state.prompt, state.store.active_mut(), &mut actions) {
                     actions.dispatch = true;
                 }
             }
@@ -1258,6 +1365,20 @@ fn handle_instant_slash_command(
     false
 }
 
+pub fn queued_prompt_preview(prompt: &str, max_chars: usize) -> String {
+    let single_line: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = single_line.chars().count();
+    if count <= max_chars {
+        single_line
+    } else {
+        let truncated: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{truncated}…")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1325,5 +1446,12 @@ mod tests {
             extract_mentioned_workspace_files("Check src/other.rs:12 and README.md.", &known, 6)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn queued_prompt_preview_normalizes_whitespace_and_truncates() {
+        assert_eq!(queued_prompt_preview("  run\n\tcargo   test  ", 40), "run cargo test");
+        assert_eq!(queued_prompt_preview("abcdefghij", 5), "abcd…");
+        assert_eq!(queued_prompt_preview("abc", 0), "");
     }
 }

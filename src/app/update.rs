@@ -1296,11 +1296,38 @@ impl eframe::App for SfAgentIdeApp {
                 self.agent_diff_review_idx = 0;
             }
             if ai_actions.stop_agent {
+                self.pending_queued_dispatch_session = None;
                 if let Some(h) = &self.active_agent_handle {
                     h.cancel();
                 }
                 self.busy_task = None;
                 self.toast(ToastKind::Info, "Agent Chat", "Stopped active agent turn");
+            }
+            if let Some(q) = ai_actions.queue_prompt {
+                self.agent_sessions.active_mut().enqueue_prompt(q);
+            }
+            if let Some(idx) = ai_actions.remove_queued_idx {
+                self.agent_sessions.active_mut().remove_queued_prompt(idx);
+            }
+            if let Some(idx) = ai_actions.edit_queued_idx
+                && let Some(q) = self.agent_sessions.active_mut().remove_queued_prompt(idx)
+            {
+                self.agent_prompt = q;
+            }
+            if let Some(idx) = ai_actions.promote_queued_idx {
+                self.agent_sessions.active_mut().promote_queued_prompt(idx);
+            }
+            if ai_actions.clear_queued {
+                self.agent_sessions.active_mut().clear_queued_prompts();
+            }
+            if ai_actions.run_next_queued
+                && self.busy_task.is_none()
+                && let Some(next_prompt) = self.agent_sessions.active_mut().dequeue_next_prompt()
+            {
+                let saved_draft = std::mem::take(&mut self.agent_prompt);
+                self.agent_prompt = next_prompt;
+                self.dispatch_agent();
+                self.agent_prompt = saved_draft;
             }
             if ai_actions.toggle_pause {
                 self.ai_agent_paused = !self.ai_agent_paused;

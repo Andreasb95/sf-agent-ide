@@ -1,6 +1,6 @@
 use crate::harness_bridge::AgentStepTelemetry;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -122,6 +122,8 @@ pub struct AgentSession {
     pub timeline_entries: Vec<AgentTimelineEntry>,
     #[serde(skip)]
     pub streaming_buffer: String,
+    #[serde(skip)]
+    pub queued_prompts: VecDeque<String>,
 }
 
 impl AgentSession {
@@ -151,7 +153,37 @@ impl AgentSession {
             harness_models: HashMap::new(),
             timeline_entries: Vec::new(),
             streaming_buffer: String::new(),
+            queued_prompts: VecDeque::new(),
         }
+    }
+
+    pub fn enqueue_prompt(&mut self, prompt: impl Into<String>) -> bool {
+        let trimmed = prompt.into().trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.queued_prompts.push_back(trimmed);
+        true
+    }
+
+    pub fn dequeue_next_prompt(&mut self) -> Option<String> {
+        self.queued_prompts.pop_front()
+    }
+
+    pub fn promote_queued_prompt(&mut self, idx: usize) -> bool {
+        if idx == 0 || idx >= self.queued_prompts.len() {
+            return false;
+        }
+        self.queued_prompts.swap(idx - 1, idx);
+        true
+    }
+
+    pub fn remove_queued_prompt(&mut self, idx: usize) -> Option<String> {
+        self.queued_prompts.remove(idx)
+    }
+
+    pub fn clear_queued_prompts(&mut self) {
+        self.queued_prompts.clear();
     }
 
     pub fn push_timeline_entry(&mut self, entry: AgentTimelineEntry) {
@@ -305,5 +337,40 @@ mod tests {
         assert_eq!(store2.active().title, "Build Lead Trigger");
         store2.delete_active_session();
         assert_eq!(store2.sessions.len(), 1);
+    }
+
+    #[test]
+    fn queued_prompts_fifo_promote_remove_and_serde_skip() {
+        let mut sess = AgentSession::new("thread-1", AgentMode::Agent);
+        assert!(!sess.enqueue_prompt("   \n\t  "));
+        assert!(sess.enqueue_prompt("  First follow-up  "));
+        assert!(sess.enqueue_prompt("Second follow-up"));
+        assert!(sess.enqueue_prompt("Third follow-up"));
+        assert_eq!(sess.queued_prompts.len(), 3);
+
+        // Promote index 2 -> index 1; index 0 and out-of-bounds are no-ops.
+        assert!(!sess.promote_queued_prompt(0));
+        assert!(!sess.promote_queued_prompt(5));
+        assert!(sess.promote_queued_prompt(2));
+        assert_eq!(sess.queued_prompts[1], "Third follow-up");
+        assert_eq!(sess.queued_prompts[2], "Second follow-up");
+
+        // Remove middle item
+        assert_eq!(sess.remove_queued_prompt(1).as_deref(), Some("Third follow-up"));
+        assert_eq!(sess.remove_queued_prompt(9), None);
+
+        // Dequeue FIFO
+        assert_eq!(sess.dequeue_next_prompt().as_deref(), Some("First follow-up"));
+        assert_eq!(sess.dequeue_next_prompt().as_deref(), Some("Second follow-up"));
+        assert_eq!(sess.dequeue_next_prompt(), None);
+
+        // Serde skip ensures queued prompts do not persist across restarts
+        assert!(sess.enqueue_prompt("Transient prompt"));
+        let json = serde_json::to_string(&sess).unwrap();
+        let restored: AgentSession = serde_json::from_str(&json).unwrap();
+        assert!(restored.queued_prompts.is_empty());
+
+        sess.clear_queued_prompts();
+        assert!(sess.queued_prompts.is_empty());
     }
 }
