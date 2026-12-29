@@ -1112,7 +1112,7 @@ impl SfAgentIdeApp {
         let mut goto_line_target: Option<usize> = None;
         let mut triggered_action: Option<String> = None;
 
-        let raw_q = self.cmd_query.trim().to_string();
+        let raw_q = self.cmd_query.trim();
         let mode_commands = raw_q.starts_with('>');
         let mode_symbols = raw_q.starts_with('@');
         let mode_line = raw_q.starts_with(':');
@@ -1215,7 +1215,7 @@ impl SfAgentIdeApp {
                     })
                     .collect()
             };
-        filtered_cmds.sort_by_key(|(score, label, _, _, _)| (*score, label.clone()));
+        filtered_cmds.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let active_symbols: Vec<CodeSymbol> = if mode_symbols {
             self.open_buffers
@@ -1243,29 +1243,7 @@ impl SfAgentIdeApp {
         let filtered_files: Vec<WorkspaceFile> = if mode_commands || mode_symbols || mode_line || mode_agent {
             Vec::new()
         } else {
-            let recent = &self.persisted_state.recent_files;
-            let mut list: Vec<(i32, usize, WorkspaceFile)> = self
-                .files
-                .iter()
-                .filter_map(|f| {
-                    let fscore = if inner_q.is_empty() {
-                        0
-                    } else {
-                        fuzzy_match_score(&inner_q, &f.rel_path)?
-                    };
-                    let sf_boost = if inner_q.contains("sf")
-                        && matches!(f.kind, SfFileKind::ApexClass | SfFileKind::FlowMetadata)
-                    {
-                        -10
-                    } else {
-                        0
-                    };
-                    let rec_idx = recent.iter().position(|r| r == &f.rel_path).unwrap_or(usize::MAX);
-                    Some((fscore + sf_boost, rec_idx, f.clone()))
-                })
-                .collect();
-            list.sort_by_key(|(sc, rec, f)| (*sc, *rec, f.rel_path.clone()));
-            list.into_iter().take(35).map(|(_, _, f)| f).collect()
+            filter_command_palette_files(&self.files, &inner_q, &self.persisted_state.recent_files)
         };
 
         let parsed_line: Option<usize> = if mode_line {
@@ -1870,43 +1848,129 @@ impl SfAgentIdeApp {
 
 }
 
+/// Filters and ranks workspace files for the Command Palette without cloning
+/// non-selected entries or allocating during sort comparisons.
+pub(super) fn filter_command_palette_files(
+    files: &[WorkspaceFile],
+    inner_q: &str,
+    recent: &[String],
+) -> Vec<WorkspaceFile> {
+    const MAX_FILES: usize = 35;
+    let sf_query = inner_q.contains("sf");
+    let mut list: Vec<(i32, usize, &WorkspaceFile)> = files
+        .iter()
+        .filter_map(|f| {
+            let fscore = if inner_q.is_empty() {
+                0
+            } else {
+                fuzzy_match_score(inner_q, &f.rel_path)?
+            };
+            let sf_boost = if sf_query && matches!(f.kind, SfFileKind::ApexClass | SfFileKind::FlowMetadata) {
+                -10
+            } else {
+                0
+            };
+            let rec_idx = recent.iter().position(|r| r == &f.rel_path).unwrap_or(usize::MAX);
+            Some((fscore + sf_boost, rec_idx, f))
+        })
+        .collect();
+
+    let cmp_entries = |a: &(i32, usize, &WorkspaceFile), b: &(i32, usize, &WorkspaceFile)| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.rel_path.as_str().cmp(b.2.rel_path.as_str()))
+    };
+
+    if list.len() > MAX_FILES {
+        list.select_nth_unstable_by(MAX_FILES - 1, cmp_entries);
+        list.truncate(MAX_FILES);
+    }
+    list.sort_by(cmp_entries);
+    list.into_iter().map(|(_, _, f)| f.clone()).collect()
+}
+
 /// Fuzzy subsequence matcher returning lower scores for better matches.
 pub(super) fn fuzzy_match_score(query: &str, target: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
-    let q_chars: Vec<char> = query.to_lowercase().chars().collect();
-    let t_chars: Vec<char> = target.chars().collect();
-    let t_lower: Vec<char> = target.to_lowercase().chars().collect();
+    if query.is_ascii() && target.is_ascii() {
+        let q = query.as_bytes();
+        let t = target.as_bytes();
+        if q.len() > t.len() {
+            return None;
+        }
+        let mut qi = 0usize;
+        let mut score: i32 = 0;
+        let mut prev_match_idx: Option<usize> = None;
 
+        for (ti, &tb) in t.iter().enumerate() {
+            if tb.eq_ignore_ascii_case(&q[qi]) {
+                if let Some(prev) = prev_match_idx {
+                    if ti == prev + 1 {
+                        score -= 8; // consecutive bonus
+                    } else {
+                        score += (ti - prev) as i32; // gap penalty
+                    }
+                } else {
+                    score += ti as i32; // earlier first match is better
+                }
+                if ti == 0
+                    || matches!(t[ti - 1], b'/' | b'\\' | b':' | b'_' | b'-' | b' ' | b'.')
+                    || (tb.is_ascii_uppercase() && !t[ti - 1].is_ascii_uppercase())
+                {
+                    score -= 10; // word boundary / CamelCase bonus
+                }
+                prev_match_idx = Some(ti);
+                qi += 1;
+                if qi == q.len() {
+                    return Some(score + (t.len() as i32 / 4));
+                }
+            }
+        }
+        return None;
+    }
+
+    let q_chars: Vec<char> = query.to_lowercase().chars().collect();
     let mut qi = 0usize;
     let mut score: i32 = 0;
     let mut prev_match_idx: Option<usize> = None;
+    let mut prev_raw_char: Option<char> = None;
+    let mut t_lower_len = 0usize;
 
-    for (ti, &tc) in t_lower.iter().enumerate() {
-        if qi < q_chars.len() && tc == q_chars[qi] {
-            if let Some(prev) = prev_match_idx {
-                if ti == prev + 1 {
-                    score -= 8; // consecutive bonus
+    for raw_ch in target.chars() {
+        for tc in raw_ch.to_lowercase() {
+            let ti = t_lower_len;
+            t_lower_len += 1;
+            if qi < q_chars.len() && tc == q_chars[qi] {
+                if let Some(prev) = prev_match_idx {
+                    if ti == prev + 1 {
+                        score -= 8; // consecutive bonus
+                    } else {
+                        score += (ti - prev) as i32; // gap penalty
+                    }
                 } else {
-                    score += (ti - prev) as i32; // gap penalty
+                    score += ti as i32; // earlier first match is better
                 }
-            } else {
-                score += ti as i32; // earlier first match is better
+                let is_boundary = match prev_raw_char {
+                    None => true,
+                    Some(prev_ch) => {
+                        matches!(prev_ch, '/' | '\\' | ':' | '_' | '-' | ' ' | '.')
+                            || (raw_ch.is_uppercase() && !prev_ch.is_uppercase())
+                    }
+                };
+                if is_boundary {
+                    score -= 10; // word boundary / CamelCase bonus
+                }
+                prev_match_idx = Some(ti);
+                qi += 1;
             }
-            if ti == 0
-                || matches!(t_chars[ti - 1], '/' | '\\' | ':' | '_' | '-' | ' ' | '.')
-                || (t_chars[ti].is_uppercase() && !t_chars[ti - 1].is_uppercase())
-            {
-                score -= 10; // word boundary / CamelCase bonus
-            }
-            prev_match_idx = Some(ti);
-            qi += 1;
         }
+        prev_raw_char = Some(raw_ch);
     }
 
     if qi == q_chars.len() {
-        Some(score + (t_lower.len() as i32 / 4))
+        Some(score + (t_lower_len as i32 / 4))
     } else {
         None
     }
@@ -1914,7 +1978,9 @@ pub(super) fn fuzzy_match_score(query: &str, target: &str) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::fuzzy_match_score;
+    use super::{filter_command_palette_files, fuzzy_match_score};
+    use crate::workspace::{SfFileKind, WorkspaceFile};
+    use std::path::PathBuf;
 
     #[test]
     fn fuzzy_matcher_ranks_boundaries_higher_than_scattered() {
@@ -1922,5 +1988,39 @@ mod tests {
         let initials = fuzzy_match_score("etsp", "Editor: Toggle Split Pane").unwrap();
         assert!(exact < initials);
         assert!(fuzzy_match_score("xyz", "Editor: Toggle Split Pane").is_none());
+    }
+
+    #[test]
+    fn fuzzy_matcher_handles_empty_length_short_circuit_and_unicode() {
+        assert_eq!(fuzzy_match_score("", "anything"), Some(0));
+        assert!(fuzzy_match_score("longer_than_target", "short").is_none());
+        assert_eq!(
+            fuzzy_match_score("SPLIT", "Editor: Toggle Split Pane"),
+            fuzzy_match_score("split", "Editor: Toggle Split Pane")
+        );
+        assert!(fuzzy_match_score("æøå", "src/ÆØÅHelper.cls").is_some());
+        assert!(fuzzy_match_score("æøz", "src/ÆØÅHelper.cls").is_none());
+    }
+
+    #[test]
+    fn filter_command_palette_files_caps_at_35_and_prefers_recent_and_sf_boost() {
+        let files: Vec<WorkspaceFile> = (0..50)
+            .map(|i| WorkspaceFile {
+                rel_path: format!("force-app/main/default/classes/Item{i:02}.cls"),
+                abs_path: PathBuf::from(format!("Item{i:02}.cls")),
+                name: format!("Item{i:02}.cls"),
+                kind: SfFileKind::ApexClass,
+            })
+            .collect();
+        let recent = vec!["force-app/main/default/classes/Item42.cls".to_string()];
+
+        let top = filter_command_palette_files(&files, "", &recent);
+        assert_eq!(top.len(), 35);
+        assert_eq!(top[0].rel_path, "force-app/main/default/classes/Item42.cls");
+        assert_eq!(top[1].rel_path, "force-app/main/default/classes/Item00.cls");
+
+        let matched = filter_command_palette_files(&files, "item4", &recent);
+        assert_eq!(matched[0].rel_path, "force-app/main/default/classes/Item42.cls");
+        assert!(matched[..10].iter().all(|f| f.rel_path.contains("Item4")));
     }
 }
