@@ -101,12 +101,21 @@ impl ChatRoleFilter {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChatSearchEval {
+    key: u64,
+    matched_msgs: usize,
+    total_hits: usize,
+    per_message_hits: Arc<[Option<usize>]>,
+}
+
 #[derive(Clone, Default)]
 struct ChatSearchState {
     open: bool,
     query: String,
     role_filter: ChatRoleFilter,
     focus_requested: bool,
+    cached_eval: Option<Arc<ChatSearchEval>>,
 }
 
 impl ChatSearchState {
@@ -117,6 +126,25 @@ impl ChatSearchState {
     fn reset_filter(&mut self) {
         self.query.clear();
         self.role_filter = ChatRoleFilter::All;
+        self.cached_eval = None;
+    }
+
+    fn evaluate_messages(&mut self, messages: &[(String, String)]) -> Arc<ChatSearchEval> {
+        let key = chat_search_cache_key(messages, &self.query, self.role_filter);
+        if let Some(cached) = &self.cached_eval
+            && cached.key == key
+            && cached.per_message_hits.len() == messages.len()
+        {
+            return cached.clone();
+        }
+        let eval = Arc::new(build_chat_search_eval(
+            key,
+            messages,
+            &self.query,
+            self.role_filter,
+        ));
+        self.cached_eval = Some(eval.clone());
+        eval
     }
 }
 
@@ -1105,20 +1133,23 @@ fn render_session_body(
         None
     };
     let filter_active = search_state.is_filter_active();
+    let search_eval = if filter_active {
+        Some(search_state.evaluate_messages(&session.messages))
+    } else {
+        None
+    };
     let msg_count = session.messages.len();
     let mut shown_count = 0usize;
     for (idx, (role, text)) in session.messages.iter().enumerate() {
-        if filter_active
-            && !message_matches_chat_filter(role, text, &search_state.query, search_state.role_filter)
-        {
-            continue;
-        }
-        shown_count += 1;
-        let query_hits = if filter_active {
-            count_case_insensitive_hits(text, &search_state.query)
+        let query_hits = if let Some(eval) = &search_eval {
+            match eval.per_message_hits.get(idx).copied().flatten() {
+                Some(hits) => hits,
+                None => continue,
+            }
         } else {
             0
         };
+        shown_count += 1;
         let is_user = role == "User";
         let frame_stroke = if query_hits > 0 {
             Stroke::new(1.0_f32, p.accent_cyan.gamma_multiply(0.55))
@@ -1849,8 +1880,54 @@ mod tests {
     fn chat_search_counts_case_insensitive_hits_without_overlap() {
         assert_eq!(count_case_insensitive_hits("Apex class apex APEX", "apex"), 3);
         assert_eq!(count_case_insensitive_hits("aaaa", "aa"), 2);
+        assert_eq!(count_case_insensitive_hits("short", "longer_needle"), 0);
         assert_eq!(count_case_insensitive_hits("Hello world", "   "), 0);
         assert_eq!(count_case_insensitive_hits("Hello world", "missing"), 0);
+        assert_eq!(count_case_insensitive_hits("Über über ÜBER", "über"), 3);
+    }
+
+    #[test]
+    fn chat_search_eval_cache_hits_and_invalidates_on_query_role_or_messages_change() {
+        let mut messages = vec![
+            ("User".to_string(), "Inspect AccountService.cls".to_string()),
+            (
+                "Agent".to_string(),
+                "```apex\npublic class AccountService {}\n```".to_string(),
+            ),
+            ("Agent".to_string(), "Done.".to_string()),
+        ];
+        let mut state = ChatSearchState {
+            open: true,
+            query: "accountservice".to_string(),
+            role_filter: ChatRoleFilter::All,
+            ..Default::default()
+        };
+
+        let first = state.evaluate_messages(&messages);
+        assert_eq!(first.matched_msgs, 2);
+        assert_eq!(first.total_hits, 2);
+        assert_eq!(first.per_message_hits.as_ref(), &[Some(1), Some(1), None]);
+
+        let second = state.evaluate_messages(&messages);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        state.role_filter = ChatRoleFilter::Code;
+        let role_changed = state.evaluate_messages(&messages);
+        assert!(!Arc::ptr_eq(&first, &role_changed));
+        assert_eq!(role_changed.matched_msgs, 1);
+        assert_eq!(role_changed.total_hits, 1);
+        assert_eq!(role_changed.per_message_hits.as_ref(), &[None, Some(1), None]);
+
+        state.query = "done".to_string();
+        state.role_filter = ChatRoleFilter::All;
+        let query_changed = state.evaluate_messages(&messages);
+        assert_eq!(query_changed.matched_msgs, 1);
+        assert_eq!(query_changed.per_message_hits.as_ref(), &[None, None, Some(1)]);
+
+        messages.push(("User".to_string(), "Done again".to_string()));
+        let msgs_changed = state.evaluate_messages(&messages);
+        assert_eq!(msgs_changed.matched_msgs, 2);
+        assert_eq!(msgs_changed.total_hits, 2);
     }
 
     #[test]
@@ -1903,17 +1980,37 @@ fn count_case_insensitive_hits(haystack: &str, needle: &str) -> usize {
     if trimmed.is_empty() || haystack.is_empty() {
         return 0;
     }
+    if haystack.is_ascii() && trimmed.is_ascii() {
+        let hay = haystack.as_bytes();
+        let pat = trimmed.as_bytes();
+        let plen = pat.len();
+        if hay.len() < plen {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut i = 0usize;
+        let end = hay.len() - plen;
+        while i <= end {
+            if hay[i..i + plen].eq_ignore_ascii_case(pat) {
+                count += 1;
+                i += plen;
+            } else {
+                i += 1;
+            }
+        }
+        return count;
+    }
     let hay_lower = haystack.to_lowercase();
     let needle_lower = trimmed.to_lowercase();
     hay_lower.match_indices(&needle_lower).count()
 }
 
-fn message_matches_chat_filter(
+fn evaluate_chat_message_filter(
     role: &str,
     text: &str,
     query: &str,
     role_filter: ChatRoleFilter,
-) -> bool {
+) -> Option<usize> {
     let role_ok = match role_filter {
         ChatRoleFilter::All => true,
         ChatRoleFilter::User => role == "User",
@@ -1921,16 +2018,82 @@ fn message_matches_chat_filter(
         ChatRoleFilter::Code => message_has_code_block(text),
     };
     if !role_ok {
-        return false;
+        return None;
     }
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return true;
+        return Some(0);
     }
-    count_case_insensitive_hits(text, trimmed) > 0
-        || count_case_insensitive_hits(role, trimmed) > 0
+    let text_hits = count_case_insensitive_hits(text, trimmed);
+    if text_hits > 0 || count_case_insensitive_hits(role, trimmed) > 0 {
+        Some(text_hits)
+    } else {
+        None
+    }
 }
 
+#[cfg(test)]
+fn message_matches_chat_filter(
+    role: &str,
+    text: &str,
+    query: &str,
+    role_filter: ChatRoleFilter,
+) -> bool {
+    evaluate_chat_message_filter(role, text, query, role_filter).is_some()
+}
+
+fn chat_search_cache_key(
+    messages: &[(String, String)],
+    query: &str,
+    role_filter: ChatRoleFilter,
+) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    let role_tag: u8 = match role_filter {
+        ChatRoleFilter::All => 0,
+        ChatRoleFilter::User => 1,
+        ChatRoleFilter::Agent => 2,
+        ChatRoleFilter::Code => 3,
+    };
+    hash = fnv1a_bytes(hash, &[role_tag]);
+    let trimmed = query.trim();
+    hash = fnv1a_bytes(hash, &trimmed.len().to_le_bytes());
+    hash = fnv1a_bytes(hash, trimmed.as_bytes());
+    hash = fnv1a_bytes(hash, &messages.len().to_le_bytes());
+    for (role, text) in messages {
+        hash = fnv1a_bytes(hash, &role.len().to_le_bytes());
+        hash = fnv1a_bytes(hash, role.as_bytes());
+        hash = fnv1a_bytes(hash, &text.len().to_le_bytes());
+        hash = fnv1a_bytes(hash, text.as_bytes());
+    }
+    hash
+}
+
+fn build_chat_search_eval(
+    key: u64,
+    messages: &[(String, String)],
+    query: &str,
+    role_filter: ChatRoleFilter,
+) -> ChatSearchEval {
+    let mut matched_msgs = 0usize;
+    let mut total_hits = 0usize;
+    let mut per_message_hits = Vec::with_capacity(messages.len());
+    for (role, text) in messages {
+        let res = evaluate_chat_message_filter(role, text, query, role_filter);
+        if let Some(hits) = res {
+            matched_msgs += 1;
+            total_hits += hits;
+        }
+        per_message_hits.push(res);
+    }
+    ChatSearchEval {
+        key,
+        matched_msgs,
+        total_hits,
+        per_message_hits: Arc::from(per_message_hits),
+    }
+}
+
+#[cfg(test)]
 fn summarize_chat_filter(
     messages: &[(String, String)],
     query: &str,
@@ -1939,9 +2102,9 @@ fn summarize_chat_filter(
     let mut matched_msgs = 0usize;
     let mut total_hits = 0usize;
     for (role, text) in messages {
-        if message_matches_chat_filter(role, text, query, role_filter) {
+        if let Some(hits) = evaluate_chat_message_filter(role, text, query, role_filter) {
             matched_msgs += 1;
-            total_hits += count_case_insensitive_hits(text, query);
+            total_hits += hits;
         }
     }
     (matched_msgs, total_hits)
@@ -2012,8 +2175,9 @@ fn render_chat_search_bar(
                 }
 
                 if search_state.is_filter_active() {
-                    let (matched, hits) =
-                        summarize_chat_filter(messages, &search_state.query, search_state.role_filter);
+                    let eval = search_state.evaluate_messages(messages);
+                    let matched = eval.matched_msgs;
+                    let hits = eval.total_hits;
                     let total = messages.len();
                     let summary = if hits > 0 {
                         format!("{matched}/{total} · {hits} hits")
