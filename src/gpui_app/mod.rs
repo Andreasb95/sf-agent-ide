@@ -42,6 +42,9 @@ use crate::harness_bridge::{
 use crate::sf_devtools::{SfCliDeployOptions, SfOrgEntry, is_production_org};
 use crate::workspace::{GitSummary, SfFileKind, WorkspaceFile, load_git_summary, scan_workspace_files};
 
+use crate::addons::{
+    ADDON_JIRA_CLI, AddonsPanel, JiraStoriesPanel, SETTING_FACTORY_BRIDGE,
+};
 use devtools_panels::{GitCockpitPanel, SfDevToolsPanel, SourceControlPanel};
 use theme::{apply_billes_dark_theme, danger_col, success_col, warning_col};
 use workspace_panels::{
@@ -49,10 +52,19 @@ use workspace_panels::{
 };
 
 pub fn run(workspace_root: PathBuf) {
-    run_with_options(workspace_root, false);
+    run_with_startup_options(workspace_root, false, false, false);
 }
 
 pub fn run_with_options(workspace_root: PathBuf, demo_factory: bool) {
+    run_with_startup_options(workspace_root, demo_factory, false, false);
+}
+
+pub fn run_with_startup_options(
+    workspace_root: PathBuf,
+    demo_factory: bool,
+    open_addons: bool,
+    open_jira: bool,
+) {
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
         gpui_kit::init(cx);
@@ -74,7 +86,7 @@ pub fn run_with_options(workspace_root: PathBuf, demo_factory: bool) {
         };
 
         gpui_kit::open_window(window_options, cx, move |window, cx| {
-            cx.new(|cx| BilleWorkspace::new(workspace_root, demo_factory, window, cx))
+            cx.new(|cx| BilleWorkspace::new(workspace_root, demo_factory, open_addons, open_jira, window, cx))
         })
         .detach_and_log_err(cx);
     });
@@ -116,6 +128,8 @@ pub struct BilleWorkspace {
     sf_devtools: Entity<SfDevToolsPanel>,
     #[allow(dead_code)]
     git_cockpit: Entity<GitCockpitPanel>,
+    addons_panel: Entity<AddonsPanel>,
+    jira_stories_panel: Entity<JiraStoriesPanel>,
     open_editors: HashMap<PathBuf, Entity<EditorPanel>>,
     active_editor_path: Option<PathBuf>,
     logo: std::sync::Arc<gpui_kit::Image>,
@@ -126,6 +140,8 @@ impl BilleWorkspace {
     pub fn new(
         workspace_root: PathBuf,
         demo_factory: bool,
+        open_addons: bool,
+        open_jira: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -198,7 +214,7 @@ impl BilleWorkspace {
             AgentChatPanel::new(
                 workspace_root.clone(),
                 selected_org.clone(),
-                llm_config,
+                llm_config.clone(),
                 tx.clone(),
                 window,
                 cx,
@@ -272,6 +288,89 @@ impl BilleWorkspace {
         });
         let git_cockpit = cx.new(|cx| GitCockpitPanel::new(workspace_root.clone(), tx.clone(), window, cx));
 
+        let weak_addons_toggle = cx.weak_entity();
+        let weak_addons_open_jira = cx.weak_entity();
+        let addons_panel = cx.new(|cx| {
+            AddonsPanel::new(
+                workspace_root.clone(),
+                persisted.enabled_addons.clone(),
+                move |id, enabled, _window, cx| {
+                    let id = id.to_string();
+                    let _ = weak_addons_toggle.update(cx, |ws, cx| {
+                        ws.persisted.enabled_addons.insert(id.clone(), enabled);
+                        if id == SETTING_FACTORY_BRIDGE {
+                            ws.jira_stories_panel.update(cx, |jp, cx| {
+                                jp.factory_bridge_enabled = enabled;
+                                cx.notify();
+                            });
+                        }
+                        save_ide_state(&ws.persisted);
+                        ws.status_note = format!(
+                            "Add-on '{}' {}",
+                            id,
+                            if enabled { "enabled" } else { "disabled" }
+                        );
+                        cx.notify();
+                    });
+                },
+                move |id, window, cx| {
+                    if id == ADDON_JIRA_CLI {
+                        let _ = weak_addons_open_jira.update(cx, |ws, cx| {
+                            let p = ws.jira_stories_panel.clone();
+                            ws.dock_area.update(cx, |area, cx| {
+                                area.add_panel_view(
+                                    panel_handle(p),
+                                    DockPlacement::Center,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    }
+                },
+                window,
+                cx,
+            )
+        });
+
+        let weak_jira_open_spec = cx.weak_entity();
+        let weak_jira_spec_run = cx.weak_entity();
+        let weak_jira_prefs = cx.weak_entity();
+        let factory_bridge_enabled = persisted
+            .enabled_addons
+            .get(SETTING_FACTORY_BRIDGE)
+            .copied()
+            .unwrap_or(false);
+        let jira_stories_panel = cx.new(|cx| {
+            JiraStoriesPanel::new(
+                workspace_root.clone(),
+                llm_config.clone(),
+                factory_bridge_enabled,
+                persisted.jira_project_key.clone(),
+                persisted.jira_jql_filter.clone(),
+                move |wf, window, cx| {
+                    let _ = weak_jira_open_spec.update(cx, |ws, cx| {
+                        ws.open_file(wf, window, cx);
+                    });
+                },
+                move |req, cx| {
+                    let _ = weak_jira_spec_run.update(cx, |ws, cx| {
+                        ws.start_spec_run(req, cx);
+                    });
+                },
+                move |proj, jql, cx| {
+                    let _ = weak_jira_prefs.update(cx, |ws, _| {
+                        ws.persisted.jira_project_key = proj;
+                        ws.persisted.jira_jql_filter = jql;
+                        save_ide_state(&ws.persisted);
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+
         let initial_file = files
             .iter()
             .find(|f| {
@@ -309,7 +408,11 @@ impl BilleWorkspace {
             .panel_view(panel_handle(factory_panel.clone()), cx)
             .panel_view(panel_handle(config_panel.clone()), cx)
             .panel_view(panel_handle(sf_devtools.clone()), cx)
-            .panel_view(panel_handle(git_cockpit.clone()), cx);
+            .panel_view(panel_handle(git_cockpit.clone()), cx)
+            .panel_view(panel_handle(addons_panel.clone()), cx);
+        if persisted.enabled_addons.get(ADDON_JIRA_CLI).copied().unwrap_or(false) {
+            center_tabs = center_tabs.panel_view(panel_handle(jira_stories_panel.clone()), cx);
+        }
 
         dock_area.update(cx, |area, cx| {
             area.set_center(center_tabs, window, cx);
@@ -351,6 +454,27 @@ impl BilleWorkspace {
         source_control.update(cx, |sc, _| {
             sc.git = initial_git.clone();
         });
+
+        if open_addons {
+            let p = addons_panel.clone();
+            let da = dock_area.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                da.update(cx, |area, cx| {
+                    area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                });
+            });
+        } else if open_jira {
+            jira_stories_panel.update(cx, |jp, cx| {
+                jp.load_demo_stories(window, cx);
+            });
+            let p = jira_stories_panel.clone();
+            let da = dock_area.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                da.update(cx, |area, cx| {
+                    area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                });
+            });
+        }
 
         if demo_factory {
             harness_store.update(cx, |s, cx| {
@@ -406,6 +530,8 @@ impl BilleWorkspace {
             event_stream,
             sf_devtools,
             git_cockpit,
+            addons_panel,
+            jira_stories_panel,
             open_editors,
             active_editor_path,
             logo: std::sync::Arc::new(gpui_kit::Image::from_bytes(
@@ -1655,6 +1781,45 @@ impl Render for BilleWorkspace {
                                                     area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
                                                 });
                                             })),
+                                    )
+                                    .child(
+                                        Button::new("ab-addons")
+                                            .ghost()
+                                            .icon(gpui_kit::assets::IconName::Blocks)
+                                            .tooltip("Add-ons & Capabilities")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let p = this.addons_panel.clone();
+                                                this.dock_area.update(cx, |area, cx| {
+                                                    area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                                                });
+                                            })),
+                                    )
+                                    .when(
+                                        self.persisted
+                                            .enabled_addons
+                                            .get(ADDON_JIRA_CLI)
+                                            .copied()
+                                            .unwrap_or(false),
+                                        |el| {
+                                            el.child(
+                                                Button::new("ab-jira")
+                                                    .ghost()
+                                                    .icon(gpui_kit::assets::IconName::Ticket)
+                                                    .tooltip("Jira User Stories")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        let p = this.jira_stories_panel.clone();
+                                                        this.dock_area.update(cx, |area, cx| {
+                                                            area.add_panel_view(
+                                                                panel_handle(p),
+                                                                DockPlacement::Center,
+                                                                None,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    })),
+                                            )
+                                        },
                                     ),
                             )
                             .child(

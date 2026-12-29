@@ -68,6 +68,12 @@ pub struct IdePersistedState {
     pub selected_org: Option<String>,
     #[serde(default)]
     pub sf_cli_options: Option<SfCliDeployOptions>,
+    #[serde(default)]
+    pub enabled_addons: HashMap<String, bool>,
+    #[serde(default)]
+    pub jira_project_key: Option<String>,
+    #[serde(default)]
+    pub jira_jql_filter: Option<String>,
 }
 
 

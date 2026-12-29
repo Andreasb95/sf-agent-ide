@@ -1,5 +1,6 @@
 extern crate gpui_kit as gpui;
 
+mod addons;
 mod agent;
 mod code_index;
 mod command_center;
@@ -68,6 +69,8 @@ fn main() {
     install_panic_hook();
     let args: Vec<String> = std::env::args().collect();
     let demo_factory = args.iter().any(|a| a == "--demo-factory");
+    let open_addons = args.iter().any(|a| a == "--open-addons");
+    let open_jira = args.iter().any(|a| a == "--open-jira");
     let workspace_root = args
         .iter()
         .skip(1)
@@ -86,5 +89,5 @@ fn main() {
             }
         });
 
-    gpui_app::run_with_options(workspace_root, demo_factory);
+    gpui_app::run_with_startup_options(workspace_root, demo_factory, open_addons, open_jira);
 }
