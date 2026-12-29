@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 
 mod agent;
 mod code_index;
+mod command_center;
 mod deploy_workflow;
 mod editor;
 mod env_doctor;

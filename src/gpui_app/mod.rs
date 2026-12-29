@@ -14,6 +14,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     dock::{DockArea, DockLayout, DockPlacement, DockSkin, panel_handle},
     h_flex,
+    input::{Input, InputState},
     label::Label,
     status_bar::StatusBar,
     v_flex,
@@ -21,6 +22,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::command_center::{
+    EventLevel, EventStreamPanel, HarnessCommand, HarnessEvent, HarnessStore, HumanGateStudioPanel,
+    QuarantineInspectorPanel, SelfHealingQueuePanel, SidecarConfig, SidecarManager,
+    SwarmCommandPanel, render_mission_control_hud,
+};
 use crate::agent::client::{AiProvider, LlmConfig};
 use crate::harness_bridge::{
     BridgeEvent, IdePersistedState, load_ide_state, save_ide_state,
@@ -85,6 +91,15 @@ pub struct BilleWorkspace {
     problems: Entity<ProblemsPanel>,
     test_suite: Entity<TestSuitePanel>,
     agent_chat: Entity<AgentChatPanel>,
+    harness_store: Entity<HarnessStore>,
+    sidecar: Option<SidecarManager>,
+    _sidecar_pump: Option<Task<()>>,
+    swarm_command: Entity<SwarmCommandPanel>,
+    human_gate: Entity<HumanGateStudioPanel>,
+    quarantine_inspector: Entity<QuarantineInspectorPanel>,
+    self_healing_queue: Entity<SelfHealingQueuePanel>,
+    #[allow(dead_code)]
+    event_stream: Entity<EventStreamPanel>,
     sf_devtools: Entity<SfDevToolsPanel>,
     #[allow(dead_code)]
     git_cockpit: Entity<GitCockpitPanel>,
@@ -171,6 +186,24 @@ impl BilleWorkspace {
                 cx,
             )
         });
+        let harness_store = cx.new(|_| HarnessStore::new(None));
+        cx.observe(&harness_store, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&harness_store, window, |this, _, ev: &HarnessEvent, window, cx| {
+            if matches!(ev, HarnessEvent::HumanGateRequired { .. }) {
+                let p = this.human_gate.clone();
+                this.dock_area.update(cx, |area, cx| {
+                    area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                });
+            }
+        })
+        .detach();
+        let swarm_command = cx.new(|cx| SwarmCommandPanel::new(harness_store.clone(), cx));
+        let human_gate = cx.new(|cx| HumanGateStudioPanel::new(harness_store.clone(), window, cx));
+        let quarantine_inspector =
+            cx.new(|cx| QuarantineInspectorPanel::new(harness_store.clone(), window, cx));
+        let self_healing_queue =
+            cx.new(|cx| SelfHealingQueuePanel::new(harness_store.clone(), cx));
+        let event_stream = cx.new(|cx| EventStreamPanel::new(harness_store.clone(), window, cx));
         let sf_devtools = cx.new(|cx| {
             SfDevToolsPanel::new(
                 workspace_root.clone(),
@@ -213,6 +246,8 @@ impl BilleWorkspace {
         }
 
         center_tabs = center_tabs
+            .panel_view(panel_handle(human_gate.clone()), cx)
+            .panel_view(panel_handle(quarantine_inspector.clone()), cx)
             .panel_view(panel_handle(sf_devtools.clone()), cx)
             .panel_view(panel_handle(git_cockpit.clone()), cx);
 
@@ -221,6 +256,7 @@ impl BilleWorkspace {
             area.set_dock(
                 DockPlacement::Left,
                 DockLayout::tabs()
+                    .panel_view(panel_handle(swarm_command.clone()), cx)
                     .panel_view(panel_handle(explorer.clone()), cx)
                     .panel_view(panel_handle(source_control.clone()), cx),
                 window,
@@ -231,6 +267,7 @@ impl BilleWorkspace {
             area.set_dock(
                 DockPlacement::Bottom,
                 DockLayout::tabs()
+                    .panel_view(panel_handle(event_stream.clone()), cx)
                     .panel_view(panel_handle(terminal.clone()), cx)
                     .panel_view(panel_handle(problems.clone()), cx)
                     .panel_view(panel_handle(test_suite.clone()), cx),
@@ -241,7 +278,9 @@ impl BilleWorkspace {
 
             area.set_dock(
                 DockPlacement::Right,
-                DockLayout::tabs().panel_view(panel_handle(agent_chat.clone()), cx),
+                DockLayout::tabs()
+                    .panel_view(panel_handle(agent_chat.clone()), cx)
+                    .panel_view(panel_handle(self_healing_queue.clone()), cx),
                 window,
                 cx,
             );
@@ -276,6 +315,14 @@ impl BilleWorkspace {
             problems,
             test_suite,
             agent_chat,
+            harness_store,
+            sidecar: None,
+            _sidecar_pump: None,
+            swarm_command,
+            human_gate,
+            quarantine_inspector,
+            self_healing_queue,
+            event_stream,
             sf_devtools,
             git_cockpit,
             open_editors,
@@ -554,6 +601,276 @@ impl BilleWorkspace {
         }
     }
 
+    fn restart_sidecar(&mut self, cx: &mut Context<Self>) {
+        self._sidecar_pump = None;
+        self.sidecar = None;
+
+        let config = SidecarConfig::discover(self.workspace_root.clone());
+        let mut async_cx = cx.to_async();
+        match SidecarManager::spawn(config, &mut async_cx) {
+            Ok(mgr) => {
+                let cmd_tx = mgr.command_sender();
+                self.harness_store.update(cx, |s, _| {
+                    s.set_command_sender(cmd_tx);
+                });
+                let pump = mgr.start_store_pump(self.harness_store.clone(), &mut async_cx);
+                self._sidecar_pump = Some(pump);
+                self.sidecar = Some(mgr);
+                self.status_note = "Sidecar RPC connected".to_string();
+            }
+            Err(err) => {
+                self.harness_store.update(cx, |s, cx| {
+                    s.apply_event(
+                        HarnessEvent::SidecarStatus {
+                            connected: false,
+                            message: err.clone(),
+                        },
+                        cx,
+                    );
+                });
+                self.status_note = format!("Sidecar error: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_spec_run(&mut self, feature_request: String, cx: &mut Context<Self>) {
+        let trimmed = feature_request.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.sidecar.is_none() {
+            self.restart_sidecar(cx);
+        }
+        let cmd = HarnessCommand::StartSpecRun {
+            feature_request: trimmed.clone(),
+            flow_mode: Some("SDD".to_string()),
+            workspace_root: Some(self.workspace_root.to_string_lossy().to_string()),
+        };
+        match self.harness_store.read(cx).send_command(cmd) {
+            Ok(()) => {
+                self.status_note = format!("Started Spec Run: {trimmed}");
+            }
+            Err(err) => {
+                self.harness_store.update(cx, |s, cx| {
+                    s.apply_event(
+                        HarnessEvent::LogEvent {
+                            level: EventLevel::Error,
+                            source: "command-center".to_string(),
+                            message: err.clone(),
+                            timestamp: String::new(),
+                        },
+                        cx,
+                    );
+                });
+                self.status_note = err;
+            }
+        }
+        cx.notify();
+    }
+
+    fn export_event_log(&mut self, cx: &mut Context<Self>) {
+        let dir = self.workspace_root.join(".harness");
+        let _ = std::fs::create_dir_all(&dir);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = dir.join(format!("event-log-{ts}.ndjson"));
+        let lines: Vec<String> = self
+            .harness_store
+            .read(cx)
+            .state
+            .event_log
+            .iter()
+            .filter_map(|rec| serde_json::to_string(&rec.event).ok())
+            .collect();
+        match std::fs::write(&path, lines.join("\n")) {
+            Ok(()) => {
+                self.status_note = format!("Exported event log to {}", path.display());
+            }
+            Err(err) => {
+                self.status_note = format!("Export failed: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        let spec_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Feature request for StartSpecRun (e.g. Add AccountService)...")
+        });
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let Some(ws) = weak.upgrade() else {
+                return dialog;
+            };
+            let ws_start = ws.clone();
+            let ws_restart = ws.clone();
+            let ws_export = ws.clone();
+            let ws_abort = ws.clone();
+            let ws_p1 = ws.clone();
+            let ws_p2 = ws.clone();
+            let ws_p3 = ws.clone();
+            let ws_p4 = ws.clone();
+            let spec_in = spec_input.clone();
+
+            let _ = window;
+            let state = &ws.read(cx).harness_store.read(cx).state;
+            let gate_badge = if state.active_gate.is_some() {
+                "Human Gate Studio (ACTIVE)"
+            } else {
+                "Human Gate Studio"
+            };
+            let q_count = state.unresolved_quarantine_count();
+            let q_badge = if q_count > 0 {
+                format!("Quarantine Inspector ({q_count} blocked)")
+            } else {
+                "Quarantine Inspector".to_string()
+            };
+
+            dialog
+                .title("Command Palette (Ctrl+K)")
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .py_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().flex_1().child(Input::new(&spec_input)))
+                                .child(
+                                    Button::new("cp-start-spec-run")
+                                        .small()
+                                        .primary()
+                                        .label("Start Spec Run")
+                                        .on_click(move |_, window, cx| {
+                                            let req = spec_in.read(cx).value().to_string();
+                                            ws_start.update(cx, |this, cx| {
+                                                this.start_spec_run(req, cx);
+                                            });
+                                            window.close_dialog(cx);
+                                        }),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    Label::new("Navigation & Operations")
+                                        .text_xs()
+                                        .font_semibold(),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("cp-jump-swarm")
+                                                .small()
+                                                .ghost()
+                                                .label("Swarm (Alt+1)")
+                                                .on_click(move |_, window, cx| {
+                                                    ws_p1.update(cx, |this, cx| {
+                                                        let p = this.swarm_command.clone();
+                                                        this.dock_area.update(cx, |area, cx| {
+                                                            area.add_panel_view(panel_handle(p), DockPlacement::Left, None, window, cx);
+                                                        });
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("cp-jump-gate")
+                                                .small()
+                                                .ghost()
+                                                .label(format!("{gate_badge} (Alt+2)"))
+                                                .on_click(move |_, window, cx| {
+                                                    ws_p2.update(cx, |this, cx| {
+                                                        let p = this.human_gate.clone();
+                                                        this.dock_area.update(cx, |area, cx| {
+                                                            area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                                                        });
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("cp-jump-quarantine")
+                                                .small()
+                                                .ghost()
+                                                .label(format!("{q_badge} (Alt+3)"))
+                                                .on_click(move |_, window, cx| {
+                                                    ws_p3.update(cx, |this, cx| {
+                                                        let p = this.quarantine_inspector.clone();
+                                                        this.dock_area.update(cx, |area, cx| {
+                                                            area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                                                        });
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("cp-jump-healing")
+                                                .small()
+                                                .ghost()
+                                                .label("Self-Healing (Alt+4)")
+                                                .on_click(move |_, window, cx| {
+                                                    ws_p4.update(cx, |this, cx| {
+                                                        let p = this.self_healing_queue.clone();
+                                                        this.dock_area.update(cx, |area, cx| {
+                                                            area.add_panel_view(panel_handle(p), DockPlacement::Right, None, window, cx);
+                                                        });
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("cp-restart-sidecar")
+                                                .small()
+                                                .label("Restart Sidecar (--mode=rpc)")
+                                                .on_click(move |_, window, cx| {
+                                                    ws_restart.update(cx, |this, cx| {
+                                                        this.restart_sidecar(cx);
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("cp-export-log")
+                                                .small()
+                                                .label("Export Event Log (NDJSON)")
+                                                .on_click(move |_, window, cx| {
+                                                    ws_export.update(cx, |this, cx| {
+                                                        this.export_event_log(cx);
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("cp-abort-all")
+                                                .small()
+                                                .danger()
+                                                .label("Abort All")
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = ws_abort
+                                                        .read(cx)
+                                                        .harness_store
+                                                        .read(cx)
+                                                        .send_command(HarnessCommand::AbortAll);
+                                                    window.close_dialog(cx);
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+        });
+    }
+
     fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -721,8 +1038,59 @@ impl Render for BilleWorkspace {
             .text_color(theme.foreground)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let mods = ev.keystroke.modifiers;
+                if mods.control && mods.shift && !mods.alt {
+                    match ev.keystroke.key.as_str() {
+                        "enter" => {
+                            let _ = this.human_gate.read(cx).approve_current_gate(cx);
+                            return;
+                        }
+                        "backspace" => {
+                            let _ = this
+                                .harness_store
+                                .read(cx)
+                                .send_command(HarnessCommand::AbortAll);
+                            return;
+                        }
+                        _ => {}
+                    }
+                } else if mods.alt && !mods.control && !mods.shift {
+                    match ev.keystroke.key.as_str() {
+                        "1" => {
+                            let p = this.swarm_command.clone();
+                            this.dock_area.update(cx, |area, cx| {
+                                area.add_panel_view(panel_handle(p), DockPlacement::Left, None, window, cx);
+                            });
+                            return;
+                        }
+                        "2" => {
+                            let p = this.human_gate.clone();
+                            this.dock_area.update(cx, |area, cx| {
+                                area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                            });
+                            return;
+                        }
+                        "3" => {
+                            let p = this.quarantine_inspector.clone();
+                            this.dock_area.update(cx, |area, cx| {
+                                area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                            });
+                            return;
+                        }
+                        "4" => {
+                            let p = this.self_healing_queue.clone();
+                            this.dock_area.update(cx, |area, cx| {
+                                area.add_panel_view(panel_handle(p), DockPlacement::Right, None, window, cx);
+                            });
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if mods.control && !mods.alt && !mods.shift {
                     match ev.keystroke.key.as_str() {
+                        "k" => {
+                            this.open_command_palette(window, cx);
+                        }
                         "s" => {
                             if let Some(path) = this.active_editor_path.clone() {
                                 if let Some(ed) = this.open_editors.get(&path).cloned() {
@@ -826,6 +1194,7 @@ impl Render for BilleWorkspace {
                         ),
                 ),
             )
+            .child(render_mission_control_hud(&self.harness_store, cx))
             .child(
                 h_flex()
                     .w_full()

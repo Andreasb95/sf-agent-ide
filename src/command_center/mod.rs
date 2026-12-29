@@ -1,0 +1,29 @@
+pub mod event_stream_panel;
+pub mod human_gate_panel;
+pub mod mission_control_hud;
+pub mod protocol;
+pub mod quarantine_panel;
+pub mod self_healing_panel;
+pub mod sidecar;
+pub mod store;
+pub mod swarm_command_panel;
+
+#[allow(unused_imports)]
+pub use event_stream_panel::EventStreamPanel;
+pub use human_gate_panel::HumanGateStudioPanel;
+pub use mission_control_hud::render_mission_control_hud;
+#[allow(unused_imports)]
+pub use protocol::{
+    AgentStatus, EventLevel, HarnessCommand, HarnessEvent, PipelineStage, QuarantineAction,
+    QuarantineResolution,
+};
+pub use quarantine_panel::QuarantineInspectorPanel;
+pub use self_healing_panel::SelfHealingQueuePanel;
+#[allow(unused_imports)]
+pub use sidecar::{SidecarConfig, SidecarManager};
+#[allow(unused_imports)]
+pub use store::{
+    AgentRow, HarnessStore, HarnessStoreState, PendingHumanGate, QuarantineItem, RecordedEvent,
+    SelfHealingItem, mock_harness_sequence,
+};
+pub use swarm_command_panel::SwarmCommandPanel;
