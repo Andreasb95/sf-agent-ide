@@ -37,7 +37,7 @@ use workspace_panels::{
 };
 
 pub fn run(workspace_root: PathBuf) {
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
         gpui_kit::init(cx);
         apply_billes_dark_theme(cx);
@@ -809,7 +809,139 @@ impl Render for BilleWorkspace {
                         ),
                 ),
             )
-            .child(div().flex_1().min_h_0().child(self.dock_area.clone()))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        v_flex()
+                            .w(px(44.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .py_2()
+                            .justify_between()
+                            .items_center()
+                            .bg(theme.title_bar)
+                            .border_r_1()
+                            .border_color(theme.border)
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("ab-explorer")
+                                            .ghost()
+                                            .icon(IconName::Folder)
+                                            .tooltip("Explorer")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let p = this.explorer.clone();
+                                                this.dock_area.update(cx, |area, cx| {
+                                                    area.add_panel_view(panel_handle(p), DockPlacement::Left, None, window, cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ab-git")
+                                            .ghost()
+                                            .icon(gpui_kit::assets::IconName::GitBranch)
+                                            .tooltip("Source Control")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let p = this.source_control.clone();
+                                                this.dock_area.update(cx, |area, cx| {
+                                                    area.add_panel_view(panel_handle(p), DockPlacement::Left, None, window, cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ab-sf")
+                                            .ghost()
+                                            .icon(IconName::Globe)
+                                            .tooltip("SF DevTools")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let p = this.sf_devtools.clone();
+                                                this.dock_area.update(cx, |area, cx| {
+                                                    area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ab-cockpit")
+                                            .ghost()
+                                            .icon(gpui_kit::assets::IconName::GitCommitHorizontal)
+                                            .tooltip("Git Cockpit")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let p = this.git_cockpit.clone();
+                                                this.dock_area.update(cx, |area, cx| {
+                                                    area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                                                });
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("ab-term")
+                                            .ghost()
+                                            .icon(gpui_kit::assets::IconName::SquareTerminal)
+                                            .tooltip("PTY Terminal")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let p = this.terminal.clone();
+                                                this.dock_area.update(cx, |area, cx| {
+                                                    area.add_panel_view(panel_handle(p), DockPlacement::Bottom, None, window, cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ab-problems")
+                                            .ghost()
+                                            .icon(gpui_kit::assets::IconName::TriangleAlert)
+                                            .tooltip("Problems")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let p = this.problems.clone();
+                                                this.dock_area.update(cx, |area, cx| {
+                                                    area.add_panel_view(panel_handle(p), DockPlacement::Bottom, None, window, cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ab-tests")
+                                            .ghost()
+                                            .icon(gpui_kit::assets::IconName::FlaskConical)
+                                            .tooltip("Test Suite")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let p = this.test_suite.clone();
+                                                this.dock_area.update(cx, |area, cx| {
+                                                    area.add_panel_view(panel_handle(p), DockPlacement::Bottom, None, window, cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ab-agent")
+                                            .ghost()
+                                            .icon(gpui_kit::assets::IconName::Sparkles)
+                                            .tooltip("Agent Chat")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let p = this.agent_chat.clone();
+                                                this.dock_area.update(cx, |area, cx| {
+                                                    area.add_panel_view(panel_handle(p), DockPlacement::Right, None, window, cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ab-settings")
+                                            .ghost()
+                                            .icon(IconName::Settings)
+                                            .tooltip("Settings")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_settings_dialog(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(div().flex_1().min_h_0().child(self.dock_area.clone())),
+            )
             .child(
                 StatusBar::new()
                     .left(
