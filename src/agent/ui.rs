@@ -7,7 +7,9 @@ use crate::theme::CobaltForgePalette;
 use crate::workspace::WorkspaceFile;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct AiPanelActions {
@@ -1018,10 +1020,12 @@ fn render_session_body(
     }
 
     // 5. Conversation Messages + Streaming Buffer
-    let known_rel_paths: HashSet<&str> = if files.is_empty() {
-        HashSet::new()
+    let has_any_messages =
+        !session.messages.is_empty() || !session.streaming_buffer.trim().is_empty();
+    let files_fingerprint = if has_any_messages && !files.is_empty() {
+        Some(workspace_files_fingerprint(files))
     } else {
-        files.iter().map(|f| f.rel_path.as_str()).collect()
+        None
     };
     let msg_count = session.messages.len();
     for (idx, (role, text)) in session.messages.iter().enumerate() {
@@ -1055,7 +1059,7 @@ fn render_session_body(
                 });
                 ui.add_space(2.0);
                 render_markdown_message(ui, p, divider, text, actions);
-                render_mentioned_file_chips(ui, p, text, &known_rel_paths, actions);
+                render_mentioned_file_chips(ui, p, text, files, files_fingerprint, actions);
             });
         ui.add_space(6.0);
     }
@@ -1070,7 +1074,14 @@ fn render_session_body(
                 ui.label(RichText::new("Agent Chat (streaming)").color(p.secondary).strong().size(10.5));
                 ui.add_space(2.0);
                 render_markdown_message(ui, p, divider, &session.streaming_buffer, actions);
-                render_mentioned_file_chips(ui, p, &session.streaming_buffer, &known_rel_paths, actions);
+                render_mentioned_file_chips(
+                    ui,
+                    p,
+                    &session.streaming_buffer,
+                    files,
+                    files_fingerprint,
+                    actions,
+                );
             });
         ui.add_space(6.0);
     }
@@ -1080,22 +1091,188 @@ fn render_session_body(
     }
 }
 
+const MENTION_CACHE_CAP: usize = 128;
+
+fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn workspace_files_fingerprint(files: &[WorkspaceFile]) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    hash = fnv1a_bytes(hash, &files.len().to_le_bytes());
+    for f in files {
+        hash = fnv1a_bytes(hash, &f.rel_path.len().to_le_bytes());
+        hash = fnv1a_bytes(hash, f.rel_path.as_bytes());
+    }
+    hash
+}
+
+fn text_fingerprint(text: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    hash = fnv1a_bytes(hash, &text.len().to_le_bytes());
+    fnv1a_bytes(hash, text.as_bytes())
+}
+
+struct KnownPathsCacheEntry {
+    fingerprint: u64,
+    len: usize,
+    paths: HashSet<Box<str>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MentionCacheKey {
+    text_hash: u64,
+    text_len: usize,
+    files_fingerprint: u64,
+    files_len: usize,
+    limit: usize,
+}
+
+struct MentionCacheEntry {
+    key: MentionCacheKey,
+    last_used: u64,
+    files: Arc<[Box<str>]>,
+}
+
+#[derive(Default)]
+struct AgentFileMentionCache {
+    known_paths: Option<KnownPathsCacheEntry>,
+    entries: Vec<MentionCacheEntry>,
+    clock: u64,
+    #[cfg(test)]
+    known_rebuilds: usize,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl AgentFileMentionCache {
+    fn get_or_extract(
+        &mut self,
+        text: &str,
+        files: &[WorkspaceFile],
+        files_fingerprint: u64,
+        limit: usize,
+    ) -> Arc<[Box<str>]> {
+        if files.is_empty() || text.is_empty() || limit == 0 {
+            return Arc::from([]);
+        }
+        let key = MentionCacheKey {
+            text_hash: text_fingerprint(text),
+            text_len: text.len(),
+            files_fingerprint,
+            files_len: files.len(),
+            limit,
+        };
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key) {
+            entry.last_used = stamp;
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return Arc::clone(&entry.files);
+        }
+
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+
+        let needs_rebuild = self
+            .known_paths
+            .as_ref()
+            .is_none_or(|k| k.fingerprint != files_fingerprint || k.len != files.len());
+        if needs_rebuild {
+            let paths: HashSet<Box<str>> = files
+                .iter()
+                .map(|f| f.rel_path.as_str().into())
+                .collect();
+            self.known_paths = Some(KnownPathsCacheEntry {
+                fingerprint: files_fingerprint,
+                len: files.len(),
+                paths,
+            });
+            #[cfg(test)]
+            {
+                self.known_rebuilds += 1;
+            }
+        }
+
+        let known_set = &self.known_paths.as_ref().expect("populated above").paths;
+        let extracted: Arc<[Box<str>]> =
+            extract_mentioned_with_lookup(text, limit, |s| known_set.get(s).map(|b| b.as_ref()))
+                .into_iter()
+                .map(Box::<str>::from)
+                .collect::<Vec<_>>()
+                .into();
+
+        if self.entries.len() >= MENTION_CACHE_CAP
+            && let Some((evict_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.swap_remove(evict_idx);
+        }
+        self.entries.push(MentionCacheEntry {
+            key,
+            last_used: stamp,
+            files: Arc::clone(&extracted),
+        });
+        extracted
+    }
+}
+
+thread_local! {
+    static FILE_MENTION_CACHE: RefCell<AgentFileMentionCache> =
+        RefCell::new(AgentFileMentionCache::default());
+}
+
+fn cached_mentioned_workspace_files(
+    text: &str,
+    files: &[WorkspaceFile],
+    files_fingerprint: Option<u64>,
+    limit: usize,
+) -> Arc<[Box<str>]> {
+    let Some(fp) = files_fingerprint else {
+        return Arc::from([]);
+    };
+    if files.is_empty() || text.is_empty() || limit == 0 {
+        return Arc::from([]);
+    }
+    FILE_MENTION_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_extract(text, files, fp, limit)
+    })
+}
+
 fn render_mentioned_file_chips(
     ui: &mut egui::Ui,
     p: CobaltForgePalette,
     text: &str,
-    known_rel_paths: &HashSet<&str>,
+    files: &[WorkspaceFile],
+    files_fingerprint: Option<u64>,
     actions: &mut AiPanelActions,
 ) {
-    let mentioned = extract_mentioned_workspace_files(text, known_rel_paths, 6);
+    let mentioned = cached_mentioned_workspace_files(text, files, files_fingerprint, 6);
     if mentioned.is_empty() {
         return;
     }
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Files:").color(p.on_surface_variant).size(9.5));
-        for rel in mentioned {
-            let display_name = rel.rsplit('/').next().unwrap_or(rel);
+        for rel in mentioned.iter() {
+            let rel_str = rel.as_ref();
+            let display_name = rel_str.rsplit('/').next().unwrap_or(rel_str);
             let btn = egui::Button::new(
                 RichText::new(format!("📄 {display_name}"))
                     .color(p.accent_cyan)
@@ -1106,16 +1283,21 @@ fn render_mentioned_file_chips(
             .corner_radius(CornerRadius::same(4));
             if ui
                 .add(btn)
-                .on_hover_text(format!("Open {rel} in editor"))
+                .on_hover_ui(|ui| {
+                    ui.label(format!("Open {rel_str} in editor"));
+                })
                 .clicked()
             {
-                actions.open_file_rel = Some(rel.to_string());
+                actions.open_file_rel = Some(rel_str.to_string());
             }
         }
     });
 }
 
-fn match_workspace_rel_path<'a>(token: &str, known_rel_paths: &HashSet<&'a str>) -> Option<&'a str> {
+fn match_workspace_rel_path_with<'a, F>(token: &str, mut lookup: F) -> Option<&'a str>
+where
+    F: FnMut(&str) -> Option<&'a str>,
+{
     const TRIM_CHARS: &[char] = &[
         '`', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', ',', ';', '.', ':', '*', '~',
     ];
@@ -1144,12 +1326,12 @@ fn match_workspace_rel_path<'a>(token: &str, known_rel_paths: &HashSet<&'a str>)
         Cow::Borrowed(s)
     };
     let candidate = normalized.as_ref();
-    if let Some(&exact) = known_rel_paths.get(candidate) {
+    if let Some(exact) = lookup(candidate) {
         return Some(exact);
     }
     for prefix in ["./", "a/", "b/"] {
         if let Some(stripped) = candidate.strip_prefix(prefix)
-            && let Some(&matched) = known_rel_paths.get(stripped)
+            && let Some(matched) = lookup(stripped)
         {
             return Some(matched);
         }
@@ -1157,21 +1339,18 @@ fn match_workspace_rel_path<'a>(token: &str, known_rel_paths: &HashSet<&'a str>)
     None
 }
 
-/// Extracts up to `limit` unique workspace-relative file paths mentioned in `text`,
-/// preserving order of first appearance.
-pub fn extract_mentioned_workspace_files<'a>(
-    text: &str,
-    known_rel_paths: &HashSet<&'a str>,
-    limit: usize,
-) -> Vec<&'a str> {
-    if known_rel_paths.is_empty() || text.is_empty() || limit == 0 {
+fn extract_mentioned_with_lookup<'a, F>(text: &str, limit: usize, mut lookup: F) -> Vec<&'a str>
+where
+    F: FnMut(&str) -> Option<&'a str>,
+{
+    if text.is_empty() || limit == 0 {
         return Vec::new();
     }
     let mut out = Vec::new();
     for raw_tok in text.split_whitespace() {
         let mut try_push = |slice: &str| {
             if out.len() < limit
-                && let Some(matched) = match_workspace_rel_path(slice, known_rel_paths)
+                && let Some(matched) = match_workspace_rel_path_with(slice, &mut lookup)
                 && !out.contains(&matched)
             {
                 out.push(matched);
@@ -1187,6 +1366,20 @@ pub fn extract_mentioned_workspace_files<'a>(
         }
     }
     out
+}
+
+/// Extracts up to `limit` unique workspace-relative file paths mentioned in `text`,
+/// preserving order of first appearance.
+#[cfg(test)]
+pub fn extract_mentioned_workspace_files<'a>(
+    text: &str,
+    known_rel_paths: &HashSet<&'a str>,
+    limit: usize,
+) -> Vec<&'a str> {
+    if known_rel_paths.is_empty() {
+        return Vec::new();
+    }
+    extract_mentioned_with_lookup(text, limit, |s| known_rel_paths.get(s).copied())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1453,5 +1646,76 @@ mod tests {
         assert_eq!(queued_prompt_preview("  run\n\tcargo   test  ", 40), "run cargo test");
         assert_eq!(queued_prompt_preview("abcdefghij", 5), "abcd…");
         assert_eq!(queued_prompt_preview("abc", 0), "");
+    }
+
+    fn make_workspace_file(rel_path: &str) -> WorkspaceFile {
+        let name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+        WorkspaceFile {
+            name,
+            rel_path: rel_path.to_string(),
+            abs_path: std::path::PathBuf::from(rel_path),
+            kind: crate::workspace::SfFileKind::Other,
+        }
+    }
+
+    #[test]
+    fn agent_file_mention_cache_hits_and_invalidates_on_workspace_change() {
+        let mut cache = AgentFileMentionCache::default();
+        let files_v1 = vec![
+            make_workspace_file("src/agent/ui.rs"),
+            make_workspace_file("src/main.rs"),
+        ];
+        let fp1 = workspace_files_fingerprint(&files_v1);
+        let msg_a = "Inspect `src/agent/ui.rs:10` and `src/app/update.rs`.";
+        let msg_b = "Also check `src/main.rs`.";
+
+        let first = cache.get_or_extract(msg_a, &files_v1, fp1, 6);
+        assert_eq!(first.iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec!["src/agent/ui.rs"]);
+        assert_eq!((cache.hits, cache.misses, cache.known_rebuilds), (0, 1, 1));
+
+        // Repeat lookup for msg_a hits both caches without rebuilding known_paths.
+        let second = cache.get_or_extract(msg_a, &files_v1, fp1, 6);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!((cache.hits, cache.misses, cache.known_rebuilds), (1, 1, 1));
+
+        // New message with same workspace reuses known_paths without rebuilding it.
+        let third = cache.get_or_extract(msg_b, &files_v1, fp1, 6);
+        assert_eq!(third.iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec!["src/main.rs"]);
+        assert_eq!((cache.hits, cache.misses, cache.known_rebuilds), (1, 2, 1));
+
+        // Adding a file invalidates the fingerprint and picks up the newly added path.
+        let files_v2 = vec![
+            make_workspace_file("src/agent/ui.rs"),
+            make_workspace_file("src/main.rs"),
+            make_workspace_file("src/app/update.rs"),
+        ];
+        let fp2 = workspace_files_fingerprint(&files_v2);
+        assert_ne!(fp1, fp2);
+        let fourth = cache.get_or_extract(msg_a, &files_v2, fp2, 6);
+        assert_eq!(
+            fourth.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+            vec!["src/agent/ui.rs", "src/app/update.rs"]
+        );
+        assert_eq!((cache.hits, cache.misses, cache.known_rebuilds), (1, 3, 2));
+    }
+
+    #[test]
+    fn agent_file_mention_cache_evicts_lru_at_capacity() {
+        let mut cache = AgentFileMentionCache::default();
+        let files = vec![make_workspace_file("src/main.rs")];
+        let fp = workspace_files_fingerprint(&files);
+
+        for i in 0..=MENTION_CACHE_CAP {
+            let msg = format!("Check src/main.rs item {i}");
+            let res = cache.get_or_extract(&msg, &files, fp, 6);
+            assert_eq!(res.len(), 1);
+        }
+        assert_eq!(cache.entries.len(), MENTION_CACHE_CAP);
+
+        // Item 0 was least recently used and should have been evicted; item 1 should still hit.
+        let _ = cache.get_or_extract("Check src/main.rs item 1", &files, fp, 6);
+        assert_eq!(cache.hits, 1);
+        let _ = cache.get_or_extract("Check src/main.rs item 0", &files, fp, 6);
+        assert_eq!(cache.misses, MENTION_CACHE_CAP + 2);
     }
 }
