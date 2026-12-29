@@ -6,6 +6,9 @@ pub mod sf_cli;
 pub mod test_runner;
 pub mod workspace_io;
 
+#[cfg(test)]
+mod contract_tests;
+
 pub use events::*;
 pub use git::*;
 pub use harness::*;

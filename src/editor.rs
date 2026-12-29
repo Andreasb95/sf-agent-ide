@@ -886,42 +886,40 @@ pub fn indent_lines_range(
 /// Computes continuous VS Code-style parent-scope indent guide levels for every line,
 /// drawing guides strictly to the left of indented blocks and bridging blank lines inside blocks.
 pub fn compute_continuous_indent_levels(text: &str, tab_cols: usize) -> Vec<usize> {
+    const BLANK_BIT: usize = 1usize << (usize::BITS - 1);
     let tab = tab_cols.max(1);
-    let raw_lines: Vec<&str> = text.split('\n').collect();
-    let n = raw_lines.len();
-    let mut is_blank = vec![false; n];
-    let mut raw_levels = vec![0usize; n];
+    let mut levels = Vec::new();
 
-    for (i, line) in raw_lines.iter().enumerate() {
+    for line in text.split('\n') {
         if line.trim().is_empty() {
-            is_blank[i] = true;
+            levels.push(BLANK_BIT);
         } else {
             let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
             let lead_tabs = line.bytes().take_while(|&b| b == b'\t').count();
             let lvl = (lead_spaces / tab) + lead_tabs;
-            raw_levels[i] = lvl.saturating_sub(1);
+            levels.push(lvl.saturating_sub(1));
         }
     }
 
-    let mut next_non_blank = vec![0usize; n];
-    let mut last = 0usize;
-    for i in (0..n).rev() {
-        if !is_blank[i] {
-            last = raw_levels[i];
+    let mut next_non_blank = 0usize;
+    for lvl in levels.iter_mut().rev() {
+        if *lvl & BLANK_BIT != 0 {
+            *lvl = next_non_blank | BLANK_BIT;
+        } else {
+            next_non_blank = *lvl;
         }
-        next_non_blank[i] = last;
     }
 
     let mut prev = 0usize;
-    for i in 0..n {
-        if is_blank[i] {
-            raw_levels[i] = prev.min(next_non_blank[i]);
+    for lvl in &mut levels {
+        if *lvl & BLANK_BIT != 0 {
+            *lvl = prev.min(*lvl & !BLANK_BIT);
         } else {
-            prev = raw_levels[i];
+            prev = *lvl;
         }
     }
 
-    raw_levels
+    levels
 }
 
 /// Indents or unindents a 1-based line by 4 spaces, returning `(new_text, char_delta)`.
@@ -1559,5 +1557,31 @@ mod tests {
         let open_sq = code.chars().position(|c| c == '[').unwrap();
         let close_sq = code.chars().position(|c| c == ']').unwrap();
         assert_eq!(find_matching_bracket(code, open_sq), Some((open_sq, close_sq)));
+    }
+
+    #[test]
+    fn compute_continuous_indent_levels_handles_tabs_blank_runs_and_empty() {
+        assert_eq!(compute_continuous_indent_levels("", 4), vec![0]);
+        let nested = "fn a() {\n\t\tif x {\n\n   \n\t\t\treturn;\n\t\t}\n\n}";
+        assert_eq!(compute_continuous_indent_levels(nested, 4), vec![0, 1, 1, 1, 2, 1, 0, 0]);
+        // Trailing blank lines bridge to 0
+        let trailing = "  a\n    b\n\n";
+        assert_eq!(compute_continuous_indent_levels(trailing, 2), vec![0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn rope_buffer_keeps_rope_synced_with_text_cache() {
+        let mut buf = RopeBuffer::from_text("alpha\r\nbeta");
+        assert_eq!(buf.rope.to_string(), buf.text_cache);
+
+        let prev = buf.rope.to_string();
+        buf.text_cache.push_str("\ngamma");
+        buf.apply_edit_with_cursor(prev, 10, 1.0, true);
+        assert_eq!(buf.rope.to_string(), buf.text_cache);
+
+        let cur = buf.undo_with_cursor(16).unwrap();
+        assert_eq!(buf.rope.to_string(), buf.text_cache);
+        let _ = buf.redo_with_cursor(cur).unwrap();
+        assert_eq!(buf.rope.to_string(), buf.text_cache);
     }
 }

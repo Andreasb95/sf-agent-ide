@@ -459,6 +459,22 @@ pub fn paint_activity_icon(painter: &egui::Painter, c: Pos2, icon: ActivityIcon,
     }
 }
 
+/// Counts lines in `text` matching `str::lines().count()` via a single zero-allocation byte scan.
+pub fn count_text_lines(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let newlines = text.as_bytes().iter().filter(|&&b| b == b'\n').count();
+    if text.ends_with('\n') { newlines } else { newlines + 1 }
+}
+
+/// Maps a vertical pointer coordinate within the minimap rail to a 1-based line number.
+pub fn minimap_line_from_y(pointer_y: f32, rect_top: f32, usable_h: f32, total_lines: usize) -> usize {
+    let total = total_lines.max(1);
+    let frac = ((pointer_y - (rect_top + 6.0)) / usable_h.max(1.0)).clamp(0.0, 1.0);
+    ((frac * (total as f32)).floor() as usize + 1).clamp(1, total)
+}
+
 /// GPU-painted Code Minimap rail displaying scaled line bars, cursor marker, search hits,
 /// bookmarks, breakpoints, git gutter changes, and diagnostics. Clicking jumps to that line.
 #[allow(clippy::too_many_arguments)]
@@ -481,13 +497,15 @@ pub fn render_minimap(
     painter.rect_filled(rect, 0.0, p.surface_low);
     painter.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.0_f32, p.outline_variant));
 
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len().max(1);
+    let total = count_text_lines(text).max(1);
     let usable_h = (rect.height() - 12.0).max(40.0);
     let row_step = (usable_h / total as f32).clamp(1.2, 5.0);
     let bar_h = (row_step * 0.65).clamp(1.0, 2.8);
+    let comment_col = Color32::from_rgba_unmultiplied(p.on_surface_variant.r(), p.on_surface_variant.g(), p.on_surface_variant.b(), 65);
+    let decl_col = Color32::from_rgba_unmultiplied(p.primary.r(), p.primary.g(), p.primary.b(), 145);
+    let code_col = Color32::from_rgba_unmultiplied(p.on_surface.r(), p.on_surface.g(), p.on_surface.b(), 85);
 
-    for (idx, line) in lines.iter().enumerate() {
+    for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let y = rect.top() + 6.0 + (idx as f32) * row_step;
         if y > rect.bottom() - 4.0 {
@@ -500,11 +518,11 @@ pub fn render_minimap(
             let max_w = (rect.right() - 10.0 - x_start).max(2.0);
             let bar_w = (trimmed.len() as f32 * 0.55).clamp(3.0, max_w);
             let bar_col = if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("<!--") {
-                Color32::from_rgba_unmultiplied(p.on_surface_variant.r(), p.on_surface_variant.g(), p.on_surface_variant.b(), 65)
+                comment_col
             } else if trimmed.starts_with("public ") || trimmed.starts_with("pub ") || trimmed.starts_with("export ") || trimmed.starts_with("fn ") {
-                Color32::from_rgba_unmultiplied(p.primary.r(), p.primary.g(), p.primary.b(), 145)
+                decl_col
             } else {
-                Color32::from_rgba_unmultiplied(p.on_surface.r(), p.on_surface.g(), p.on_surface.b(), 85)
+                code_col
             };
             painter.rect_filled(Rect::from_min_size(Pos2::new(x_start, y), vec2(bar_w, bar_h)), 0.5, bar_col);
         }
@@ -546,9 +564,7 @@ pub fn render_minimap(
     );
 
     if (resp.clicked() || resp.dragged()) && let Some(pos) = resp.interact_pointer_pos() {
-        let frac = ((pos.y - (rect.top() + 6.0)) / usable_h).clamp(0.0, 1.0);
-        let line = ((frac * (total as f32)).floor() as usize + 1).clamp(1, total);
-        return Some(line);
+        return Some(minimap_line_from_y(pos.y, rect.top(), usable_h, total));
     }
     None
 }
@@ -1344,5 +1360,33 @@ mod tests {
         assert!(patch.contains("@@ -1,2 +1,3 @@"));
         assert!(patch.contains("+added1"));
         assert!(!patch.contains("+new"));
+    }
+
+    #[test]
+    fn count_text_lines_matches_str_lines_count() {
+        let samples = [
+            "",
+            "single",
+            "single\n",
+            "\n",
+            "a\nb",
+            "a\nb\n",
+            "a\n\n",
+            "a\r\nb\r\n",
+            "a\r\nb",
+            "héllo\nwörld 🌍\n",
+        ];
+        for s in samples {
+            assert_eq!(count_text_lines(s), s.lines().count(), "mismatch for {s:?}");
+        }
+    }
+
+    #[test]
+    fn minimap_line_from_y_clamps_and_maps_linearly() {
+        assert_eq!(minimap_line_from_y(0.0, 10.0, 100.0, 50), 1);
+        assert_eq!(minimap_line_from_y(16.0, 10.0, 100.0, 50), 1);
+        assert_eq!(minimap_line_from_y(66.0, 10.0, 100.0, 50), 26);
+        assert_eq!(minimap_line_from_y(200.0, 10.0, 100.0, 50), 50);
+        assert_eq!(minimap_line_from_y(50.0, 10.0, 100.0, 0), 1);
     }
 }

@@ -546,6 +546,92 @@ pub struct DiffReviewModalActions {
     pub reject_all: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffReviewShortcut {
+    Close,
+    NextFile,
+    PrevFile,
+    AcceptCurrent,
+    RejectCurrent,
+    AcceptAll,
+    ToggleView,
+}
+
+fn detect_diff_review_shortcut(ctx: &egui::Context) -> Option<DiffReviewShortcut> {
+    if ctx.wants_keyboard_input() {
+        return None;
+    }
+    ctx.input_mut(|i| {
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+            Some(DiffReviewShortcut::Close)
+        } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter) {
+            Some(DiffReviewShortcut::AcceptAll)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+            || i.consume_key(egui::Modifiers::NONE, egui::Key::J)
+        {
+            Some(DiffReviewShortcut::NextFile)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+            || i.consume_key(egui::Modifiers::NONE, egui::Key::K)
+        {
+            Some(DiffReviewShortcut::PrevFile)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::A)
+            || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+        {
+            Some(DiffReviewShortcut::AcceptCurrent)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::R)
+            || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+        {
+            Some(DiffReviewShortcut::RejectCurrent)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::V) {
+            Some(DiffReviewShortcut::ToggleView)
+        } else {
+            None
+        }
+    })
+}
+
+fn summarize_patch_statuses(
+    patches: &[crate::agent::session::FilePatchProposal],
+) -> (usize, usize, usize) {
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+    let mut pending = 0usize;
+    for patch in patches {
+        match patch.accepted {
+            Some(true) => accepted += 1,
+            Some(false) => rejected += 1,
+            None => pending += 1,
+        }
+    }
+    (accepted, rejected, pending)
+}
+
+fn step_patch_index(current_idx: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let clamped = current_idx.min(len - 1) as isize;
+    let next = (clamped + delta).clamp(0, (len - 1) as isize);
+    next as usize
+}
+
+fn next_pending_patch_index(
+    patches: &[crate::agent::session::FilePatchProposal],
+    current_idx: usize,
+) -> Option<usize> {
+    let len = patches.len();
+    if len <= 1 {
+        return None;
+    }
+    for offset in 1..len {
+        let idx = (current_idx + offset) % len;
+        if patches[idx].accepted.is_none() {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_batch_diff_review_modal(
     ctx: &egui::Context,
@@ -571,6 +657,38 @@ pub fn render_batch_diff_review_modal(
     }
 
     let mut is_open = *open;
+    if let Some(shortcut) = detect_diff_review_shortcut(ctx) {
+        match shortcut {
+            DiffReviewShortcut::Close => is_open = false,
+            DiffReviewShortcut::NextFile => {
+                *selected_idx = step_patch_index(*selected_idx, cs.patches.len(), 1);
+            }
+            DiffReviewShortcut::PrevFile => {
+                *selected_idx = step_patch_index(*selected_idx, cs.patches.len(), -1);
+            }
+            DiffReviewShortcut::ToggleView => *side_by_side = !*side_by_side,
+            DiffReviewShortcut::AcceptAll => actions.accept_all = true,
+            DiffReviewShortcut::AcceptCurrent => {
+                if cs.patches[*selected_idx].accepted.is_none() {
+                    actions.accept_idx = Some(*selected_idx);
+                    if let Some(next) = next_pending_patch_index(&cs.patches, *selected_idx) {
+                        *selected_idx = next;
+                    }
+                }
+            }
+            DiffReviewShortcut::RejectCurrent => {
+                if cs.patches[*selected_idx].accepted.is_none() {
+                    actions.reject_idx = Some(*selected_idx);
+                    if let Some(next) = next_pending_patch_index(&cs.patches, *selected_idx) {
+                        *selected_idx = next;
+                    }
+                }
+            }
+        }
+    }
+
+    let (accepted_cnt, rejected_cnt, pending_cnt) = summarize_patch_statuses(&cs.patches);
+
     egui::Window::new(format!("Agent Diff Review — {}", cs.title))
         .open(&mut is_open)
         .collapsible(false)
@@ -581,9 +699,15 @@ pub fn render_batch_diff_review_modal(
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("{} file(s) proposed", cs.patches.len()))
-                        .color(p.on_surface_variant)
-                        .size(11.0),
+                    RichText::new(format!(
+                        "{} file(s) · {} pending · {} accepted · {} rejected",
+                        cs.patches.len(),
+                        pending_cnt,
+                        accepted_cnt,
+                        rejected_cnt
+                    ))
+                    .color(p.on_surface_variant)
+                    .size(11.0),
                 );
                 ui.separator();
                 ui.selectable_value(side_by_side, false, "Unified");
@@ -599,6 +723,7 @@ pub fn render_batch_diff_review_modal(
                             )
                             .fill(p.success),
                         )
+                        .on_hover_text("Accept all remaining patches (Ctrl+Enter)")
                         .clicked()
                     {
                         actions.accept_all = true;
@@ -608,11 +733,11 @@ pub fn render_batch_diff_review_modal(
             ui.separator();
 
             ui.columns(2, |cols| {
-                // Left column: file list + conflict detection
-                cols[0].set_max_width(280.0);
+                // Left column: file list + conflict detection + quick actions
+                cols[0].set_max_width(300.0);
                 egui::ScrollArea::vertical()
                     .id_salt("diff_review_files")
-                    .max_height(460.0)
+                    .max_height(430.0)
                     .show(&mut cols[0], |ui| {
                         for (idx, patch) in cs.patches.iter().enumerate() {
                             let is_sel = idx == *selected_idx;
@@ -635,6 +760,32 @@ pub fn render_batch_diff_review_modal(
                                     *selected_idx = idx;
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if patch.accepted.is_none() {
+                                        if ui
+                                            .small_button(RichText::new("✕").color(p.error))
+                                            .on_hover_text("Quick reject file (R / Backspace)")
+                                            .clicked()
+                                        {
+                                            actions.reject_idx = Some(idx);
+                                            if let Some(next) =
+                                                next_pending_patch_index(&cs.patches, idx)
+                                            {
+                                                *selected_idx = next;
+                                            }
+                                        }
+                                        if ui
+                                            .small_button(RichText::new("✓").color(p.success))
+                                            .on_hover_text("Quick accept file (A / Enter)")
+                                            .clicked()
+                                        {
+                                            actions.accept_idx = Some(idx);
+                                            if let Some(next) =
+                                                next_pending_patch_index(&cs.patches, idx)
+                                            {
+                                                *selected_idx = next;
+                                            }
+                                        }
+                                    }
                                     if has_conflict {
                                         ui.label(
                                             RichText::new("⚠")
@@ -670,8 +821,17 @@ pub fn render_batch_diff_review_modal(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if patch.accepted.is_none() {
-                            if ui.button("Reject File").clicked() {
+                            if ui
+                                .button("Reject File")
+                                .on_hover_text("Reject selected file (R / Backspace)")
+                                .clicked()
+                            {
                                 actions.reject_idx = Some(*selected_idx);
+                                if let Some(next) =
+                                    next_pending_patch_index(&cs.patches, *selected_idx)
+                                {
+                                    *selected_idx = next;
+                                }
                             }
                             if ui
                                 .add(
@@ -680,9 +840,15 @@ pub fn render_batch_diff_review_modal(
                                     )
                                     .fill(p.success),
                                 )
+                                .on_hover_text("Accept selected file (A / Enter)")
                                 .clicked()
                             {
                                 actions.accept_idx = Some(*selected_idx);
+                                if let Some(next) =
+                                    next_pending_patch_index(&cs.patches, *selected_idx)
+                                {
+                                    *selected_idx = next;
+                                }
                             }
                         }
                     });
@@ -690,7 +856,7 @@ pub fn render_batch_diff_review_modal(
                 cols[1].separator();
                 egui::ScrollArea::both()
                     .id_salt("diff_review_body")
-                    .max_height(430.0)
+                    .max_height(400.0)
                     .show(&mut cols[1], |ui| {
                         if *side_by_side {
                             let current = std::fs::read_to_string(workspace_root.join(&patch.file_path))
@@ -728,6 +894,17 @@ pub fn render_batch_diff_review_modal(
                             }
                         }
                     });
+            });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(
+                        "↑/↓ or J/K Navigate  ·  A/Enter Accept  ·  R/Backspace Reject  ·  V Toggle View  ·  Ctrl+Enter Accept All  ·  Esc Close",
+                    )
+                    .color(p.on_surface_variant)
+                    .size(10.0),
+                );
             });
         });
 
@@ -767,12 +944,67 @@ fn count_diff_stats(unified_diff: &str) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::count_diff_stats;
+    use super::{
+        count_diff_stats, next_pending_patch_index, step_patch_index, summarize_patch_statuses,
+    };
+    use crate::agent::session::FilePatchProposal;
+
+    fn sample_patch(path: &str, accepted: Option<bool>) -> FilePatchProposal {
+        FilePatchProposal {
+            file_path: path.to_string(),
+            title: "edit".to_string(),
+            unified_diff: String::new(),
+            proposed_text: String::new(),
+            accepted,
+        }
+    }
 
     #[test]
     fn counts_unified_diff_additions_and_deletions() {
         let diff = "--- a/foo.cls\n+++ b/foo.cls\n@@ -1,2 +1,3 @@\n-old\n+new1\n+new2\n ctx\n";
         assert_eq!(count_diff_stats(diff), (2, 1));
+    }
+
+    #[test]
+    fn summarizes_patch_statuses_counts() {
+        let patches = vec![
+            sample_patch("a.cls", Some(true)),
+            sample_patch("b.cls", Some(false)),
+            sample_patch("c.cls", None),
+            sample_patch("d.cls", None),
+        ];
+        assert_eq!(summarize_patch_statuses(&patches), (1, 1, 2));
+    }
+
+    #[test]
+    fn steps_patch_index_with_clamping_and_empty_slice() {
+        assert_eq!(step_patch_index(0, 0, 1), 0);
+        assert_eq!(step_patch_index(0, 3, -1), 0);
+        assert_eq!(step_patch_index(0, 3, 1), 1);
+        assert_eq!(step_patch_index(2, 3, 1), 2);
+        assert_eq!(step_patch_index(5, 3, -1), 1);
+    }
+
+    #[test]
+    fn finds_next_pending_patch_wrapping_around() {
+        let patches = vec![
+            sample_patch("a.cls", None),
+            sample_patch("b.cls", Some(true)),
+            sample_patch("c.cls", None),
+        ];
+        assert_eq!(next_pending_patch_index(&patches, 0), Some(2));
+        assert_eq!(next_pending_patch_index(&patches, 2), Some(0));
+    }
+
+    #[test]
+    fn returns_none_when_no_other_pending_patch_exists() {
+        let patches = vec![
+            sample_patch("a.cls", Some(true)),
+            sample_patch("b.cls", None),
+            sample_patch("c.cls", Some(false)),
+        ];
+        assert_eq!(next_pending_patch_index(&patches, 1), None);
+        assert_eq!(next_pending_patch_index(&patches[..1], 0), None);
     }
 }
 

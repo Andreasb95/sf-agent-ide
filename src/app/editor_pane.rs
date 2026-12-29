@@ -194,18 +194,22 @@ impl SfAgentIdeApp {
             .inner_margin(Margin::symmetric(14, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let parts: Vec<&str> = buf.file.rel_path.split('/').collect();
-                    for (i, part) in parts.iter().enumerate() {
-                        if i > 0 {
+                    let mut parts = buf.file.rel_path.split('/').peekable();
+                    let mut is_first = true;
+                    while let Some(part) = parts.next() {
+                        if !is_first {
                             ui.monospace(RichText::new(">").color(p.outline).size(11.0));
                         }
-                        let is_last = i + 1 == parts.len();
+                        is_first = false;
+                        let is_last = parts.peek().is_none();
                         let col = if is_last { p.on_surface } else { p.on_surface_variant };
-                        ui.monospace(RichText::new(*part).color(col).size(11.0));
+                        ui.monospace(RichText::new(part).color(col).size(11.0));
                     }
                     if !buf.symbols.is_empty() {
                         ui.monospace(RichText::new(">").color(p.outline).size(11.0));
-                        let active_sym_label = active_symbol_at_line(&buf.symbols, buf.cursor_line)
+                        let active_sym = active_symbol_at_line(&buf.symbols, buf.cursor_line);
+                        let active_sym_line = active_sym.map(|s| s.line).unwrap_or(0);
+                        let active_sym_label = active_sym
                             .map(|s| format!("{} ▾", s.label))
                             .unwrap_or_else(|| format!("{} symbols ▾", buf.symbols.len()));
                         ui.menu_button(
@@ -214,7 +218,7 @@ impl SfAgentIdeApp {
                                 ui.set_min_width(240.0);
                                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                                     for sym in &buf.symbols {
-                                        let is_active = sym.line == active_symbol_at_line(&buf.symbols, buf.cursor_line).map(|s| s.line).unwrap_or(0);
+                                        let is_active = sym.line == active_sym_line;
                                         ui.horizontal(|ui| {
                                             ui.monospace(RichText::new(format!("{:<7}", sym.kind)).color(p.secondary).size(10.0));
                                             if ui
@@ -712,7 +716,6 @@ impl SfAgentIdeApp {
                                         });
 
                                         // Rope-backed Polyglot Syntax-Highlighted Code Editor
-                                        let prev = buf.buf.text_cache.clone();
                                         let prev_cursor = buf.cursor_char_idx;
                                         let overlays_for_layout = layout_overlays;
                                         let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
@@ -772,6 +775,7 @@ impl SfAgentIdeApp {
                                             .desired_width(if word_wrap { (editor_area_w - 76.0).max(200.0) } else { f32::INFINITY })
                                             .layouter(&mut layouter)
                                             .show(ui);
+                                        let prev_for_edit = edit_output.response.changed().then(|| buf.buf.rope.to_string());
 
                                         // Paint Diagnostic Squiggles + Straight Continuous Rainbow Indent Guides
                                         let edit_rect = edit_output.response.rect;
@@ -809,13 +813,31 @@ impl SfAgentIdeApp {
                                             } else {
                                                 4usize
                                             };
-                                            let levels_per_line = compute_continuous_indent_levels(&buf.buf.text_cache, tab_cols);
+                                            let indent_cache_id = editor_id.with("indent_levels");
+                                            let indent_text_hash = {
+                                                use std::hash::{Hash, Hasher};
+                                                let mut h = std::collections::hash_map::DefaultHasher::new();
+                                                buf.buf.text_cache.hash(&mut h);
+                                                tab_cols.hash(&mut h);
+                                                h.finish()
+                                            };
+                                            let levels_per_line: std::sync::Arc<Vec<usize>> = if let Some((cached_hash, cached_levels)) =
+                                                ui.data(|d| d.get_temp::<(u64, std::sync::Arc<Vec<usize>>)>(indent_cache_id))
+                                                && cached_hash == indent_text_hash
+                                            {
+                                                cached_levels
+                                            } else {
+                                                let computed = std::sync::Arc::new(compute_continuous_indent_levels(&buf.buf.text_cache, tab_cols));
+                                                ui.data_mut(|d| d.insert_temp(indent_cache_id, (indent_text_hash, computed.clone())));
+                                                computed
+                                            };
                                             let active_lvl = levels_per_line
                                                 .get(buf.cursor_line.saturating_sub(1))
                                                 .copied()
                                                 .unwrap_or(0);
-                                            for (line_idx, levels) in levels_per_line.into_iter().enumerate() {
-                                                let Some(row) = galley.rows.get(line_idx) else {
+                                            let first_visible = galley.rows.partition_point(|r| gpos.y + r.rect.bottom() < edit_rect.top());
+                                            for (offset, row) in galley.rows[first_visible..].iter().enumerate() {
+                                                let Some(&levels) = levels_per_line.get(first_visible + offset) else {
                                                     break;
                                                 };
                                                 let y_top = gpos.y + row.rect.top();
@@ -1293,7 +1315,7 @@ impl SfAgentIdeApp {
                                             }
                                         }
 
-                                        if edit_output.response.changed() {
+                                        if let Some(prev) = prev_for_edit {
                                             // Smart Enter (with `{|}` expansion) or Auto-Close / Overtype / Pair Backspace
                                             let smart_edit = if enter_pressed_in_editor {
                                                 apply_smart_enter(&buf.buf.text_cache, buf.cursor_char_idx)

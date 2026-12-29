@@ -177,24 +177,26 @@ pub fn scan_workspace_files(root: &Path, limit: usize) -> Vec<WorkspaceFile> {
 }
 
 #[derive(Default)]
-struct DirBuilder {
-    dirs: BTreeMap<String, DirBuilder>,
+struct DirBuilder<'a> {
+    dirs: BTreeMap<&'a str, DirBuilder<'a>>,
     files: Vec<WorkspaceFile>,
 }
 
-impl DirBuilder {
-    fn insert(&mut self, parts: &[&str], file: WorkspaceFile) {
-        if parts.len() <= 1 {
-            self.files.push(file);
-            return;
+impl<'a> DirBuilder<'a> {
+    fn insert_path(&mut self, rel_path: &'a str, file: WorkspaceFile) {
+        let mut current = self;
+        let mut rest = rel_path;
+        while let Some((dir_name, tail)) = rest.split_once('/') {
+            current = current.dirs.entry(dir_name).or_default();
+            rest = tail;
         }
-        let dir_name = parts[0].to_string();
-        self.dirs.entry(dir_name).or_default().insert(&parts[1..], file);
+        current.files.push(file);
     }
 
     fn into_nodes(self, prefix: &str) -> Vec<ExplorerNode> {
-        let mut out = Vec::new();
-        for (name, child) in self.dirs {
+        let mut out = Vec::with_capacity(self.dirs.len() + self.files.len());
+        for (dir_name, child) in self.dirs {
+            let name = dir_name.to_string();
             let rel_path = if prefix.is_empty() {
                 name.clone()
             } else {
@@ -214,15 +216,38 @@ impl DirBuilder {
     }
 }
 
+/// Returns `true` if `haystack` contains `needle_lower` (which must already be lowercase),
+/// using a zero-allocation ASCII byte-window scan whenever both strings are ASCII.
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let needle_bytes = needle_lower.as_bytes();
+        let hay_bytes = haystack.as_bytes();
+        if needle_bytes.len() > hay_bytes.len() {
+            return false;
+        }
+        return hay_bytes
+            .windows(needle_bytes.len())
+            .any(|w| w.eq_ignore_ascii_case(needle_bytes));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 pub fn build_explorer_tree(files: &[WorkspaceFile], filter: &str) -> Vec<ExplorerNode> {
-    let filter_lower = filter.trim().to_lowercase();
+    let trimmed = filter.trim();
+    let filter_lower = if trimmed.is_empty() {
+        String::new()
+    } else {
+        trimmed.to_lowercase()
+    };
     let mut root = DirBuilder::default();
     for file in files {
-        if !filter_lower.is_empty() && !file.rel_path.to_lowercase().contains(&filter_lower) {
+        if !contains_case_insensitive(&file.rel_path, &filter_lower) {
             continue;
         }
-        let parts: Vec<&str> = file.rel_path.split('/').collect();
-        root.insert(&parts, file.clone());
+        root.insert_path(&file.rel_path, file.clone());
     }
     root.into_nodes("")
 }
@@ -496,5 +521,55 @@ mod tests {
         assert_eq!(tree.len(), 2);
         assert!(matches!(&tree[0], ExplorerNode::Dir { name, .. } if name == "force-app"));
         assert!(matches!(&tree[1], ExplorerNode::File(f) if f.name == "package.json"));
+    }
+
+    #[test]
+    fn filters_explorer_tree_case_insensitively_across_nested_paths() {
+        let files = vec![
+            WorkspaceFile {
+                name: "LeadService.cls".to_string(),
+                rel_path: "force-app/main/default/classes/LeadService.cls".to_string(),
+                abs_path: PathBuf::from("force-app/main/default/classes/LeadService.cls"),
+                kind: SfFileKind::ApexClass,
+            },
+            WorkspaceFile {
+                name: "AccountHandler.cls".to_string(),
+                rel_path: "force-app/main/default/classes/AccountHandler.cls".to_string(),
+                abs_path: PathBuf::from("force-app/main/default/classes/AccountHandler.cls"),
+                kind: SfFileKind::ApexClass,
+            },
+            WorkspaceFile {
+                name: "README.md".to_string(),
+                rel_path: "docs/README.md".to_string(),
+                abs_path: PathBuf::from("docs/README.md"),
+                kind: SfFileKind::Other,
+            },
+        ];
+
+        let by_dir = build_explorer_tree(&files, "  CLASSES  ");
+        assert_eq!(by_dir.len(), 1);
+        match &by_dir[0] {
+            ExplorerNode::Dir { name, rel_path, children } => {
+                assert_eq!(name, "force-app");
+                assert_eq!(rel_path, "force-app");
+                assert_eq!(children.len(), 1);
+            }
+            ExplorerNode::File(_) => panic!("expected force-app directory"),
+        }
+
+        let by_file = build_explorer_tree(&files, "leadservice");
+        assert_eq!(by_file.len(), 1);
+
+        let no_match = build_explorer_tree(&files, "nonexistent_symbol");
+        assert!(no_match.is_empty());
+    }
+
+    #[test]
+    fn contains_case_insensitive_handles_ascii_and_unicode() {
+        assert!(contains_case_insensitive("force-app/Classes/Lead.cls", ""));
+        assert!(contains_case_insensitive("force-app/Classes/Lead.cls", "classes/lead"));
+        assert!(!contains_case_insensitive("short", "longer_needle"));
+        assert!(contains_case_insensitive("docs/CaféNotes.md", "café"));
+        assert!(!contains_case_insensitive("docs/CaféNotes.md", "coffee"));
     }
 }

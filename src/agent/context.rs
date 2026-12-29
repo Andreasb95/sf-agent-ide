@@ -96,6 +96,8 @@ pub fn suggest_mentions(
     let mut out = Vec::new();
 
     for (tag, label) in [
+        ("@diagnostics", "Active workspace diagnostics"),
+        ("@git-diff", "Git working tree changes"),
         ("@problems", "All workspace diagnostics"),
         ("@diff", "Git working tree changes"),
         ("@terminal", "Recent terminal output"),
@@ -154,17 +156,66 @@ pub fn parse_mentions(prompt: &str) -> Vec<MentionKind> {
             if !rest.is_empty() {
                 mentions.push(MentionKind::Symbol(rest.to_string()));
             }
-        } else if clean == "@problems" {
+        } else if clean == "@problems" || clean == "@diagnostics" {
             mentions.push(MentionKind::Problems);
         } else if clean == "@terminal" {
             mentions.push(MentionKind::Terminal);
-        } else if clean == "@diff" {
+        } else if clean == "@diff" || clean == "@git-diff" {
             mentions.push(MentionKind::Diff);
         } else if clean == "@org" {
             mentions.push(MentionKind::Org);
         }
     }
     mentions
+}
+
+fn mention_aliases(mention: &str) -> &'static [&'static str] {
+    match mention {
+        "@diagnostics" | "@problems" => &["@diagnostics", "@problems"],
+        "@git-diff" | "@diff" => &["@git-diff", "@diff"],
+        "@terminal" => &["@terminal"],
+        "@org" => &["@org"],
+        _ => &[],
+    }
+}
+
+fn token_matches_mention(token: &str, mention: &str) -> bool {
+    let clean = token.trim_end_matches([',', '.', ';', ':']);
+    let aliases = mention_aliases(mention);
+    if aliases.is_empty() {
+        clean == mention
+    } else {
+        aliases.contains(&clean)
+    }
+}
+
+/// Returns `true` if `prompt` already contains `mention` (or a canonical alias).
+pub fn has_context_mention(prompt: &str, mention: &str) -> bool {
+    prompt
+        .split_whitespace()
+        .any(|tok| token_matches_mention(tok, mention))
+}
+
+/// Toggles a quick `@mention` token in `prompt`. Returns `true` if inserted, `false` if removed.
+pub fn toggle_context_mention(prompt: &mut String, mention: &str) -> bool {
+    if has_context_mention(prompt, mention) {
+        let kept: Vec<&str> = prompt
+            .split_whitespace()
+            .filter(|tok| !token_matches_mention(tok, mention))
+            .collect();
+        *prompt = kept.join(" ");
+        if !prompt.is_empty() {
+            prompt.push(' ');
+        }
+        false
+    } else {
+        if !prompt.is_empty() && !prompt.ends_with(char::is_whitespace) {
+            prompt.push(' ');
+        }
+        prompt.push_str(mention);
+        prompt.push(' ');
+        true
+    }
 }
 
 pub struct ContextAssemblyInput<'a> {
@@ -294,6 +345,40 @@ mod tests {
         );
         assert_eq!(extract_active_mention_query("email@example.com"), None);
         assert_eq!(extract_active_mention_query("@problems done"), None);
+    }
+
+    #[test]
+    fn parses_diagnostics_and_git_diff_aliases() {
+        let mentions = parse_mentions("Inspect @diagnostics and summarize @git-diff.");
+        assert_eq!(mentions, vec![MentionKind::Problems, MentionKind::Diff]);
+    }
+
+    #[test]
+    fn suggests_diagnostics_and_git_diff_chips() {
+        let diag_cands = suggest_mentions("diag", &[], &[]);
+        assert!(diag_cands.iter().any(|c| c.insert_text == "@diagnostics"));
+
+        let git_cands = suggest_mentions("git", &[], &[]);
+        assert!(git_cands.iter().any(|c| c.insert_text == "@git-diff"));
+    }
+
+    #[test]
+    fn toggles_context_mentions_cleanly() {
+        let mut prompt = String::new();
+        assert!(toggle_context_mention(&mut prompt, "@diagnostics"));
+        assert_eq!(prompt, "@diagnostics ");
+        assert!(has_context_mention(&prompt, "@diagnostics"));
+
+        assert!(toggle_context_mention(&mut prompt, "@git-diff"));
+        assert_eq!(prompt, "@diagnostics @git-diff ");
+
+        // Removing via alias or canonical name removes cleanly
+        assert!(!toggle_context_mention(&mut prompt, "@diagnostics"));
+        assert_eq!(prompt, "@git-diff ");
+        assert!(!has_context_mention(&prompt, "@diagnostics"));
+
+        assert!(!toggle_context_mention(&mut prompt, "@git-diff"));
+        assert_eq!(prompt, "");
     }
 
     #[test]
