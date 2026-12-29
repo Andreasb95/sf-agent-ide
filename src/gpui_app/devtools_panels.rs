@@ -7,7 +7,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     dock::{Panel, PanelEvent},
     h_flex,
-    input::{Editor, EditorState, Input, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     label::Label,
     scroll::ScrollableElement,
     v_flex,
@@ -43,6 +43,12 @@ pub enum SfToolTab {
     PlatformEvents,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestEndpointTab {
+    Standard,
+    Custom,
+}
+
 pub struct SfDevToolsPanel {
     pub workspace_root: PathBuf,
     pub selected_org: String,
@@ -55,6 +61,9 @@ pub struct SfDevToolsPanel {
     pub describe_input: Entity<InputState>,
     pub schema_cache: OrgSchemaCache,
     pub status_msg: String,
+    pub rest_tab: RestEndpointTab,
+    pub rest_sort_by_object: bool,
+    pub rest_search_input: Entity<InputState>,
     pub rest_method: String,
     pub rest_path_input: Entity<InputState>,
     pub rest_body_editor: Entity<EditorState>,
@@ -66,6 +75,7 @@ pub struct SfDevToolsPanel {
     pub pe_payload_editor: Entity<EditorState>,
     pub pe_output: String,
     focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl SfDevToolsPanel {
@@ -92,6 +102,14 @@ impl SfDevToolsPanel {
             InputState::new(window, cx)
                 .placeholder("SObject API name (e.g. Account)")
                 .default_value("Account")
+        });
+        let rest_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search API (name, path, object)...")
+        });
+        let rest_search_sub = cx.subscribe_in(&rest_search_input, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
         });
         let rest_path_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -134,6 +152,9 @@ impl SfDevToolsPanel {
             describe_input,
             schema_cache,
             status_msg: String::new(),
+            rest_tab: RestEndpointTab::Standard,
+            rest_sort_by_object: true,
+            rest_search_input,
             rest_method: "GET".to_string(),
             rest_path_input,
             rest_body_editor,
@@ -145,6 +166,7 @@ impl SfDevToolsPanel {
             pe_payload_editor,
             pe_output: String::new(),
             focus_handle: cx.focus_handle(),
+            _subscriptions: vec![rest_search_sub],
         }
     }
 
@@ -504,7 +526,45 @@ impl SfDevToolsPanel {
         theme: &gpui_kit::component::Theme,
     ) -> impl IntoElement {
         let method = self.rest_method.clone();
-        let endpoints = self.rest_endpoints.clone();
+        let query = self.rest_search_input.read(cx).value().trim().to_ascii_lowercase();
+        let want_custom = self.rest_tab == RestEndpointTab::Custom;
+        let sort_by_obj = self.rest_sort_by_object;
+
+        let std_count = self.rest_endpoints.iter().filter(|e| !e.is_custom).count();
+        let custom_count = self.rest_endpoints.iter().filter(|e| e.is_custom).count();
+
+        let mut endpoints: Vec<ApiEndpointItem> = self
+            .rest_endpoints
+            .iter()
+            .filter(|ep| ep.is_custom == want_custom)
+            .filter(|ep| {
+                if query.is_empty() {
+                    return true;
+                }
+                ep.name.to_ascii_lowercase().contains(&query)
+                    || ep.path.to_ascii_lowercase().contains(&query)
+                    || ep.method.to_ascii_lowercase().contains(&query)
+                    || ep.category.to_ascii_lowercase().contains(&query)
+                    || ep
+                        .sobject_name
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        if !want_custom && sort_by_obj {
+            endpoints.sort_by(|a, b| {
+                let oa = a.sobject_name.as_deref().unwrap_or("zzz");
+                let ob = b.sobject_name.as_deref().unwrap_or("zzz");
+                oa.cmp(ob)
+                    .then_with(|| a.category.cmp(&b.category))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        }
+
         let resp_txt = if self.rest_response.is_empty() {
             "Send a request to inspect JSON response from target org.".to_string()
         } else {
@@ -518,7 +578,7 @@ impl SfDevToolsPanel {
             .p_4()
             .child(
                 v_flex()
-                    .w(px(280.0))
+                    .w(px(300.0))
                     .h_full()
                     .gap_2()
                     .border_1()
@@ -529,42 +589,97 @@ impl SfDevToolsPanel {
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .child(Label::new("ENDPOINTS").text_xs().font_semibold().text_color(theme.muted_foreground))
                             .child(
-                                Button::new("rest-discover")
-                                    .xsmall()
-                                    .label("Discover")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let ws = this.workspace_root.clone();
-                                        let org = this.selected_org.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let eps = cx
-                                                .background_executor()
-                                                .spawn(async move {
-                                                    let mut all: Vec<ApiEndpointItem> =
-                                                        build_standard_endpoints("v61.0", "Account", &[], &[])
-                                                            .into_iter()
-                                                            .flat_map(|(_, items)| items)
-                                                            .collect();
-                                                    all.extend(discover_custom_rest_endpoints_full(&ws, &org));
-                                                    all
-                                                })
-                                                .await;
-                                            let _ = this.update(cx, |this, cx| {
-                                                this.rest_endpoints = eps;
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("rest-tab-std")
+                                            .xsmall()
+                                            .when(!want_custom, |b| b.primary())
+                                            .when(want_custom, |b| b.ghost())
+                                            .label(format!("Standard ({std_count})"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.rest_tab = RestEndpointTab::Standard;
                                                 cx.notify();
-                                            });
-                                        })
-                                        .detach();
-                                    })),
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("rest-tab-custom")
+                                            .xsmall()
+                                            .when(want_custom, |b| b.primary())
+                                            .when(!want_custom, |b| b.ghost())
+                                            .label(format!("Custom ({custom_count})"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.rest_tab = RestEndpointTab::Custom;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .when(!want_custom, |row| {
+                                        row.child(
+                                            Button::new("rest-sort-obj")
+                                                .xsmall()
+                                                .when(sort_by_obj, |b| b.primary())
+                                                .when(!sort_by_obj, |b| b.ghost())
+                                                .label("Obj")
+                                                .tooltip("Sort Standard APIs by SObject")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.rest_sort_by_object = !this.rest_sort_by_object;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("rest-discover")
+                                            .xsmall()
+                                            .label("Discover")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let ws = this.workspace_root.clone();
+                                                let org = this.selected_org.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let eps = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            let mut all: Vec<ApiEndpointItem> =
+                                                                build_standard_endpoints("v61.0", "Account", &[], &[])
+                                                                    .into_iter()
+                                                                    .flat_map(|(_, items)| items)
+                                                                    .collect();
+                                                            all.extend(discover_custom_rest_endpoints_full(&ws, &org));
+                                                            all
+                                                        })
+                                                        .await;
+                                                    let _ = this.update(cx, |this, cx| {
+                                                        this.rest_endpoints = eps;
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                    ),
                             ),
                     )
+                    .child(Input::new(&self.rest_search_input))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scrollbar()
                             .gap_1()
+                            .when(endpoints.is_empty(), |box_| {
+                                box_.p_2().child(
+                                    Label::new(if want_custom {
+                                        "No custom @RestResource endpoints match."
+                                    } else {
+                                        "No standard endpoints match."
+                                    })
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                                )
+                            })
                             .children(endpoints.into_iter().enumerate().map(|(ix, ep)| {
                                 let m = ep.method.clone();
                                 let p = ep.path.clone();
@@ -575,6 +690,7 @@ impl SfDevToolsPanel {
                                     "DELETE" => danger_col(),
                                     _ => teal(),
                                 };
+                                let obj_tag = ep.sobject_name.clone().unwrap_or_default();
                                 Button::new(SharedString::from(format!("rest-ep-{ix}")))
                                     .ghost()
                                     .xsmall()
@@ -588,10 +704,22 @@ impl SfDevToolsPanel {
                                     .child(
                                         h_flex()
                                             .w_full()
-                                            .gap_2()
+                                            .justify_between()
                                             .items_center()
-                                            .child(Label::new(ep.method).text_xs().font_semibold().text_color(m_col))
-                                            .child(Label::new(ep.name).text_xs()),
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .child(Label::new(ep.method).text_xs().font_semibold().text_color(m_col))
+                                                    .child(Label::new(ep.name).text_xs()),
+                                            )
+                                            .when(!obj_tag.is_empty(), |row| {
+                                                row.child(Label::new(obj_tag).text_xs().text_color(teal()))
+                                            }),
                                     )
                             })),
                     ),
