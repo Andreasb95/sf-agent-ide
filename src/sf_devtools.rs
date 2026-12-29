@@ -90,6 +90,25 @@ pub fn run_local_metadata_preflight(workspace_root: &Path, rel_path: &str, conte
     diags
 }
 
+/// Creates a companion `-meta.xml` file for an Apex class or trigger.
+pub fn create_missing_companion_meta(workspace_root: &Path, rel_path: &str) -> Result<String, String> {
+    let lower = rel_path.to_lowercase();
+    let body = if lower.ends_with(".cls") {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ApexClass xmlns=\"http://soap.sforce.com/2006/04/metadata\">\n    <apiVersion>62.0</apiVersion>\n    <status>Active</status>\n</ApexClass>\n"
+    } else if lower.ends_with(".trigger") {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ApexTrigger xmlns=\"http://soap.sforce.com/2006/04/metadata\">\n    <apiVersion>62.0</apiVersion>\n    <status>Active</status>\n</ApexTrigger>\n"
+    } else {
+        return Err(format!("Unsupported companion metadata type for {rel_path}"));
+    };
+    let meta_rel = format!("{rel_path}-meta.xml");
+    let meta_path = workspace_root.join(&meta_rel);
+    if let Some(parent) = meta_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&meta_path, body).map_err(|e| format!("Failed to write {meta_rel}: {e}"))?;
+    Ok(meta_rel)
+}
+
 /// Scaffolds a new Apex Class, Trigger, or LWC component with its required `-meta.xml`.
 pub fn scaffold_salesforce_component(
     workspace_root: &Path,
@@ -102,11 +121,7 @@ pub fn scaffold_salesforce_component(
         return Err("Component name must be alphanumeric/underscore (e.g. AccountService).".to_string());
     }
 
-    let base_dir = if workspace_root.join("force-app").exists() {
-        workspace_root.join("force-app").join("main").join("default")
-    } else {
-        workspace_root.join("force-app").join("main").join("default")
-    };
+    let base_dir = workspace_root.join("force-app").join("main").join("default");
 
     match kind {
         "apex-class" => {
@@ -198,5 +213,17 @@ mod tests {
         assert!(!is_production_org("DevSandbox", &orgs));
         assert!(is_production_org("MyProd", &orgs));
         assert!(is_production_org("prod", &orgs));
+    }
+
+    #[test]
+    fn creates_missing_companion_meta_xml() {
+        let dir = std::env::temp_dir().join(format!("billes_meta_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rel = "force-app/main/default/classes/Sample.cls";
+        let created = create_missing_companion_meta(&dir, rel).unwrap();
+        assert_eq!(created, "force-app/main/default/classes/Sample.cls-meta.xml");
+        let content = fs::read_to_string(dir.join(&created)).unwrap();
+        assert!(content.contains("<ApexClass"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

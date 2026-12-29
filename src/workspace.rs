@@ -9,7 +9,9 @@ pub enum SfFileKind {
     ApexClass,
     ApexTrigger,
     FlowMetadata,
+    XmlMetadata,
     LwcComponent,
+    RustSource,
     ConfigJson,
     Markdown,
     Other,
@@ -22,14 +24,18 @@ impl SfFileKind {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_lowercase();
-        if name.ends_with(".cls") {
+        if name.ends_with(".cls") || name.ends_with(".apex") {
             Self::ApexClass
         } else if name.ends_with(".trigger") {
             Self::ApexTrigger
         } else if name.ends_with(".flow-meta.xml") {
             Self::FlowMetadata
+        } else if name.ends_with(".xml") {
+            Self::XmlMetadata
         } else if name.ends_with(".js") || name.ends_with(".html") || name.ends_with(".css") || name.ends_with(".ts") || name.ends_with(".tsx") {
             Self::LwcComponent
+        } else if name.ends_with(".rs") || name.ends_with(".toml") {
+            Self::RustSource
         } else if name.ends_with(".json") {
             Self::ConfigJson
         } else if name.ends_with(".md") {
@@ -44,19 +50,24 @@ impl SfFileKind {
             Self::ApexClass => "APEX",
             Self::ApexTrigger => "TRIG",
             Self::FlowMetadata => "FLOW",
+            Self::XmlMetadata => "XML",
             Self::LwcComponent => "LWC",
+            Self::RustSource => "RUST",
             Self::ConfigJson => "JSON",
             Self::Markdown => "MD",
             Self::Other => "FILE",
         }
     }
 
+    #[allow(dead_code)]
     pub fn icon(&self) -> &'static str {
         match self {
             Self::ApexClass => "CLS",
             Self::ApexTrigger => "TRG",
             Self::FlowMetadata => "FLW",
+            Self::XmlMetadata => "XML",
             Self::LwcComponent => "LWC",
+            Self::RustSource => "RS",
             Self::ConfigJson => "{}",
             Self::Markdown => "MD",
             Self::Other => "·",
@@ -89,10 +100,25 @@ pub struct GitFileChange {
     pub staged: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct GitCommitEntry {
+    pub hash: String,
+    pub author: String,
+    pub when: String,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GitSummary {
+    pub is_repo: bool,
+    pub user_name: String,
+    pub user_email: String,
+    pub has_upstream: bool,
     pub branch: String,
     pub branches: Vec<String>,
+    pub remotes: Vec<String>,
+    pub stashes: Vec<String>,
+    pub commits: Vec<GitCommitEntry>,
     pub modified_count: usize,
     pub added_count: usize,
     pub statuses: HashMap<String, char>,
@@ -104,6 +130,7 @@ pub struct FlowNodeSummary {
     pub tag: String,
     pub name: String,
     pub label: String,
+    pub line: usize,
 }
 
 pub fn scan_workspace_files(root: &Path, limit: usize) -> Vec<WorkspaceFile> {
@@ -216,7 +243,35 @@ pub fn default_expanded_dirs(nodes: &[ExplorerNode]) -> HashSet<String> {
 }
 
 pub fn load_git_summary(root: &Path) -> GitSummary {
-    let mut summary = GitSummary::default();
+    let mut summary = GitSummary {
+        is_repo: Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(root)
+            .output()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true"),
+        ..Default::default()
+    };
+
+    if let Ok(out) = Command::new("git")
+        .args(["config", "user.name"])
+        .current_dir(root)
+        .output()
+        && out.status.success() {
+            summary.user_name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        }
+    if let Ok(out) = Command::new("git")
+        .args(["config", "user.email"])
+        .current_dir(root)
+        .output()
+        && out.status.success() {
+            summary.user_email = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        }
+
+    if !summary.is_repo {
+        summary.branch = "no-git".to_string();
+        return summary;
+    }
+
     if let Ok(out) = Command::new("git")
         .args(["branch", "--show-current"])
         .current_dir(root)
@@ -227,6 +282,12 @@ pub fn load_git_summary(root: &Path) -> GitSummary {
     if summary.branch.is_empty() {
         summary.branch = "main".to_string();
     }
+
+    summary.has_upstream = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| o.status.success());
 
     if let Ok(out) = Command::new("git")
         .args(["branch", "--format=%(refname:short)"])
@@ -271,6 +332,55 @@ pub fn load_git_summary(root: &Path) -> GitSummary {
             });
         }
     }
+
+    if let Ok(out) = Command::new("git")
+        .args(["remote", "-v"])
+        .current_dir(root)
+        .output()
+    {
+        let mut seen = HashSet::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(name), Some(url)) = (parts.next(), parts.next()) {
+                let entry = format!("{name}  {url}");
+                if seen.insert(entry.clone()) {
+                    summary.remotes.push(entry);
+                }
+            }
+        }
+    }
+
+    if let Ok(out) = Command::new("git")
+        .args(["stash", "list", "--oneline", "-n", "15"])
+        .current_dir(root)
+        .output()
+    {
+        summary.stashes = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+    }
+
+    if let Ok(out) = Command::new("git")
+        .args(["log", "-n", "20", "--pretty=format:%h|%an|%ar|%s"])
+        .current_dir(root)
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut parts = line.splitn(4, '|');
+            if let (Some(hash), Some(author), Some(when), Some(message)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                summary.commits.push(GitCommitEntry {
+                    hash: hash.to_string(),
+                    author: author.to_string(),
+                    when: when.to_string(),
+                    message: message.to_string(),
+                });
+            }
+        }
+    }
     summary
 }
 
@@ -302,10 +412,12 @@ pub fn parse_flow_nodes(xml: &str) -> Vec<FlowNodeSummary> {
                 let block = &xml[abs_start..abs_start + end_idx];
                 let name = extract_xml_tag(block, "name").unwrap_or_else(|| tag.to_string());
                 let label = extract_xml_tag(block, "label").unwrap_or_else(|| name.clone());
+                let line = xml[..cursor + start_idx].bytes().filter(|&b| b == b'\n').count() + 1;
                 nodes.push(FlowNodeSummary {
                     tag: tag.to_string(),
                     name,
                     label,
+                    line,
                 });
                 cursor = abs_start + end_idx + close.len();
             } else {
@@ -348,8 +460,10 @@ mod tests {
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].tag, "decisions");
         assert_eq!(nodes[0].label, "Check Revenue");
+        assert_eq!(nodes[0].line, 3);
         assert_eq!(nodes[1].tag, "recordUpdates");
         assert_eq!(nodes[1].name, "Set_Gold_Tier");
+        assert_eq!(nodes[1].line, 4);
     }
 
     #[test]
@@ -357,7 +471,9 @@ mod tests {
         assert_eq!(SfFileKind::from_path(Path::new("AccountHandler.cls")), SfFileKind::ApexClass);
         assert_eq!(SfFileKind::from_path(Path::new("AccountTrigger.trigger")), SfFileKind::ApexTrigger);
         assert_eq!(SfFileKind::from_path(Path::new("TierFlow.flow-meta.xml")), SfFileKind::FlowMetadata);
+        assert_eq!(SfFileKind::from_path(Path::new("AccountHandler.cls-meta.xml")), SfFileKind::XmlMetadata);
         assert_eq!(SfFileKind::from_path(Path::new("accountCard.js")), SfFileKind::LwcComponent);
+        assert_eq!(SfFileKind::from_path(Path::new("src/main.rs")), SfFileKind::RustSource);
     }
 
     #[test]

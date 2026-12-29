@@ -5,7 +5,7 @@ edition = "2024"
 description = "Bille's IDE — Agent-first Salesforce IDE built with Rust and eframe/egui (GPU-UI)"
 
 [dependencies]
-eframe = "0.31"
+eframe = { version = "0.31", features = ["wgpu"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkdir = "2"
@@ -15,3 +15,9 @@ regex = "1"
 notify = "8"
 portable-pty = "0.9"
 imara-diff = "0.1"
+ureq = { version = "2", features = ["json"] }
+aes-gcm = "0.10"
+billes-harness-adapter = { path = "../SF agent harness/crates/billes-harness-adapter" }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

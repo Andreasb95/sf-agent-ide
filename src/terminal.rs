@@ -101,7 +101,7 @@ fn strip_ansi_sequences(s: &str) -> String {
                 }
             } else if chars.peek() == Some(&']') {
                 chars.next();
-                while let Some(nc) = chars.next() {
+                for nc in chars.by_ref() {
                     if nc == '\x07' {
                         break;
                     }
