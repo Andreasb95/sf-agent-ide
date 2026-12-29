@@ -811,8 +811,10 @@ impl Render for BilleWorkspace {
             )
             .child(
                 h_flex()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
+                    .items_stretch()
                     .child(
                         v_flex()
                             .w(px(44.0))
@@ -940,7 +942,7 @@ impl Render for BilleWorkspace {
                                     ),
                             ),
                     )
-                    .child(div().flex_1().min_h_0().child(self.dock_area.clone())),
+                    .child(div().flex_1().h_full().min_h_0().min_w_0().child(self.dock_area.clone())),
             )
             .child(
                 StatusBar::new()
