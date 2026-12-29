@@ -211,7 +211,7 @@ impl Render for EvalsPanel {
                                         .text_color(theme.muted_foreground),
                                 )
                             })
-                            .children(state.eval_scenarios.into_iter().map(|sc| {
+                            .children(state.eval_scenarios.iter().map(|sc| {
                                 let store_one = self.store.clone();
                                 let sc_id = sc.id.clone();
                                 let (badge_txt, badge_col) = match sc.last_passed {
@@ -241,7 +241,7 @@ impl Render for EvalsPanel {
                                                     .gap_2()
                                                     .items_center()
                                                     .child(
-                                                        Label::new(sc.title)
+                                                        Label::new(sc.title.clone())
                                                             .text_xs()
                                                             .font_semibold()
                                                             .text_color(theme.foreground),
@@ -255,7 +255,7 @@ impl Render for EvalsPanel {
                                                     }),
                                             )
                                             .child(
-                                                Label::new(sc.feature_request)
+                                                Label::new(sc.feature_request.clone())
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground),
                                             ),
@@ -304,7 +304,7 @@ impl Render for EvalsPanel {
                                     .font_semibold()
                                     .text_color(teal()),
                             )
-                            .when_some(state.eval_report_path, |el, path| {
+                            .when_some(state.eval_report_path.as_ref(), |el, path| {
                                 el.child(
                                     div()
                                         .p_2()
@@ -319,7 +319,7 @@ impl Render for EvalsPanel {
                                         ),
                                 )
                             })
-                            .when_some(state.eval_error, |el, err| {
+                            .when_some(state.eval_error.as_ref(), |el, err| {
                                 el.child(
                                     div()
                                         .p_2()
@@ -327,7 +327,7 @@ impl Render for EvalsPanel {
                                         .bg(theme.background)
                                         .border_1()
                                         .border_color(danger_col())
-                                        .child(Label::new(err).text_xs().text_color(danger_col())),
+                                        .child(Label::new(err.clone()).text_xs().text_color(danger_col())),
                                 )
                             })
                             .when(state.eval_progress_log.is_empty(), |el| {
@@ -337,8 +337,8 @@ impl Render for EvalsPanel {
                                         .text_color(theme.muted_foreground),
                                 )
                             })
-                            .children(state.eval_progress_log.into_iter().map(|line| {
-                                Label::new(line)
+                            .children(state.eval_progress_log.iter().map(|line| {
+                                Label::new(line.clone())
                                     .text_xs()
                                     .text_color(theme.foreground)
                             })),

@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::collections::VecDeque;
+
 use billes_harness_adapter::{FactoryJob, FactoryJobStatus, FactoryWorkerStatus};
 use async_channel::Sender;
 use gpui_kit::{Context, EventEmitter};
@@ -60,6 +63,8 @@ pub struct RecordedEvent {
     pub event: HarnessEvent,
 }
 
+pub const MAX_EVENT_LOG_LEN: usize = 2000;
+
 /// Pure, UI-independent state derived deterministically from `HarnessEvent`s.
 #[derive(Debug, Clone, Default)]
 pub struct HarnessStoreState {
@@ -95,15 +100,21 @@ pub struct HarnessStoreState {
     pub role_policies: Option<serde_json::Value>,
     pub routing_summary: Option<RoutingConfigSummary>,
     pub updater: HarnessUpdaterState,
-    pub event_log: Vec<RecordedEvent>,
+    pub event_log: VecDeque<RecordedEvent>,
     pub replay_cursor: Option<usize>,
 }
 
 impl HarnessStoreState {
     /// Deterministic state reducer: every incoming `HarnessEvent` mutates state purely.
     pub fn apply(&mut self, event: &HarnessEvent) {
-        let seq = self.event_log.len();
-        self.event_log.push(RecordedEvent {
+        let seq = self.event_log.back().map_or(0, |e| e.seq + 1);
+        if self.event_log.len() >= MAX_EVENT_LOG_LEN {
+            self.event_log.pop_front();
+            if let Some(cursor) = &mut self.replay_cursor {
+                *cursor = cursor.saturating_sub(1);
+            }
+        }
+        self.event_log.push_back(RecordedEvent {
             seq,
             level: event.level(),
             summary: event.summary(),
@@ -392,20 +403,20 @@ impl HarnessStoreState {
             .count()
     }
 
-    /// Reconstructs state at `replay_cursor` (or current state if `None`) for post-mortem replay.
-    pub fn state_at_replay(&self) -> Self {
+    /// Reconstructs state at `replay_cursor` (or borrows current state if `None`) for post-mortem replay.
+    pub fn state_at_replay(&self) -> Cow<'_, Self> {
         let Some(cursor) = self.replay_cursor else {
-            return self.clone();
+            return Cow::Borrowed(self);
         };
         let mut replayed = Self::default();
         let end = (cursor + 1).min(self.event_log.len());
-        for entry in &self.event_log[..end] {
+        for entry in self.event_log.iter().take(end) {
             replayed.apply_without_logging(&entry.event);
         }
-        replayed.event_log = self.event_log[..end].to_vec();
+        replayed.event_log = self.event_log.iter().take(end).cloned().collect();
         replayed.updater = self.updater.clone();
         replayed.replay_cursor = Some(cursor);
-        replayed
+        Cow::Owned(replayed)
     }
 }
 

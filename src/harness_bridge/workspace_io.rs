@@ -2,9 +2,14 @@ use super::events::{BridgeEvent, FolderPickPurpose};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 pub fn start_file_watcher(workspace: PathBuf, tx: Sender<BridgeEvent>) -> Option<RecommendedWatcher> {
+    let last_emit_ms = Arc::new(AtomicU64::new(0));
     let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
         if let Ok(ev) = res {
             if matches!(ev.kind, notify::EventKind::Access(_) | notify::EventKind::Other) {
@@ -22,7 +27,17 @@ pub fn start_file_watcher(workspace: PathBuf, tx: Sender<BridgeEvent>) -> Option
                     || s.contains("\\node_modules\\")
             });
             if !ignore {
-                let _ = tx.send(BridgeEvent::FilesChanged);
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                let prev = last_emit_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) >= 400
+                    && last_emit_ms
+                        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let _ = tx.send(BridgeEvent::FilesChanged);
+                }
             }
         }
     })

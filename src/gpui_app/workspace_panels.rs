@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Sizable, StyledExt,
@@ -20,7 +23,7 @@ use crate::agent::session::{AgentMode, SessionStore};
 use crate::harness_bridge::{BridgeEvent, spawn_run_unit_tests};
 use crate::lsp_dap::{DiagnosticItem, run_local_diagnostics};
 use crate::sf_devtools::run_local_metadata_preflight;
-use crate::sf_schema_cache::{OrgSchemaCache, apply_soql_suggestion, suggest_soql_at_end};
+use crate::sf_schema_cache::{OrgSchemaCache, SoqlSuggestionResult, apply_soql_suggestion, suggest_soql_at_end};
 use crate::terminal::PtyTerminalSession;
 use crate::test_suite::{TestFramework, TestStatus, TestSuiteGroup, discover_workspace_tests};
 use crate::workspace::{
@@ -32,6 +35,7 @@ use super::theme::{cobalt, danger_col, success_col, teal, warning_col};
 pub struct ExplorerPanel {
     pub workspace_root: PathBuf,
     pub files: Vec<WorkspaceFile>,
+    file_index: Rc<HashMap<String, WorkspaceFile>>,
     pub filter_input: Entity<InputState>,
     pub show_internal: bool,
     pub sf_mode: bool,
@@ -60,9 +64,17 @@ impl ExplorerPanel {
             }
         });
 
+        let file_index = Rc::new(
+            files
+                .iter()
+                .map(|f| (f.rel_path.clone(), f.clone()))
+                .collect::<HashMap<_, _>>(),
+        );
+
         Self {
             workspace_root,
             files,
+            file_index,
             filter_input,
             show_internal: false,
             sf_mode: false,
@@ -74,6 +86,12 @@ impl ExplorerPanel {
     }
 
     pub fn set_files(&mut self, files: Vec<WorkspaceFile>, cx: &mut Context<Self>) {
+        self.file_index = Rc::new(
+            files
+                .iter()
+                .map(|f| (f.rel_path.clone(), f.clone()))
+                .collect::<HashMap<_, _>>(),
+        );
         self.files = files;
         self.rebuild_tree(cx);
     }
@@ -140,7 +158,7 @@ impl Panel for ExplorerPanel {
 impl Render for ExplorerPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let files_map = self.files.clone();
+        let file_index = Rc::clone(&self.file_index);
         let on_open_file = std::rc::Rc::clone(&self.on_open_file);
 
         v_flex()
@@ -203,7 +221,7 @@ impl Render for ExplorerPanel {
                         } else {
                             IconName::File
                         };
-                        let found_file = files_map.iter().find(|f| f.rel_path == rel).cloned();
+                        let found_file = file_index.get(&rel).cloned();
                         let on_open = std::rc::Rc::clone(&on_open_file);
                         let (badge_txt, badge_col) = file_icon_badge(found_file.as_ref(), &rel, is_folder);
 
@@ -293,9 +311,19 @@ pub struct EditorPanel {
     pub editor: Entity<EditorState>,
     pub dirty: bool,
     pub diagnostics: Vec<DiagnosticItem>,
-    pub schema_cache: OrgSchemaCache,
+    pub schema_cache: Arc<OrgSchemaCache>,
+    soql_suggestions: Option<SoqlSuggestionResult>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+fn is_soql_capable_path(rel_path: &str) -> bool {
+    let lower_path = rel_path.to_ascii_lowercase();
+    lower_path.ends_with(".cls")
+        || lower_path.ends_with(".trigger")
+        || lower_path.ends_with(".apex")
+        || lower_path.ends_with(".soql")
+        || lower_path.ends_with(".sql")
 }
 
 impl EditorPanel {
@@ -309,6 +337,12 @@ impl EditorPanel {
         let lang = language_for_file(&file);
         let mut diagnostics = run_local_diagnostics(&file.rel_path, &content);
         diagnostics.extend(run_local_metadata_preflight(workspace_root, &file.rel_path, &content));
+        let schema_cache = Arc::new(OrgSchemaCache::default());
+        let soql_suggestions = if is_soql_capable_path(&file.rel_path) {
+            Some(suggest_soql_at_end(&content, &schema_cache))
+        } else {
+            None
+        };
 
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -329,6 +363,11 @@ impl EditorPanel {
                 let mut diags = run_local_diagnostics(&rel_path, &text);
                 diags.extend(run_local_metadata_preflight(&ws_root, &rel_path, &text));
                 this.diagnostics = diags;
+                this.soql_suggestions = if is_soql_capable_path(&rel_path) {
+                    Some(suggest_soql_at_end(&text, &this.schema_cache))
+                } else {
+                    None
+                };
                 cx.notify();
             }
         });
@@ -338,7 +377,8 @@ impl EditorPanel {
             editor,
             dirty: false,
             diagnostics,
-            schema_cache: OrgSchemaCache::default(),
+            schema_cache,
+            soql_suggestions,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub],
         }
@@ -413,18 +453,7 @@ impl Panel for EditorPanel {
 impl Render for EditorPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let lower_path = self.file.rel_path.to_ascii_lowercase();
-        let is_soql_capable = lower_path.ends_with(".cls")
-            || lower_path.ends_with(".trigger")
-            || lower_path.ends_with(".apex")
-            || lower_path.ends_with(".soql")
-            || lower_path.ends_with(".sql");
-        let suggest = if is_soql_capable {
-            let txt = self.editor.read(cx).value().to_string();
-            Some(suggest_soql_at_end(&txt, &self.schema_cache))
-        } else {
-            None
-        };
+        let suggest = self.soql_suggestions.clone();
 
         v_flex()
             .size_full()

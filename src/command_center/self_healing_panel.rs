@@ -67,7 +67,7 @@ impl Render for SelfHealingQueuePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let active_state = self.store.read(cx).state.state_at_replay();
-        let proposals = active_state.self_healing;
+        let proposals = &active_state.self_healing;
 
         let pending_count = proposals.iter().filter(|p| p.resolved.is_none()).count();
         let applied_count = proposals.iter().filter(|p| p.resolved == Some(true)).count();

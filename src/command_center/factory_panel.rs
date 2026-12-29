@@ -27,9 +27,9 @@ enum StageState {
     Failed,
 }
 
-struct StageNode<'a> {
-    name: &'a str,
-    subtitle: &'a str,
+struct StageNode {
+    name: &'static str,
+    subtitle: SharedString,
     state: StageState,
 }
 
@@ -63,7 +63,8 @@ impl FactoryPanel {
         });
         let sub = cx.observe(&store, |_, _, cx| cx.notify());
 
-        // Lightweight 140ms animation ticker for flowing connector pulses & sparkline
+        // Lightweight 140ms animation ticker for flowing connector pulses & sparkline,
+        // only notifying the UI when at least one factory job or worker is active.
         let anim_task = cx.spawn_in(window, async move |weak_this, window| {
             loop {
                 window
@@ -71,8 +72,18 @@ impl FactoryPanel {
                     .timer(Duration::from_millis(140))
                     .await;
                 let res = weak_this.update(window, |this, cx| {
-                    this.anim_tick = this.anim_tick.wrapping_add(1);
-                    cx.notify();
+                    let st = &this.store.read(cx).state;
+                    let has_active = st.factory_worker.running
+                        || st.factory_jobs.iter().any(|j| {
+                            matches!(
+                                j.status,
+                                FactoryJobStatus::Running | FactoryJobStatus::PrOpened
+                            )
+                        });
+                    if has_active {
+                        this.anim_tick = this.anim_tick.wrapping_add(1);
+                        cx.notify();
+                    }
                 });
                 if res.is_err() {
                     break;
@@ -124,60 +135,60 @@ impl Panel for FactoryPanel {
     }
 }
 
-fn job_stages(job: &FactoryJob, anim_tick: u64) -> Vec<StageNode<'static>> {
+fn job_stages(job: &FactoryJob, anim_tick: u64) -> Vec<StageNode> {
     let pct = 55 + ((anim_tick * 7) % 40);
     match job.status {
         FactoryJobStatus::Queued => vec![
-            StageNode { name: "Spec Intake", subtitle: "QUEUED", state: StageState::PendingGate },
-            StageNode { name: "Code Synthesis", subtitle: "QUEUED", state: StageState::Queued },
-            StageNode { name: "Unit & Integration", subtitle: "QUEUED", state: StageState::Queued },
-            StageNode { name: "SecOps Gate", subtitle: "QUEUED", state: StageState::Queued },
-            StageNode { name: "Canary / PR", subtitle: "QUEUED", state: StageState::Queued },
-            StageNode { name: "Production", subtitle: "QUEUED", state: StageState::Queued },
+            StageNode { name: "Spec Intake", subtitle: "QUEUED".into(), state: StageState::PendingGate },
+            StageNode { name: "Code Synthesis", subtitle: "QUEUED".into(), state: StageState::Queued },
+            StageNode { name: "Unit & Integration", subtitle: "QUEUED".into(), state: StageState::Queued },
+            StageNode { name: "SecOps Gate", subtitle: "QUEUED".into(), state: StageState::Queued },
+            StageNode { name: "Canary / PR", subtitle: "QUEUED".into(), state: StageState::Queued },
+            StageNode { name: "Production", subtitle: "QUEUED".into(), state: StageState::Queued },
         ],
         FactoryJobStatus::Running => vec![
-            StageNode { name: "Spec Intake", subtitle: "100%", state: StageState::Done },
-            StageNode { name: "Code Synthesis", subtitle: "DONE", state: StageState::Done },
+            StageNode { name: "Spec Intake", subtitle: "100%".into(), state: StageState::Done },
+            StageNode { name: "Code Synthesis", subtitle: "DONE".into(), state: StageState::Done },
             StageNode {
                 name: "Unit & Integration",
-                subtitle: Box::leak(format!("ACTIVE ({pct}%)").into_boxed_str()),
+                subtitle: SharedString::from(format!("ACTIVE ({pct}%)")),
                 state: StageState::Active,
             },
-            StageNode { name: "SecOps Gate", subtitle: "PENDING", state: StageState::PendingGate },
-            StageNode { name: "Canary / PR", subtitle: "QUEUED", state: StageState::Queued },
-            StageNode { name: "Production", subtitle: "QUEUED", state: StageState::Queued },
+            StageNode { name: "SecOps Gate", subtitle: "PENDING".into(), state: StageState::PendingGate },
+            StageNode { name: "Canary / PR", subtitle: "QUEUED".into(), state: StageState::Queued },
+            StageNode { name: "Production", subtitle: "QUEUED".into(), state: StageState::Queued },
         ],
         FactoryJobStatus::PrOpened | FactoryJobStatus::DraftPr => vec![
-            StageNode { name: "Spec Intake", subtitle: "100%", state: StageState::Done },
-            StageNode { name: "Code Synthesis", subtitle: "COMPLETE", state: StageState::Done },
-            StageNode { name: "Unit & Integration", subtitle: "PASS 100%", state: StageState::Done },
-            StageNode { name: "SecOps Gate", subtitle: "CLEAN", state: StageState::Done },
-            StageNode { name: "Canary / PR", subtitle: "PR OPEN", state: StageState::Active },
-            StageNode { name: "Production", subtitle: "DEPLOYING", state: StageState::PendingGate },
+            StageNode { name: "Spec Intake", subtitle: "100%".into(), state: StageState::Done },
+            StageNode { name: "Code Synthesis", subtitle: "COMPLETE".into(), state: StageState::Done },
+            StageNode { name: "Unit & Integration", subtitle: "PASS 100%".into(), state: StageState::Done },
+            StageNode { name: "SecOps Gate", subtitle: "CLEAN".into(), state: StageState::Done },
+            StageNode { name: "Canary / PR", subtitle: "PR OPEN".into(), state: StageState::Active },
+            StageNode { name: "Production", subtitle: "DEPLOYING".into(), state: StageState::PendingGate },
         ],
         FactoryJobStatus::Completed => vec![
-            StageNode { name: "Spec Intake", subtitle: "100%", state: StageState::Done },
-            StageNode { name: "Code Synthesis", subtitle: "COMPLETE", state: StageState::Done },
-            StageNode { name: "Unit & Integration", subtitle: "PASS 100%", state: StageState::Done },
-            StageNode { name: "SecOps Gate", subtitle: "PASSED", state: StageState::Done },
-            StageNode { name: "Canary / PR", subtitle: "PROMOTED", state: StageState::Done },
-            StageNode { name: "Production", subtitle: "LIVE 100%", state: StageState::Done },
+            StageNode { name: "Spec Intake", subtitle: "100%".into(), state: StageState::Done },
+            StageNode { name: "Code Synthesis", subtitle: "COMPLETE".into(), state: StageState::Done },
+            StageNode { name: "Unit & Integration", subtitle: "PASS 100%".into(), state: StageState::Done },
+            StageNode { name: "SecOps Gate", subtitle: "PASSED".into(), state: StageState::Done },
+            StageNode { name: "Canary / PR", subtitle: "PROMOTED".into(), state: StageState::Done },
+            StageNode { name: "Production", subtitle: "LIVE 100%".into(), state: StageState::Done },
         ],
         FactoryJobStatus::Failed => vec![
-            StageNode { name: "Spec Intake", subtitle: "100%", state: StageState::Done },
-            StageNode { name: "Code Synthesis", subtitle: "COMPLETE", state: StageState::Done },
-            StageNode { name: "Unit & Integration", subtitle: "FAILED", state: StageState::Failed },
-            StageNode { name: "SecOps Gate", subtitle: "BLOCKED", state: StageState::Queued },
-            StageNode { name: "Canary / PR", subtitle: "SKIPPED", state: StageState::Queued },
-            StageNode { name: "Production", subtitle: "SKIPPED", state: StageState::Queued },
+            StageNode { name: "Spec Intake", subtitle: "100%".into(), state: StageState::Done },
+            StageNode { name: "Code Synthesis", subtitle: "COMPLETE".into(), state: StageState::Done },
+            StageNode { name: "Unit & Integration", subtitle: "FAILED".into(), state: StageState::Failed },
+            StageNode { name: "SecOps Gate", subtitle: "BLOCKED".into(), state: StageState::Queued },
+            StageNode { name: "Canary / PR", subtitle: "SKIPPED".into(), state: StageState::Queued },
+            StageNode { name: "Production", subtitle: "SKIPPED".into(), state: StageState::Queued },
         ],
         FactoryJobStatus::Cancelled | FactoryJobStatus::Unknown => vec![
-            StageNode { name: "Spec Intake", subtitle: "CANCELLED", state: StageState::Queued },
-            StageNode { name: "Code Synthesis", subtitle: "-", state: StageState::Queued },
-            StageNode { name: "Unit & Integration", subtitle: "-", state: StageState::Queued },
-            StageNode { name: "SecOps Gate", subtitle: "-", state: StageState::Queued },
-            StageNode { name: "Canary / PR", subtitle: "-", state: StageState::Queued },
-            StageNode { name: "Production", subtitle: "-", state: StageState::Queued },
+            StageNode { name: "Spec Intake", subtitle: "CANCELLED".into(), state: StageState::Queued },
+            StageNode { name: "Code Synthesis", subtitle: "-".into(), state: StageState::Queued },
+            StageNode { name: "Unit & Integration", subtitle: "-".into(), state: StageState::Queued },
+            StageNode { name: "SecOps Gate", subtitle: "-".into(), state: StageState::Queued },
+            StageNode { name: "Canary / PR", subtitle: "-".into(), state: StageState::Queued },
+            StageNode { name: "Production", subtitle: "-".into(), state: StageState::Queued },
         ],
     }
 }
@@ -186,8 +197,8 @@ impl Render for FactoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let state = self.store.read(cx).state.state_at_replay();
-        let worker = state.factory_worker;
-        let jobs = state.factory_jobs;
+        let worker = state.factory_worker.clone();
+        let jobs = state.factory_jobs.clone();
         let tick = self.anim_tick;
 
         let total_jobs = jobs.len();

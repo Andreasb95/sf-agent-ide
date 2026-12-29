@@ -77,8 +77,7 @@ impl Panel for QuarantineInspectorPanel {
 impl Render for QuarantineInspectorPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let active_state = self.store.read(cx).state.state_at_replay();
-        let items = active_state.quarantine;
+        let items = self.store.read(cx).state.state_at_replay().quarantine.clone();
 
         let selected = self
             .selected_id

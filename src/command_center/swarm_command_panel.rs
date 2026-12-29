@@ -69,7 +69,7 @@ impl Render for SwarmCommandPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let active_state = self.store.read(cx).state.state_at_replay();
-        let agents = active_state.agents;
+        let agents = &active_state.agents;
         let running_count = agents
             .iter()
             .filter(|a| a.status == AgentStatus::Running)

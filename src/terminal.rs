@@ -54,7 +54,10 @@ impl PtyTerminalSession {
                         if let Ok(mut guard) = output_clone.lock() {
                             guard.push_str(&chunk);
                             if guard.len() > 64_000 {
-                                let drain = guard.len() - 48_000;
+                                let mut drain = guard.len() - 48_000;
+                                while drain < guard.len() && !guard.is_char_boundary(drain) {
+                                    drain += 1;
+                                }
                                 guard.drain(..drain);
                             }
                         }
