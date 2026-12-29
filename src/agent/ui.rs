@@ -81,10 +81,60 @@ pub struct AiPanelViewState<'a> {
     pub file_picker_query: &'a mut String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChatRoleFilter {
+    #[default]
+    All,
+    User,
+    Agent,
+    Code,
+}
+
+impl ChatRoleFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::User => "User",
+            Self::Agent => "Agent",
+            Self::Code => "Code",
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ChatSearchState {
+    open: bool,
+    query: String,
+    role_filter: ChatRoleFilter,
+    focus_requested: bool,
+}
+
+impl ChatSearchState {
+    fn is_filter_active(&self) -> bool {
+        self.open && (!self.query.trim().is_empty() || self.role_filter != ChatRoleFilter::All)
+    }
+
+    fn reset_filter(&mut self) {
+        self.query.clear();
+        self.role_filter = ChatRoleFilter::All;
+    }
+}
+
 pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPanelActions {
     let mut actions = AiPanelActions::default();
     let p = state.p;
     let divider = state.divider;
+    let search_id = ui.id().with("agent_chat_search_state");
+    let mut search_state = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<ChatSearchState>(search_id).unwrap_or_default());
+
+    if ui.rect_contains_pointer(ui.max_rect())
+        && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
+    {
+        search_state.open = true;
+        search_state.focus_requested = true;
+    }
 
     // 1. Header: Title + Segmented Mode Switch + Thread Bar
     egui::Frame::new()
@@ -107,6 +157,23 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                         ],
                         p,
                     );
+                    if crate::ui::components::icon_text_button(
+                        ui,
+                        crate::ui::icons::UiIcon::Search,
+                        "Find",
+                        search_state.open,
+                        p,
+                    )
+                    .on_hover_text("Search & filter messages in current thread (Ctrl+F)")
+                    .clicked()
+                    {
+                        search_state.open = !search_state.open;
+                        if search_state.open {
+                            search_state.focus_requested = true;
+                        } else {
+                            search_state.reset_filter();
+                        }
+                    }
                 });
             });
             ui.add_space(4.0);
@@ -341,6 +408,11 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                             });
                         });
                     });
+            }
+
+            if search_state.open {
+                ui.add_space(4.0);
+                render_chat_search_bar(ui, p, divider, &state.store.active().messages, &mut search_state);
             }
         });
 
@@ -751,10 +823,14 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                         state.busy,
                         state.routing_config,
                         state.selected_profile,
+                        &mut search_state,
                         &mut actions,
                     );
                 });
         });
+
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(search_id, search_state));
 
     actions
 }
@@ -771,6 +847,7 @@ fn render_session_body(
     busy: bool,
     _routing_config: Option<&RoutingConfigSummary>,
     _selected_profile: &mut String,
+    search_state: &mut ChatSearchState,
     actions: &mut AiPanelActions,
 ) {
     // 0. Starter Prompts when thread only has welcome message
@@ -1027,12 +1104,30 @@ fn render_session_body(
     } else {
         None
     };
+    let filter_active = search_state.is_filter_active();
     let msg_count = session.messages.len();
+    let mut shown_count = 0usize;
     for (idx, (role, text)) in session.messages.iter().enumerate() {
+        if filter_active
+            && !message_matches_chat_filter(role, text, &search_state.query, search_state.role_filter)
+        {
+            continue;
+        }
+        shown_count += 1;
+        let query_hits = if filter_active {
+            count_case_insensitive_hits(text, &search_state.query)
+        } else {
+            0
+        };
         let is_user = role == "User";
+        let frame_stroke = if query_hits > 0 {
+            Stroke::new(1.0_f32, p.accent_cyan.gamma_multiply(0.55))
+        } else {
+            Stroke::new(1.0_f32, divider)
+        };
         egui::Frame::new()
             .fill(if is_user { p.surface_high } else { p.surface_low })
-            .stroke(Stroke::new(1.0_f32, divider))
+            .stroke(frame_stroke)
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
@@ -1043,6 +1138,14 @@ fn render_session_body(
                             .strong()
                             .size(10.5),
                     );
+                    if query_hits > 0 {
+                        let hit_lbl = if query_hits == 1 {
+                            "1 hit".to_string()
+                        } else {
+                            format!("{query_hits} hits")
+                        };
+                        ui.monospace(RichText::new(hit_lbl).color(p.accent_cyan).size(9.5));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Copy").on_hover_text("Copy message").clicked() {
                             actions.copy_text = Some(text.clone());
@@ -1060,6 +1163,29 @@ fn render_session_body(
                 ui.add_space(2.0);
                 render_markdown_message(ui, p, divider, text, actions);
                 render_mentioned_file_chips(ui, p, text, files, files_fingerprint, actions);
+            });
+        ui.add_space(6.0);
+    }
+
+    if filter_active && shown_count == 0 && !session.messages.is_empty() {
+        egui::Frame::new()
+            .fill(p.surface_low)
+            .stroke(Stroke::new(1.0_f32, divider))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("No messages match the current search or filter.")
+                            .color(p.on_surface_variant)
+                            .size(10.5),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Reset Filter").clicked() {
+                            search_state.reset_filter();
+                        }
+                    });
+                });
             });
         ui.add_space(6.0);
     }
@@ -1718,4 +1844,187 @@ mod tests {
         let _ = cache.get_or_extract("Check src/main.rs item 0", &files, fp, 6);
         assert_eq!(cache.misses, MENTION_CACHE_CAP + 2);
     }
+
+    #[test]
+    fn chat_search_counts_case_insensitive_hits_without_overlap() {
+        assert_eq!(count_case_insensitive_hits("Apex class apex APEX", "apex"), 3);
+        assert_eq!(count_case_insensitive_hits("aaaa", "aa"), 2);
+        assert_eq!(count_case_insensitive_hits("Hello world", "   "), 0);
+        assert_eq!(count_case_insensitive_hits("Hello world", "missing"), 0);
+    }
+
+    #[test]
+    fn chat_search_filters_by_role_code_and_query() {
+        let messages = vec![
+            ("User".to_string(), "Please inspect AccountService.cls".to_string()),
+            (
+                "Agent".to_string(),
+                "Here is the fix:\n```apex\npublic class AccountService {}\n```".to_string(),
+            ),
+            ("Agent".to_string(), "All checks passed.".to_string()),
+        ];
+
+        assert!(message_matches_chat_filter(
+            &messages[0].0,
+            &messages[0].1,
+            "accountservice",
+            ChatRoleFilter::User
+        ));
+        assert!(!message_matches_chat_filter(
+            &messages[0].0,
+            &messages[0].1,
+            "",
+            ChatRoleFilter::Agent
+        ));
+        assert!(message_matches_chat_filter(
+            &messages[1].0,
+            &messages[1].1,
+            "public class",
+            ChatRoleFilter::Code
+        ));
+        assert!(!message_matches_chat_filter(
+            &messages[2].0,
+            &messages[2].1,
+            "",
+            ChatRoleFilter::Code
+        ));
+
+        let (matched, hits) = summarize_chat_filter(&messages, "AccountService", ChatRoleFilter::All);
+        assert_eq!((matched, hits), (2, 2));
+    }
+}
+
+fn message_has_code_block(text: &str) -> bool {
+    text.contains("```")
+}
+
+fn count_case_insensitive_hits(haystack: &str, needle: &str) -> usize {
+    let trimmed = needle.trim();
+    if trimmed.is_empty() || haystack.is_empty() {
+        return 0;
+    }
+    let hay_lower = haystack.to_lowercase();
+    let needle_lower = trimmed.to_lowercase();
+    hay_lower.match_indices(&needle_lower).count()
+}
+
+fn message_matches_chat_filter(
+    role: &str,
+    text: &str,
+    query: &str,
+    role_filter: ChatRoleFilter,
+) -> bool {
+    let role_ok = match role_filter {
+        ChatRoleFilter::All => true,
+        ChatRoleFilter::User => role == "User",
+        ChatRoleFilter::Agent => role != "User",
+        ChatRoleFilter::Code => message_has_code_block(text),
+    };
+    if !role_ok {
+        return false;
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    count_case_insensitive_hits(text, trimmed) > 0
+        || count_case_insensitive_hits(role, trimmed) > 0
+}
+
+fn summarize_chat_filter(
+    messages: &[(String, String)],
+    query: &str,
+    role_filter: ChatRoleFilter,
+) -> (usize, usize) {
+    let mut matched_msgs = 0usize;
+    let mut total_hits = 0usize;
+    for (role, text) in messages {
+        if message_matches_chat_filter(role, text, query, role_filter) {
+            matched_msgs += 1;
+            total_hits += count_case_insensitive_hits(text, query);
+        }
+    }
+    (matched_msgs, total_hits)
+}
+
+fn render_chat_search_bar(
+    ui: &mut egui::Ui,
+    p: CobaltForgePalette,
+    divider: egui::Color32,
+    messages: &[(String, String)],
+    search_state: &mut ChatSearchState,
+) {
+    egui::Frame::new()
+        .fill(p.surface_low)
+        .stroke(Stroke::new(1.0_f32, divider))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                crate::ui::icons::icon(ui, crate::ui::icons::UiIcon::Search, 12.0, p.accent_cyan);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut search_state.query)
+                        .desired_width((ui.available_width() - 32.0).max(120.0))
+                        .hint_text("Search messages, code, or paths..."),
+                );
+                if search_state.focus_requested {
+                    resp.request_focus();
+                    search_state.focus_requested = false;
+                }
+                if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if !search_state.query.is_empty() {
+                        search_state.query.clear();
+                    } else {
+                        search_state.open = false;
+                        search_state.reset_filter();
+                    }
+                }
+                if ui
+                    .small_button("×")
+                    .on_hover_text(if search_state.query.is_empty() {
+                        "Close search bar (Esc)"
+                    } else {
+                        "Clear search query (Esc)"
+                    })
+                    .clicked()
+                {
+                    if search_state.query.is_empty() {
+                        search_state.open = false;
+                        search_state.reset_filter();
+                    } else {
+                        search_state.query.clear();
+                    }
+                }
+            });
+
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                for filter in [
+                    ChatRoleFilter::All,
+                    ChatRoleFilter::User,
+                    ChatRoleFilter::Agent,
+                    ChatRoleFilter::Code,
+                ] {
+                    let selected = search_state.role_filter == filter;
+                    if ui.selectable_label(selected, filter.label()).clicked() {
+                        search_state.role_filter = filter;
+                    }
+                }
+
+                if search_state.is_filter_active() {
+                    let (matched, hits) =
+                        summarize_chat_filter(messages, &search_state.query, search_state.role_filter);
+                    let total = messages.len();
+                    let summary = if hits > 0 {
+                        format!("{matched}/{total} · {hits} hits")
+                    } else {
+                        format!("{matched}/{total} msgs")
+                    };
+                    let col = if matched > 0 { p.accent_cyan } else { p.warning };
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.monospace(RichText::new(summary).color(col).size(9.5));
+                    });
+                }
+            });
+        });
 }
