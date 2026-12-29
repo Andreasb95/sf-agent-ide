@@ -4,6 +4,7 @@ mod app;
 mod code_index;
 mod deploy_workflow;
 mod editor;
+mod env_doctor;
 mod harness_bridge;
 mod lsp_dap;
 mod lwc_validator;
@@ -35,7 +36,37 @@ mod workspace;
 use app::SfAgentIdeApp;
 use std::path::PathBuf;
 
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            let dir = PathBuf::from(home).join(".billes-ide").join("crashes");
+            let _ = std::fs::create_dir_all(&dir);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let path = dir.join(format!("crash-{ts}.log"));
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_string());
+            let report = format!(
+                "Bille's IDE Crash Report\nTimestamp: {ts}\nLocation: {location}\nMessage: {msg}\n"
+            );
+            let _ = std::fs::write(path, report);
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() -> eframe::Result<()> {
+    install_panic_hook();
     let workspace_root = std::env::args()
         .nth(1)
         .map(PathBuf::from)

@@ -159,14 +159,23 @@ impl SfApiClient {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, String> {
-        match self.rest_json_once(org, method, path, body) {
-            Ok(v) => Ok(v),
-            Err(err) if is_session_expired_error(&err) => {
-                self.invalidate_session(org);
-                self.rest_json_once(org, method, path, body)
+        let mut refreshed = false;
+        for attempt in 0..3 {
+            match self.rest_json_once(org, method, path, body) {
+                Ok(v) => return Ok(v),
+                Err(err) if !refreshed && is_session_expired_error(&err) => {
+                    refreshed = true;
+                    self.invalidate_session(org);
+                }
+                Err(err) if attempt < 2 && is_retryable_sf_error(&err) => {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        250 * (attempt as u64 + 1) * 2,
+                    ));
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => Err(err),
         }
+        self.rest_json_once(org, method, path, body)
     }
 
     fn rest_json_once(
@@ -319,6 +328,14 @@ fn is_session_expired_error(err: &str) -> bool {
     err.contains("HTTP 401")
         || err.contains("INVALID_SESSION_ID")
         || err.contains("INVALID_AUTH_HEADER")
+}
+
+pub fn is_retryable_sf_error(err: &str) -> bool {
+    let l = err.to_ascii_lowercase();
+    l.contains("http 429:")
+        || l.contains("http 503:")
+        || l.contains("request_limit_exceeded")
+        || l.contains("server_unavailable")
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
@@ -670,5 +687,7 @@ mod tests {
         assert_eq!(parsed.total_size, 1);
         assert_eq!(parsed.columns, vec!["Id", "Name"]);
         assert_eq!(parsed.rows, vec![vec!["001xx000003DGbYAAW", "Acme Corp"]]);
+        assert!(is_retryable_sf_error("HTTP 429: REQUEST_LIMIT_EXCEEDED"));
+        assert!(!is_retryable_sf_error("HTTP 400: MALFORMED_QUERY"));
     }
 }

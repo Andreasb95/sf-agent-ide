@@ -306,6 +306,16 @@ fn download_and_stage_asset(
         download_path
     };
 
+    {
+        use std::io::Read;
+        let mut f = fs::File::open(&staged_binary)
+            .map_err(|e| format!("Failed to open staged update binary: {e}"))?;
+        let mut header = vec![0u8; 4096];
+        let n = f.read(&mut header).unwrap_or(0);
+        header.truncate(n);
+        validate_downloaded_binary_header(&header)?;
+    }
+
     Ok(StagedUpdate {
         version_tag: version_tag.to_string(),
         staged_binary,
@@ -491,6 +501,21 @@ if ($copied) {{
     }
 }
 
+pub fn validate_downloaded_binary_header(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 4096 {
+        return Err("Downloaded binary is unexpectedly small (< 4 KB)".to_string());
+    }
+    let is_pe = bytes.starts_with(b"MZ");
+    let is_elf = bytes.starts_with(b"\x7fELF");
+    let is_macho = bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
+        || bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]);
+    let is_zip = bytes.starts_with(b"PK\x03\x04");
+    if !(is_pe || is_elf || is_macho || is_zip) {
+        return Err("Downloaded payload failed executable/archive magic-header check".to_string());
+    }
+    Ok(())
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     const KB: f64 = 1024.0;
@@ -551,5 +576,15 @@ mod tests {
         if cfg!(target_os = "windows") {
             assert_eq!(picked.name, "sf-agent-ide.exe");
         }
+    }
+
+    #[test]
+    fn validates_executable_magic_headers() {
+        let mut fake_pe = vec![0u8; 8192];
+        fake_pe[0] = b'M';
+        fake_pe[1] = b'Z';
+        assert!(validate_downloaded_binary_header(&fake_pe).is_ok());
+        assert!(validate_downloaded_binary_header(b"MZ").is_err());
+        assert!(validate_downloaded_binary_header(&vec![0u8; 8192]).is_err());
     }
 }

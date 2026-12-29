@@ -453,6 +453,38 @@ impl SfAgentIdeApp {
                                         let col = if self.update_state.available_release.is_some() { p.primary } else { p.success };
                                         ui.label(RichText::new(msg).color(col).size(11.5));
                                     }
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.label(RichText::new("Environment Doctor & Diagnostics").strong().color(p.on_surface).size(12.5));
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.small_button("Run Environment Doctor").clicked() {
+                                            self.doctor_results = crate::env_doctor::run_environment_doctor(&self.ai_config);
+                                        }
+                                        if ui.small_button("Export Redacted Diagnostics").clicked() {
+                                            let checks = if self.doctor_results.is_empty() {
+                                                crate::env_doctor::run_environment_doctor(&self.ai_config)
+                                            } else {
+                                                self.doctor_results.clone()
+                                            };
+                                            match crate::env_doctor::export_diagnostics_bundle(&self.workspace_root, &self.logs, &checks) {
+                                                Ok(path) => {
+                                                    self.logs.push(format!("[diagnostics] Exported redacted bundle to {}", path.display()));
+                                                    self.update_state.status_message = Some(format!("Diagnostics saved: {}", path.display()));
+                                                }
+                                                Err(err) => {
+                                                    self.update_state.error_message = Some(err);
+                                                }
+                                            }
+                                        }
+                                    });
+                                    for item in &self.doctor_results {
+                                        let col = if item.ok { p.success } else { p.warning };
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.monospace(RichText::new(if item.ok { "[OK]" } else { "[WARN]" }).color(col).strong().size(10.5));
+                                            ui.label(RichText::new(&item.name).color(p.on_surface).size(11.0).strong());
+                                            ui.label(RichText::new(&item.detail).color(p.on_surface_variant).size(10.5));
+                                        });
+                                    }
                                 }
                             }
                         });

@@ -417,6 +417,7 @@ pub struct SfAgentIdeApp {
     gen_name: String,
     gen_sobject: String,
     perm_matrix_sobject: String,
+    doctor_results: Vec<crate::env_doctor::DoctorCheckItem>,
     test_filter_text: String,
     test_status_filter: Option<TestStatus>,
     selected_test_id: Option<String>,
@@ -870,6 +871,7 @@ impl SfAgentIdeApp {
             gen_name: "AccountLookupService".to_string(),
             gen_sobject: "Account".to_string(),
             perm_matrix_sobject: "Account".to_string(),
+            doctor_results: Vec::new(),
             test_filter_text: String::new(),
             test_status_filter: None,
             selected_test_id: None,
@@ -1091,6 +1093,7 @@ impl SfAgentIdeApp {
             diagnostics,
             flow_nodes,
             md_preview: false,
+            disk_changed_prompt: false,
             multi_cursor_ranges: Vec::new(),
         });
         self.active_diff = None;
@@ -1145,6 +1148,7 @@ impl SfAgentIdeApp {
                     diagnostics,
                     flow_nodes,
                     md_preview: false,
+                    disk_changed_prompt: false,
                     multi_cursor_ranges: Vec::new(),
                 });
                 self.active_tab = self.open_buffers.len() - 1;

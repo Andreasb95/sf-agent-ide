@@ -225,6 +225,23 @@ impl SfAgentIdeApp {
                 }
                 BridgeEvent::GitRefreshed | BridgeEvent::FilesChanged => {
                     needs_fs_refresh = true;
+                    for buf in &mut self.open_buffers {
+                        if buf.is_scratchpad {
+                            continue;
+                        }
+                        if let Ok(disk) = std::fs::read_to_string(&buf.file.abs_path)
+                            && disk != buf.buf.text_cache
+                        {
+                            if !buf.dirty {
+                                let prev = buf.buf.text_cache.clone();
+                                buf.buf.text_cache = disk;
+                                buf.buf.apply_edit(prev);
+                                buf.symbols = crate::editor::extract_symbols(&buf.buf.text_cache, &buf.file.kind);
+                            } else {
+                                buf.disk_changed_prompt = true;
+                            }
+                        }
+                    }
                 }
                 BridgeEvent::DiffLoaded { path, diff } => {
                     self.active_diff = Some((path, diff));

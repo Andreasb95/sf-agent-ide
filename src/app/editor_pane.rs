@@ -424,6 +424,52 @@ impl SfAgentIdeApp {
                 });
         }
 
+        if buf.disk_changed_prompt {
+            egui::Frame::new()
+                .fill(p.warning.gamma_multiply(0.14))
+                .stroke(egui::Stroke::new(1.0_f32, p.warning.gamma_multiply(0.6)))
+                .inner_margin(Margin::symmetric(12, 5))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("File changed on disk while buffer has unsaved edits.")
+                                .color(p.warning)
+                                .size(11.0)
+                                .strong(),
+                        );
+                        if ui.small_button("Reload from Disk").clicked() {
+                            if let Ok(disk) = std::fs::read_to_string(&buf.file.abs_path) {
+                                let prev = buf.buf.text_cache.clone();
+                                buf.buf.text_cache = disk;
+                                buf.buf.apply_edit(prev);
+                                buf.dirty = false;
+                                buf.symbols = extract_symbols(&buf.buf.text_cache, &buf.file.kind);
+                            }
+                            buf.disk_changed_prompt = false;
+                        }
+                        if ui.small_button("Keep Mine").clicked() {
+                            buf.disk_changed_prompt = false;
+                        }
+                    });
+                });
+        }
+
+        if buf.buf.text_cache.len() > 512 * 1024 {
+            egui::Frame::new()
+                .fill(p.surface_low)
+                .inner_margin(Margin::symmetric(12, 3))
+                .show(ui, |ui| {
+                    ui.monospace(
+                        RichText::new(format!(
+                            "Large file mode ({:.1} MB) — syntax highlighting paused for 120fps responsiveness",
+                            buf.buf.text_cache.len() as f64 / (1024.0 * 1024.0)
+                        ))
+                        .color(p.on_surface_variant)
+                        .size(10.0),
+                    );
+                });
+        }
+
         // Screen 2: Subtle Inline Bille's AI Suggestion Banner
         if show_ai_suggestion && matches!(buf.file.kind, SfFileKind::ApexClass | SfFileKind::RustSource) {
             let suggestion = if let Some(d) = buf.diagnostics.first() {
@@ -846,12 +892,21 @@ impl SfAgentIdeApp {
                                             {
                                                 (*cached_job).clone()
                                             } else {
-                                                let j = std::sync::Arc::new(highlight_code_for_file(
-                                                    text,
-                                                    &rel_path_copy,
-                                                    theme_preset,
-                                                    font_size,
-                                                ));
+                                                let j = if text.len() > 512 * 1024 {
+                                                    std::sync::Arc::new(egui::text::LayoutJob::simple(
+                                                        text.to_string(),
+                                                        egui::FontId::monospace(font_size),
+                                                        p.on_surface,
+                                                        f32::INFINITY,
+                                                    ))
+                                                } else {
+                                                    std::sync::Arc::new(highlight_code_for_file(
+                                                        text,
+                                                        &rel_path_copy,
+                                                        theme_preset,
+                                                        font_size,
+                                                    ))
+                                                };
                                                 ui.data_mut(|d| d.insert_temp(base_job_id, (base_key, j.clone())));
                                                 (*j).clone()
                                             };

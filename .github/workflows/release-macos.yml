@@ -1,0 +1,36 @@
+name: Release macOS Universal
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build Universal Binary
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/sf-agent-ide \
+            target/x86_64-apple-darwin/release/sf-agent-ide \
+            -output dist/sf-agent-ide
+          shasum -a 256 dist/sf-agent-ide > dist/sf-agent-ide-macos-universal.sha256
+      - name: Sign & Notarize (when Apple Developer secrets are configured)
+        if: env.APPLE_SIGNING_IDENTITY != ''
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          codesign --force --options runtime --sign "$APPLE_SIGNING_IDENTITY" dist/sf-agent-ide
+      - uses: actions/upload-artifact@v4
+        with:
+          name: billes-ide-macos-universal
+          path: dist/*

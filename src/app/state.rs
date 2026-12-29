@@ -26,6 +26,7 @@ pub(super) struct OpenBuffer {
     pub(super) diagnostics: Vec<DiagnosticItem>,
     pub(super) flow_nodes: Vec<FlowNodeSummary>,
     pub(super) md_preview: bool,
+    pub(super) disk_changed_prompt: bool,
     pub(super) multi_cursor_ranges: Vec<(usize, usize)>,
 }
 
