@@ -1,4 +1,4 @@
-# Bille's IDE (`sf-agent-ide`)
+# Bille's IDE (`billes-ide`)
 
 An agent-first, native **Salesforce & Polyglot IDE** built in Rust (`eframe`/`egui` + `wgpu` + `ropey`), featuring a Precision Futurism dark-first UI, integrated Salesforce DevTools cockpit, GPU Git Cockpit, and native integration with `billes-harness-adapter`.
 
@@ -17,13 +17,13 @@ cargo run --release
 
 # Or build the standalone binary
 cargo build --release
-.\target\release\sf-agent-ide.exe
+.\target\release\billes-ide.exe
 ```
 
 You can also pass a workspace path directly:
 
 ```powershell
-.\target\release\sf-agent-ide.exe "C:\path\to\your\sfdx-project"
+.\target\release\billes-ide.exe "C:\path\to\your\sfdx-project"
 ```
 
 ## Verification

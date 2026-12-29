@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "Bille's IDE — Agent-first Salesforce IDE built with Rust and eframe/egui (GPU-UI)"
 
+[[bin]]
+name = "billes-ide"
+path = "src/main.rs"
+
 [dependencies]
 eframe = { version = "0.31", features = ["wgpu"] }
 serde = { version = "1", features = ["derive"] }
