@@ -44,6 +44,10 @@ use workspace_panels::{
 };
 
 pub fn run(workspace_root: PathBuf) {
+    run_with_options(workspace_root, false);
+}
+
+pub fn run_with_options(workspace_root: PathBuf, demo_factory: bool) {
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
         gpui_kit::init(cx);
@@ -65,7 +69,7 @@ pub fn run(workspace_root: PathBuf) {
         };
 
         gpui_kit::open_window(window_options, cx, move |window, cx| {
-            cx.new(|cx| BilleWorkspace::new(workspace_root, window, cx))
+            cx.new(|cx| BilleWorkspace::new(workspace_root, demo_factory, window, cx))
         })
         .detach_and_log_err(cx);
     });
@@ -114,7 +118,12 @@ pub struct BilleWorkspace {
 }
 
 impl BilleWorkspace {
-    pub fn new(workspace_root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        workspace_root: PathBuf,
+        demo_factory: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut persisted = load_ide_state();
         persisted.last_workspace = Some(workspace_root.to_string_lossy().to_string());
         save_ide_state(&persisted);
@@ -320,6 +329,21 @@ impl BilleWorkspace {
         source_control.update(cx, |sc, _| {
             sc.git = initial_git.clone();
         });
+
+        if demo_factory {
+            harness_store.update(cx, |s, cx| {
+                for ev in mock_harness_sequence() {
+                    s.apply_event(ev, cx);
+                }
+            });
+            let p = factory_panel.clone();
+            let da = dock_area.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                da.update(cx, |area, cx| {
+                    area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                });
+            });
+        }
 
         let bridge_pump = Self::spawn_bridge_pump(rx, window, cx);
 

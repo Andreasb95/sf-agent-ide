@@ -66,8 +66,12 @@ fn install_panic_hook() {
 
 fn main() {
     install_panic_hook();
-    let workspace_root = std::env::args()
-        .nth(1)
+    let args: Vec<String> = std::env::args().collect();
+    let demo_factory = args.iter().any(|a| a == "--demo-factory");
+    let workspace_root = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with("--"))
         .map(PathBuf::from)
         .or_else(|| {
             let saved = harness_bridge::load_ide_state().last_workspace.map(PathBuf::from);
@@ -82,5 +86,5 @@ fn main() {
             }
         });
 
-    gpui_app::run(workspace_root);
+    gpui_app::run_with_options(workspace_root, demo_factory);
 }

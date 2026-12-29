@@ -178,7 +178,7 @@ pub fn render_mission_control_hud(
                                 .items_center()
                                 .when(idx > 0, |el| {
                                     el.child(
-                                        Label::new("→")
+                                        Label::new(if is_current { "──▶" } else { "→" })
                                             .text_xs()
                                             .text_color(if is_done || is_current {
                                                 col
