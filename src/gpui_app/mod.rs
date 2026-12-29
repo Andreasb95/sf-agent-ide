@@ -179,7 +179,7 @@ impl BilleWorkspace {
                 cx,
             )
         });
-        let git_cockpit = cx.new(|cx| GitCockpitPanel::new(workspace_root.clone(), tx.clone(), cx));
+        let git_cockpit = cx.new(|cx| GitCockpitPanel::new(workspace_root.clone(), tx.clone(), window, cx));
 
         let initial_file = files
             .iter()

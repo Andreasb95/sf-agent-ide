@@ -15,7 +15,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::git_cockpit::{CommitGraphNode, load_commit_graph};
+use crate::git_cockpit::{
+    CommitGraphNode, ReflogEntry, WorktreeEntry, compute_branch_salesforce_delta,
+    load_commit_graph, load_reflog, load_worktrees, suggest_conventional_commit,
+};
 use crate::harness_bridge::{
     BridgeEvent, SoqlResultData, spawn_git_command, spawn_sf_describe_sobject,
     spawn_sf_soql_query_with_api,
@@ -519,6 +522,23 @@ impl Render for SourceControlPanel {
                             })),
                     )
                     .child(
+                        Button::new("git-suggest")
+                            .small()
+                            .label("Suggest")
+                            .tooltip("Suggest conventional commit message from staged files")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let staged_paths: Vec<String> = this
+                                    .git
+                                    .changes
+                                    .iter()
+                                    .filter(|c| c.staged)
+                                    .map(|c| c.path.clone())
+                                    .collect();
+                                let suggestion = suggest_conventional_commit(&staged_paths, &this.git.branch);
+                                this.commit_input.update(cx, |st, cx| st.set_value(suggestion, window, cx));
+                            })),
+                    )
+                    .child(
                         Button::new("git-push")
                             .small()
                             .label("Push")
@@ -581,19 +601,54 @@ impl Render for SourceControlPanel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitCockpitTab {
+    Graph,
+    SfDelta,
+    Worktrees,
+    Reflog,
+}
+
 pub struct GitCockpitPanel {
     pub workspace_root: PathBuf,
     pub tx: Sender<BridgeEvent>,
+    pub active_tab: GitCockpitTab,
     pub graph: Vec<CommitGraphNode>,
+    pub base_ref_input: Entity<InputState>,
+    pub target_ref_input: Entity<InputState>,
+    pub sf_delta_files: Vec<String>,
+    pub worktrees: Vec<WorktreeEntry>,
+    pub reflog: Vec<ReflogEntry>,
     focus_handle: FocusHandle,
 }
 
 impl GitCockpitPanel {
-    pub fn new(workspace_root: PathBuf, tx: Sender<BridgeEvent>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        workspace_root: PathBuf,
+        tx: Sender<BridgeEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let base_ref_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Base ref (e.g. master)")
+                .default_value("master")
+        });
+        let target_ref_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Target ref (e.g. HEAD)")
+                .default_value("HEAD")
+        });
         let mut panel = Self {
             workspace_root,
             tx,
+            active_tab: GitCockpitTab::Graph,
             graph: Vec::new(),
+            base_ref_input,
+            target_ref_input,
+            sf_delta_files: Vec::new(),
+            worktrees: Vec::new(),
+            reflog: Vec::new(),
             focus_handle: cx.focus_handle(),
         };
         panel.refresh();
@@ -604,6 +659,25 @@ impl GitCockpitPanel {
         if let Ok(nodes) = load_commit_graph(&self.workspace_root, 60) {
             self.graph = nodes;
         }
+        if let Ok(wts) = load_worktrees(&self.workspace_root) {
+            self.worktrees = wts;
+        }
+        if let Ok(rl) = load_reflog(&self.workspace_root, 30) {
+            self.reflog = rl;
+        }
+        if let Ok(delta) = compute_branch_salesforce_delta(&self.workspace_root, "master", "HEAD") {
+            self.sf_delta_files = delta;
+        }
+    }
+
+    fn compute_delta(&mut self, cx: &mut Context<Self>) {
+        let base = self.base_ref_input.read(cx).value().trim().to_string();
+        let target = self.target_ref_input.read(cx).value().trim().to_string();
+        let base_ref = if base.is_empty() { "master" } else { base.as_str() };
+        let target_ref = if target.is_empty() { "HEAD" } else { target.as_str() };
+        self.sf_delta_files = compute_branch_salesforce_delta(&self.workspace_root, base_ref, target_ref)
+            .unwrap_or_default();
+        cx.notify();
     }
 }
 
@@ -635,7 +709,52 @@ impl Render for GitCockpitPanel {
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(Label::new("GIT COCKPIT — COMMIT GRAPH").font_semibold())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Label::new("GIT COCKPIT").font_semibold())
+                            .child(
+                                Button::new("gc-tab-graph")
+                                    .small()
+                                    .when(self.active_tab == GitCockpitTab::Graph, |b| b.primary())
+                                    .label("Commit Graph")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = GitCockpitTab::Graph;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("gc-tab-delta")
+                                    .small()
+                                    .when(self.active_tab == GitCockpitTab::SfDelta, |b| b.primary())
+                                    .label(format!("SF Delta ({})", self.sf_delta_files.len()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = GitCockpitTab::SfDelta;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("gc-tab-wt")
+                                    .small()
+                                    .when(self.active_tab == GitCockpitTab::Worktrees, |b| b.primary())
+                                    .label(format!("Worktrees ({})", self.worktrees.len()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = GitCockpitTab::Worktrees;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("gc-tab-reflog")
+                                    .small()
+                                    .when(self.active_tab == GitCockpitTab::Reflog, |b| b.primary())
+                                    .label("Reflog")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = GitCockpitTab::Reflog;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .gap_2()
@@ -662,7 +781,17 @@ impl Render for GitCockpitPanel {
                             ),
                     ),
             )
-            .child({
+            .child(match self.active_tab {
+                GitCockpitTab::Graph => self.render_graph(&theme).into_any_element(),
+                GitCockpitTab::SfDelta => self.render_sf_delta(cx, &theme).into_any_element(),
+                GitCockpitTab::Worktrees => self.render_worktrees(&theme).into_any_element(),
+                GitCockpitTab::Reflog => self.render_reflog(cx, &theme).into_any_element(),
+            })
+    }
+}
+
+impl GitCockpitPanel {
+    fn render_graph(&self, theme: &gpui_kit::component::Theme) -> impl IntoElement {
                 let graph_rows = build_graph_visual_rows(&self.graph);
                 let max_lanes = graph_rows
                     .iter()
@@ -810,7 +939,143 @@ impl Render for GitCockpitPanel {
                                 ),
                             )
                     }))
-            })
+    }
+
+    fn render_sf_delta(
+        &mut self,
+        cx: &mut Context<Self>,
+        theme: &gpui_kit::component::Theme,
+    ) -> impl IntoElement {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(180.0)).child(Input::new(&self.base_ref_input)))
+                    .child(Label::new("..").text_xs().text_color(theme.muted_foreground))
+                    .child(div().w(px(180.0)).child(Input::new(&self.target_ref_input)))
+                    .child(
+                        Button::new("gc-compute-delta")
+                            .primary()
+                            .small()
+                            .label("Compute SF Delta")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.compute_delta(cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded_md()
+                    .when(self.sf_delta_files.is_empty(), |box_| {
+                        box_.p_4().child(
+                            Label::new("No Salesforce metadata/code changes between these refs.")
+                                .text_xs()
+                                .text_color(theme.muted_foreground),
+                        )
+                    })
+                    .children(self.sf_delta_files.iter().map(|path| {
+                        h_flex()
+                            .px_3()
+                            .py_1p5()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .gap_2()
+                            .items_center()
+                            .child(Label::new("SF").text_xs().font_semibold().text_color(teal()))
+                            .child(Label::new(path.clone()).text_xs())
+                    })),
+            )
+    }
+
+    fn render_worktrees(&self, theme: &gpui_kit::component::Theme) -> impl IntoElement {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .border_1()
+            .border_color(theme.border)
+            .rounded_md()
+            .children(self.worktrees.iter().map(|wt| {
+                let badge = if wt.is_bare {
+                    "bare"
+                } else if wt.is_detached {
+                    "detached"
+                } else {
+                    "branch"
+                };
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Label::new(wt.branch.clone()).font_semibold().text_xs())
+                            .child(Label::new(badge).text_xs().text_color(teal()))
+                            .child(Label::new(wt.path.clone()).text_xs().text_color(theme.muted_foreground)),
+                    )
+                    .child(Label::new(wt.head.clone()).text_xs().text_color(theme.muted_foreground))
+            }))
+    }
+
+    fn render_reflog(
+        &mut self,
+        cx: &mut Context<Self>,
+        theme: &gpui_kit::component::Theme,
+    ) -> impl IntoElement {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .border_1()
+            .border_color(theme.border)
+            .rounded_md()
+            .children(self.reflog.iter().map(|entry| {
+                let sel = entry.selector.clone();
+                h_flex()
+                    .px_3()
+                    .py_1p5()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(Label::new(entry.selector.clone()).text_xs().font_semibold().text_color(cobalt()))
+                            .child(Label::new(entry.short_hash.clone()).text_xs().text_color(teal()))
+                            .child(Label::new(entry.message.clone()).text_xs()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("reflog-reset-{}", entry.selector)))
+                            .xsmall()
+                            .label("Soft Reset")
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                spawn_git_command(
+                                    this.tx.clone(),
+                                    this.workspace_root.clone(),
+                                    vec!["reset".into(), "--soft".into(), sel.clone()],
+                                );
+                            })),
+                    )
+            }))
     }
 }
 
