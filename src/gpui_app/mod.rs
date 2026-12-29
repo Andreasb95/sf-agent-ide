@@ -25,7 +25,12 @@ use gpui_kit::*;
 use crate::command_center::{
     ConfigSandboxPanel, EvalsPanel, EventLevel, EventStreamPanel, FactoryPanel, HarnessCommand,
     HarnessEvent, HarnessStore, HumanGateStudioPanel, QuarantineInspectorPanel,
-    SelfHealingQueuePanel, SidecarConfig, SidecarManager, SwarmCommandPanel,
+    SelfHealingQueuePanel, SidecarConfig, SidecarManager, StoreUiAction, SwarmCommandPanel,
+    harness_updater::{
+        HarnessInstallKind, HarnessUpdateStatus, apply_harness_update_blocking,
+        check_for_updates_blocking, default_install_dir, detect_harness_installation,
+        install_harness_blocking,
+    },
     mock_harness_sequence, render_mission_control_hud,
 };
 use crate::agent::client::{AiProvider, LlmConfig};
@@ -210,6 +215,23 @@ impl BilleWorkspace {
             }
         })
         .detach();
+        cx.subscribe_in(&harness_store, window, |this, _, ev: &StoreUiAction, window, cx| {
+            match ev {
+                StoreUiAction::CheckHarnessUpdates => this.check_harness_updates(cx),
+                StoreUiAction::ApplyHarnessUpdate => this.apply_harness_update(cx),
+                StoreUiAction::RestartSidecar => this.restart_sidecar(cx),
+                StoreUiAction::OpenConfigPanel => {
+                    let p = this.config_panel.clone();
+                    this.dock_area.update(cx, |area, cx| {
+                        area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+        harness_store.update(cx, |s, cx| {
+            s.init_updater(&workspace_root, cx);
+        });
         let swarm_command = cx.new(|cx| SwarmCommandPanel::new(harness_store.clone(), cx));
         let human_gate = cx.new(|cx| HumanGateStudioPanel::new(harness_store.clone(), window, cx));
         let quarantine_inspector =
@@ -342,6 +364,10 @@ impl BilleWorkspace {
                 da.update(cx, |area, cx| {
                     area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
                 });
+            });
+        } else if harness_store.read(cx).state.updater.settings.auto_check_on_startup {
+            cx.defer_in(window, move |this, _, cx| {
+                this.check_harness_updates(cx);
             });
         }
 
@@ -689,6 +715,207 @@ impl BilleWorkspace {
         cx.notify();
     }
 
+    fn check_harness_updates(&mut self, cx: &mut Context<Self>) {
+        let (workspace_root, custom_path, channel) = {
+            let u = &self.harness_store.read(cx).state.updater;
+            if matches!(
+                u.status,
+                HarnessUpdateStatus::Checking | HarnessUpdateStatus::Updating { .. }
+            ) {
+                return;
+            }
+            (
+                self.workspace_root.clone(),
+                u.settings.custom_harness_path.clone(),
+                u.settings.channel,
+            )
+        };
+
+        self.harness_store.update(cx, |s, cx| {
+            s.update_updater(
+                |u| {
+                    u.status = HarnessUpdateStatus::Checking;
+                    u.push_log("Søger efter nye Bille Agent Harness releases...");
+                },
+                cx,
+            );
+        });
+
+        let store = self.harness_store.clone();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let detected =
+                        detect_harness_installation(&workspace_root, custom_path.as_deref());
+                    let check = check_for_updates_blocking(&detected, channel);
+                    (detected, check)
+                })
+                .await;
+
+            store.update(cx, |s, cx| {
+                let (detected, check) = result;
+                s.update_updater(
+                    |u| {
+                        u.install_kind = detected.install_kind;
+                        u.install_path_display = detected.install_path_display;
+                        u.current_version = detected.current_version.clone();
+                        u.git_branch = detected.git_branch;
+                        u.git_dirty = detected.git_dirty;
+
+                        match check {
+                            Ok((release_opt, has_update)) => {
+                                u.latest_release = release_opt.clone();
+                                let cur = detected
+                                    .current_version
+                                    .unwrap_or_else(|| "0.0.0".to_string());
+                                if let Some(rel) = release_opt {
+                                    if has_update {
+                                        u.push_log(format!(
+                                            "Ny release fundet: v{} (nuværende: v{cur})",
+                                            rel.version
+                                        ));
+                                        u.status = HarnessUpdateStatus::UpdateAvailable {
+                                            current: cur,
+                                            latest: rel.version,
+                                            notes: rel.body,
+                                            url: rel.html_url,
+                                        };
+                                    } else {
+                                        u.push_log(format!("Up to date (v{cur})"));
+                                        u.status = HarnessUpdateStatus::UpToDate {
+                                            current: cur,
+                                            latest: rel.version,
+                                        };
+                                    }
+                                } else {
+                                    u.status = HarnessUpdateStatus::UpToDate {
+                                        current: cur.clone(),
+                                        latest: cur,
+                                    };
+                                }
+                            }
+                            Err(err) => {
+                                u.push_log(format!("Fejl ved update-check: {err}"));
+                                u.status = HarnessUpdateStatus::Error(err);
+                            }
+                        }
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn apply_harness_update(&mut self, cx: &mut Context<Self>) {
+        let (workspace_root, custom_path, channel, target_tag) = {
+            let u = &self.harness_store.read(cx).state.updater;
+            if matches!(
+                u.status,
+                HarnessUpdateStatus::Checking | HarnessUpdateStatus::Updating { .. }
+            ) {
+                return;
+            }
+            (
+                self.workspace_root.clone(),
+                u.settings.custom_harness_path.clone(),
+                u.settings.channel,
+                u.latest_release.as_ref().map(|r| r.tag.clone()),
+            )
+        };
+
+        // Stop active sidecar cleanly before checkout/build so dist/cli.js is not file-locked.
+        self._sidecar_pump = None;
+        self.sidecar = None;
+
+        self.harness_store.update(cx, |s, cx| {
+            s.update_updater(
+                |u| {
+                    u.status = HarnessUpdateStatus::Updating {
+                        step: "Henter og bygger release...".to_string(),
+                    };
+                    u.push_log("Stopper sidecar og starter harness-opdatering...");
+                },
+                cx,
+            );
+            s.apply_event(
+                HarnessEvent::SidecarStatus {
+                    connected: false,
+                    message: "Sidecar paused during harness update".to_string(),
+                },
+                cx,
+            );
+        });
+
+        let store = self.harness_store.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let detected =
+                        detect_harness_installation(&workspace_root, custom_path.as_deref());
+                    let res = if detected.install_kind == HarnessInstallKind::NotFound {
+                        let target_dir =
+                            default_install_dir(&workspace_root, custom_path.as_deref());
+                        install_harness_blocking(&target_dir, channel, target_tag.as_deref())
+                    } else {
+                        apply_harness_update_blocking(
+                            &detected.install_kind,
+                            channel,
+                            target_tag.as_deref(),
+                        )
+                    };
+                    let after =
+                        detect_harness_installation(&workspace_root, custom_path.as_deref());
+                    (after, res)
+                })
+                .await;
+
+            store.update(cx, |s, cx| {
+                let (after, res) = result;
+                s.update_updater(
+                    |u| {
+                        u.install_kind = after.install_kind;
+                        u.install_path_display = after.install_path_display;
+                        u.current_version = after.current_version;
+                        u.git_branch = after.git_branch;
+                        u.git_dirty = after.git_dirty;
+                        match &res {
+                            Ok((new_ver, logs)) => {
+                                for l in logs {
+                                    u.push_log(l.clone());
+                                }
+                                u.status = HarnessUpdateStatus::Updated {
+                                    version: new_ver.clone(),
+                                };
+                            }
+                            Err(err) => {
+                                u.push_log(format!("Opdatering fejlede: {err}"));
+                                u.status = HarnessUpdateStatus::Error(err.clone());
+                            }
+                        }
+                    },
+                    cx,
+                );
+                if let Ok((new_ver, _)) = &res {
+                    s.apply_event(
+                        HarnessEvent::LogEvent {
+                            level: EventLevel::Info,
+                            source: "harness-updater".to_string(),
+                            message: format!("Bille Agent Harness opdateret til v{new_ver}"),
+                            timestamp: String::new(),
+                        },
+                        cx,
+                    );
+                }
+            });
+
+            let _ = this.update(cx, |ws, cx| {
+                ws.restart_sidecar(cx);
+            });
+        })
+        .detach();
+    }
+
     fn start_spec_run(&mut self, feature_request: String, cx: &mut Context<Self>) {
         let trimmed = feature_request.trim().to_string();
         if trimmed.is_empty() {
@@ -764,6 +991,8 @@ impl BilleWorkspace {
             };
             let ws_start = ws.clone();
             let ws_restart = ws.clone();
+            let ws_check_upd = ws.clone();
+            let ws_apply_upd = ws.clone();
             let ws_export = ws.clone();
             let ws_abort = ws.clone();
             let ws_p1 = ws.clone();
@@ -943,6 +1172,34 @@ impl BilleWorkspace {
                                                 .on_click(move |_, window, cx| {
                                                     ws_restart.update(cx, |this, cx| {
                                                         this.restart_sidecar(cx);
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("cp-check-harness-upd")
+                                                .small()
+                                                .label("Check for Harness Updates")
+                                                .on_click(move |_, window, cx| {
+                                                    ws_check_upd.update(cx, |this, cx| {
+                                                        this.check_harness_updates(cx);
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("cp-apply-harness-upd")
+                                                .small()
+                                                .label(
+                                                    if state.updater.install_kind == HarnessInstallKind::NotFound {
+                                                        "Install Bille Agent Harness"
+                                                    } else {
+                                                        "Update Bille Agent Harness"
+                                                    },
+                                                )
+                                                .on_click(move |_, window, cx| {
+                                                    ws_apply_upd.update(cx, |this, cx| {
+                                                        this.apply_harness_update(cx);
                                                     });
                                                     window.close_dialog(cx);
                                                 }),

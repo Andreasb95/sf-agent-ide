@@ -7,8 +7,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::harness_updater::HarnessUpdateStatus;
 use super::protocol::{HarnessCommand, PipelineStage};
-use super::store::HarnessStore;
+use super::store::{HarnessStore, StoreUiAction};
 use crate::gpui_app::theme::{danger_col, success_col, teal, warning_col};
 
 const PIPELINE_STEPS: &[(PipelineStage, &str)] = &[
@@ -75,7 +76,13 @@ pub fn render_mission_control_hud(
         active_state.total_tokens, active_state.cost_usd
     );
 
+    let update_available = match &store_state.updater.status {
+        HarnessUpdateStatus::UpdateAvailable { latest, .. } => Some(latest.clone()),
+        _ => None,
+    };
+
     let store_for_abort = store.clone();
+    let store_for_upd = store.clone();
 
     h_flex()
         .w_full()
@@ -284,6 +291,19 @@ pub fn render_mission_control_hud(
                                 .text_color(theme.foreground),
                         ),
                 )
+                .when_some(update_available, |el, latest| {
+                    el.child(
+                        Button::new("hud-harness-update")
+                            .xsmall()
+                            .warning()
+                            .label(format!("UPDATE v{latest}"))
+                            .on_click(move |_, _, cx| {
+                                store_for_upd.update(cx, |s, cx| {
+                                    s.emit_ui_action(StoreUiAction::OpenConfigPanel, cx);
+                                });
+                            }),
+                    )
+                })
                 .child(
                     Button::new("hud-abort-all")
                         .xsmall()

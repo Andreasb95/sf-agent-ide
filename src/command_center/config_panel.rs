@@ -1,5 +1,5 @@
 use gpui_kit::component::{
-    ActiveTheme, Sizable, StyledExt,
+    ActiveTheme, Disableable as _, Sizable, StyledExt,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     dock::{Panel, PanelEvent},
@@ -12,9 +12,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::harness_updater::{
+    HarnessInstallKind, HarnessUpdateChannel, HarnessUpdateStatus, save_updater_settings,
+};
 use super::protocol::HarnessCommand;
-use super::store::HarnessStore;
-use crate::gpui_app::theme::{success_col, teal, warning_col};
+use super::store::{HarnessStore, StoreUiAction};
+use crate::gpui_app::theme::{danger_col, success_col, teal, warning_col};
 
 const DEFAULT_PROVIDERS: &[&str] = &["auto", "gemini", "anthropic", "openai", "copilot"];
 const DEFAULT_MODELS: &[&str] = &[
@@ -30,6 +33,7 @@ pub struct ConfigSandboxPanel {
     model_input: Entity<InputState>,
     org_input: Entity<InputState>,
     branch_input: Entity<InputState>,
+    harness_path_input: Entity<InputState>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -41,6 +45,13 @@ impl ConfigSandboxPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_cfg = store.read(cx).state.config.clone();
+        let initial_custom_path = store
+            .read(cx)
+            .state
+            .updater
+            .settings
+            .custom_harness_path
+            .clone();
 
         let model_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx)
@@ -62,6 +73,14 @@ impl ConfigSandboxPanel {
             let mut st = InputState::new(window, cx).placeholder("Base branch (e.g. main)...");
             if let Some(b) = initial_cfg.base_branch {
                 st.set_value(b, window, cx);
+            }
+            st
+        });
+        let harness_path_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("Valgfri harness-sti (tom = auto-detect sibling repo)...");
+            if let Some(p) = initial_custom_path {
+                st.set_value(p, window, cx);
             }
             st
         });
@@ -107,13 +126,30 @@ impl ConfigSandboxPanel {
             }
         });
 
+        let store_hp = store.clone();
+        let sub_hp = cx.subscribe_in(&harness_path_input, window, move |_, input, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let val = input.read(cx).value().trim().to_string();
+                store_hp.update(cx, |s, cx| {
+                    s.update_updater(
+                        |u| {
+                            u.settings.custom_harness_path = if val.is_empty() { None } else { Some(val.clone()) };
+                            save_updater_settings(&u.settings);
+                        },
+                        cx,
+                    );
+                });
+            }
+        });
+
         Self {
             store,
             model_input,
             org_input,
             branch_input,
+            harness_path_input,
             focus_handle: cx.focus_handle(),
-            _subs: vec![sub_store, sub_m, sub_o, sub_b],
+            _subs: vec![sub_store, sub_m, sub_o, sub_b, sub_hp],
         }
     }
 }
@@ -198,6 +234,64 @@ impl Render for ConfigSandboxPanel {
         let store_skip = self.store.clone();
         let store_pr = self.store.clone();
 
+        let updater = state.updater.clone();
+        let current_ver = updater
+            .current_version
+            .clone()
+            .map(|v| format!("v{v}"))
+            .unwrap_or_else(|| "ukendt".to_string());
+        let is_not_installed = updater.install_kind == HarnessInstallKind::NotFound;
+        let (status_badge, status_col) = match &updater.status {
+            HarnessUpdateStatus::Idle => {
+                if is_not_installed {
+                    ("NOT INSTALLED".to_string(), warning_col())
+                } else {
+                    ("READY".to_string(), theme.muted_foreground)
+                }
+            }
+            HarnessUpdateStatus::Checking => ("CHECKING...".to_string(), teal()),
+            HarnessUpdateStatus::UpToDate { latest, .. } => {
+                (format!("UP TO DATE (v{latest})"), success_col())
+            }
+            HarnessUpdateStatus::UpdateAvailable { latest, .. } => {
+                (format!("UPDATE AVAILABLE: v{latest}"), warning_col())
+            }
+            HarnessUpdateStatus::Updating { step } => (format!("UPDATING: {step}"), teal()),
+            HarnessUpdateStatus::Updated { version } => {
+                (format!("UPDATED TO v{version}"), success_col())
+            }
+            HarnessUpdateStatus::Error(_) => ("UPDATE ERROR".to_string(), danger_col()),
+        };
+        let is_busy = matches!(
+            updater.status,
+            HarnessUpdateStatus::Checking | HarnessUpdateStatus::Updating { .. }
+        );
+        let can_update = !is_busy
+            && (is_not_installed
+                || matches!(updater.status, HarnessUpdateStatus::UpdateAvailable { .. })
+                || updater.settings.channel == HarnessUpdateChannel::MainBranch);
+        let release_notes = match &updater.status {
+            HarnessUpdateStatus::UpdateAvailable { notes, .. } if !notes.is_empty() => {
+                Some(notes.clone())
+            }
+            _ => updater
+                .latest_release
+                .as_ref()
+                .map(|r| r.body.clone())
+                .filter(|b| !b.is_empty()),
+        };
+        let error_msg = match &updater.status {
+            HarnessUpdateStatus::Error(e) => Some(e.clone()),
+            _ => None,
+        };
+
+        let store_chk = self.store.clone();
+        let store_upd = self.store.clone();
+        let store_rst = self.store.clone();
+        let store_autochk = self.store.clone();
+        let store_ch_stable = self.store.clone();
+        let store_ch_main = self.store.clone();
+
         v_flex()
             .size_full()
             .bg(theme.background)
@@ -241,6 +335,237 @@ impl Render for ConfigSandboxPanel {
                                     .send_command(HarnessCommand::FetchConfig);
                             }),
                     ),
+            )
+            // Harness Release & Update Card
+            .child(
+                v_flex()
+                    .mx_3()
+                    .mt_3()
+                    .p_3()
+                    .gap_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if matches!(updater.status, HarnessUpdateStatus::UpdateAvailable { .. }) {
+                        warning_col()
+                    } else {
+                        theme.border
+                    })
+                    .bg(theme.sidebar)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Label::new("BILLE AGENT HARNESS — RELEASE & UPDATES")
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(teal()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .border_1()
+                                            .border_color(status_col)
+                                            .child(
+                                                Label::new(status_badge)
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(status_col),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("upd-check-btn")
+                                            .xsmall()
+                                            .disabled(is_busy)
+                                            .label("Check for Updates")
+                                            .on_click(move |_, _, cx| {
+                                                store_chk.update(cx, |s, cx| {
+                                                    s.emit_ui_action(StoreUiAction::CheckHarnessUpdates, cx);
+                                                });
+                                            }),
+                                    )
+                                    .child({
+                                        let label = if is_not_installed {
+                                            "Install Harness"
+                                        } else {
+                                            "Update & Rebuild"
+                                        };
+                                        let mut btn = Button::new("upd-apply-btn")
+                                            .xsmall()
+                                            .disabled(!can_update)
+                                            .label(label);
+                                        if is_not_installed
+                                            || matches!(updater.status, HarnessUpdateStatus::UpdateAvailable { .. })
+                                        {
+                                            btn = btn.primary();
+                                        }
+                                        btn.on_click(move |_, _, cx| {
+                                            store_upd.update(cx, |s, cx| {
+                                                s.emit_ui_action(StoreUiAction::ApplyHarnessUpdate, cx);
+                                            });
+                                        })
+                                    })
+                                    .child(
+                                        Button::new("upd-restart-sidecar-btn")
+                                            .xsmall()
+                                            .ghost()
+                                            .disabled(is_busy)
+                                            .label("Restart Sidecar")
+                                            .on_click(move |_, _, cx| {
+                                                store_rst.update(cx, |s, cx| {
+                                                    s.emit_ui_action(StoreUiAction::RestartSidecar, cx);
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                Label::new(format!(
+                                    "Install: {} · Current: {current_ver}{}",
+                                    updater.install_kind.label(),
+                                    updater
+                                        .git_branch
+                                        .as_deref()
+                                        .map(|b| format!(" · Branch: {b}"))
+                                        .unwrap_or_default()
+                                ))
+                                .text_xs()
+                                .text_color(theme.foreground),
+                            )
+                            .child(
+                                Label::new(format!("Path: {}", updater.install_path_display))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .when(updater.git_dirty, |el| {
+                                el.child(
+                                    Label::new("UNCOMMITTED CHANGES")
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(warning_col()),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(Label::new("Channel:").text_xs().text_color(theme.muted_foreground))
+                                    .child({
+                                        let active = updater.settings.channel == HarnessUpdateChannel::StableReleases;
+                                        let mut b = Button::new("upd-ch-stable")
+                                            .xsmall()
+                                            .label("Stable Releases");
+                                        b = if active { b.primary() } else { b.ghost() };
+                                        b.on_click(move |_, _, cx| {
+                                            store_ch_stable.update(cx, |s, cx| {
+                                                s.update_updater(
+                                                    |u| {
+                                                        u.settings.channel = HarnessUpdateChannel::StableReleases;
+                                                        save_updater_settings(&u.settings);
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                    })
+                                    .child({
+                                        let active = updater.settings.channel == HarnessUpdateChannel::MainBranch;
+                                        let mut b = Button::new("upd-ch-main")
+                                            .xsmall()
+                                            .label("Main (Bleeding Edge)");
+                                        b = if active { b.primary() } else { b.ghost() };
+                                        b.on_click(move |_, _, cx| {
+                                            store_ch_main.update(cx, |s, cx| {
+                                                s.update_updater(
+                                                    |u| {
+                                                        u.settings.channel = HarnessUpdateChannel::MainBranch;
+                                                        save_updater_settings(&u.settings);
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                    }),
+                            )
+                            .child(
+                                Checkbox::new("upd-auto-check")
+                                    .checked(updater.settings.auto_check_on_startup)
+                                    .label("Auto-check ved opstart")
+                                    .on_click(move |checked, _, cx| {
+                                        let val = *checked;
+                                        store_autochk.update(cx, |s, cx| {
+                                            s.update_updater(
+                                                |u| {
+                                                    u.settings.auto_check_on_startup = val;
+                                                    save_updater_settings(&u.settings);
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(220.0))
+                                    .child(Input::new(&self.harness_path_input).xsmall()),
+                            ),
+                    )
+                    .when_some(error_msg, |el, err| {
+                        el.child(
+                            Label::new(err)
+                                .text_xs()
+                                .text_color(danger_col()),
+                        )
+                    })
+                    .when_some(release_notes, |el, notes| {
+                        let preview: String = notes.lines().take(4).collect::<Vec<_>>().join("\n");
+                        el.child(
+                            v_flex()
+                                .p_2()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .child(
+                                    Label::new(preview)
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground),
+                                ),
+                        )
+                    })
+                    .when(!updater.logs.is_empty(), |el| {
+                        let log_text = updater.logs.iter().rev().take(4).rev().cloned().collect::<Vec<_>>().join(" · ");
+                        el.child(
+                            Label::new(log_text)
+                                .text_xs()
+                                .text_color(teal()),
+                        )
+                    }),
             )
             // Two-column configuration body
             .child(

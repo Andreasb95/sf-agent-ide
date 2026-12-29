@@ -3,6 +3,9 @@ use async_channel::Sender;
 use gpui_kit::{Context, EventEmitter};
 
 use crate::harness_bridge::RoutingConfigSummary;
+use super::harness_updater::{
+    HarnessUpdaterState, detect_harness_installation, load_updater_settings,
+};
 use super::protocol::{
     AgentStatus, EvalRunStatus, EvalScenarioSummary, EventLevel, HarnessCommand,
     HarnessConfigProfile, HarnessEvent, PipelineStage, QuarantineAction, QuarantineResolution,
@@ -91,6 +94,7 @@ pub struct HarnessStoreState {
     pub quality_config: Option<serde_json::Value>,
     pub role_policies: Option<serde_json::Value>,
     pub routing_summary: Option<RoutingConfigSummary>,
+    pub updater: HarnessUpdaterState,
     pub event_log: Vec<RecordedEvent>,
     pub replay_cursor: Option<usize>,
 }
@@ -399,9 +403,18 @@ impl HarnessStoreState {
             replayed.apply_without_logging(&entry.event);
         }
         replayed.event_log = self.event_log[..end].to_vec();
+        replayed.updater = self.updater.clone();
         replayed.replay_cursor = Some(cursor);
         replayed
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreUiAction {
+    CheckHarnessUpdates,
+    ApplyHarnessUpdate,
+    RestartSidecar,
+    OpenConfigPanel,
 }
 
 /// Central GPUI entity holding the single source of truth for the AI Command Center.
@@ -411,6 +424,7 @@ pub struct HarnessStore {
 }
 
 impl EventEmitter<HarnessEvent> for HarnessStore {}
+impl EventEmitter<StoreUiAction> for HarnessStore {}
 
 impl HarnessStore {
     pub fn new(cmd_tx: Option<Sender<HarnessCommand>>) -> Self {
@@ -427,6 +441,34 @@ impl HarnessStore {
     pub fn update_config(&mut self, f: impl FnOnce(&mut HarnessConfigProfile), cx: &mut Context<Self>) {
         f(&mut self.state.config);
         cx.notify();
+    }
+
+    pub fn init_updater(&mut self, workspace_root: &std::path::Path, cx: &mut Context<Self>) {
+        let settings = load_updater_settings();
+        let detected = detect_harness_installation(
+            workspace_root,
+            settings.custom_harness_path.as_deref(),
+        );
+        self.state.updater.settings = settings;
+        self.state.updater.install_kind = detected.install_kind;
+        self.state.updater.install_path_display = detected.install_path_display;
+        self.state.updater.current_version = detected.current_version;
+        self.state.updater.git_branch = detected.git_branch;
+        self.state.updater.git_dirty = detected.git_dirty;
+        cx.notify();
+    }
+
+    pub fn update_updater(
+        &mut self,
+        f: impl FnOnce(&mut HarnessUpdaterState),
+        cx: &mut Context<Self>,
+    ) {
+        f(&mut self.state.updater);
+        cx.notify();
+    }
+
+    pub fn emit_ui_action(&mut self, action: StoreUiAction, cx: &mut Context<Self>) {
+        cx.emit(action);
     }
 
     /// Applies an incoming `HarnessEvent`, emits it to subscribers, and notifies observers.

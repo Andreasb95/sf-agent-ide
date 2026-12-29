@@ -2,6 +2,7 @@ pub mod config_panel;
 pub mod evals_panel;
 pub mod event_stream_panel;
 pub mod factory_panel;
+pub mod harness_updater;
 pub mod human_gate_panel;
 pub mod mission_control_hud;
 pub mod protocol;
@@ -30,6 +31,6 @@ pub use sidecar::{SidecarConfig, SidecarManager};
 #[allow(unused_imports)]
 pub use store::{
     AgentRow, HarnessStore, HarnessStoreState, PendingHumanGate, QuarantineItem, RecordedEvent,
-    SelfHealingItem, mock_harness_sequence,
+    SelfHealingItem, StoreUiAction, mock_harness_sequence,
 };
 pub use swarm_command_panel::SwarmCommandPanel;
