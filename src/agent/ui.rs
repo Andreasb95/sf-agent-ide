@@ -1,5 +1,8 @@
 use crate::agent::client::{AiProvider, LlmConfig};
-use crate::agent::context::{ContextBudget, extract_active_mention_query, suggest_mentions};
+use crate::agent::context::{
+    ContextBudget, extract_active_mention_query, has_context_mention, suggest_mentions,
+    toggle_context_mention,
+};
 use crate::agent::session::{AgentMode, AgentSession, SessionStore};
 use crate::editor::CodeSymbol;
 use crate::harness_bridge::{HarnessSpecSummary, RoutingConfigSummary};
@@ -8,7 +11,8 @@ use crate::workspace::WorkspaceFile;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -458,12 +462,80 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                 .stroke(Stroke::new(1.0_f32, divider)),
         )
         .show_inside(ui, |ui| {
-            let mut popup_active = false;
+            let composer_id = ui.make_persistent_id("ai_floating_composer_focused");
+            let popup_sel_id = ui.make_persistent_id("ai_composer_popup_selected");
+            let popup_dismiss_id = ui.make_persistent_id("ai_composer_popup_dismissed");
+            let was_focused = ui.ctx().data(|d| d.get_temp::<bool>(composer_id).unwrap_or(false));
+            let mut selected_idx = ui.ctx().data(|d| d.get_temp::<usize>(popup_sel_id).unwrap_or(0));
+            let mut dismissed_prompt = ui
+                .ctx()
+                .data(|d| d.get_temp::<Option<String>>(popup_dismiss_id).unwrap_or(None));
+
+            let slash_candidates = match_slash_commands(state.prompt);
+            let mention_match = if slash_candidates.is_empty() {
+                extract_active_mention_query(state.prompt).and_then(|(at_byte, query)| {
+                    let cands: Vec<_> = suggest_mentions(&query, state.files, state.active_symbols)
+                        .into_iter()
+                        .take(6)
+                        .collect();
+                    if cands.is_empty() {
+                        None
+                    } else {
+                        Some((at_byte, cands))
+                    }
+                })
+            } else {
+                None
+            };
+
+            let is_dismissed = dismissed_prompt.as_deref() == Some(state.prompt.as_str());
+            if !is_dismissed && dismissed_prompt.is_some() {
+                dismissed_prompt = None;
+            }
+
+            let popup_len = if is_dismissed {
+                0
+            } else if !slash_candidates.is_empty() {
+                slash_candidates.len()
+            } else if let Some((_, cands)) = &mention_match {
+                cands.len()
+            } else {
+                0
+            };
+
+            let mut popup_active = popup_len > 0;
+            selected_idx = clamp_popup_selection(selected_idx, popup_len);
+            let mut accepted_via_key = false;
+
+            if was_focused && popup_active {
+                if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                    selected_idx = step_popup_selection(selected_idx, popup_len, 1);
+                }
+                if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                    selected_idx = step_popup_selection(selected_idx, popup_len, -1);
+                }
+                if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    dismissed_prompt = Some(state.prompt.clone());
+                    popup_active = false;
+                    selected_idx = 0;
+                } else if ui.ctx().input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                }) {
+                    if !slash_candidates.is_empty() {
+                        let cmd = slash_candidates[selected_idx].0;
+                        apply_slash_command(cmd, state.prompt, state.store.active_mut(), &mut actions);
+                    } else if let Some((at_byte, cands)) = &mention_match {
+                        apply_mention_candidate(state.prompt, *at_byte, &cands[selected_idx].insert_text);
+                    }
+                    selected_idx = 0;
+                    popup_active = false;
+                    accepted_via_key = true;
+                }
+            }
 
             // Slash command autocomplete popup
-            let slash_candidates = match_slash_commands(state.prompt);
-            if !slash_candidates.is_empty() {
-                popup_active = true;
+            if popup_active && !slash_candidates.is_empty() {
                 egui::Frame::new()
                     .fill(p.surface_high)
                     .stroke(Stroke::new(1.0_f32, p.accent_cyan.gamma_multiply(0.45)))
@@ -471,47 +543,109 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
                         ui.label(RichText::new("SLASH COMMANDS (/)").color(p.accent_cyan).strong().size(9.5));
-                        for (cmd, desc) in slash_candidates {
-                            ui.horizontal(|ui| {
-                                if ui.small_button(cmd).clicked() {
-                                    apply_slash_command(cmd, state.prompt, state.store.active_mut(), &mut actions);
-                                }
-                                ui.label(RichText::new(desc).color(p.on_surface_variant).size(9.5));
-                            });
+                        for (idx, (cmd, desc)) in slash_candidates.iter().enumerate() {
+                            let is_sel = idx == selected_idx;
+                            let row_fill = if is_sel {
+                                p.accent_cyan.gamma_multiply(0.16)
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            let row_stroke = if is_sel {
+                                Stroke::new(1.0_f32, p.accent_cyan.gamma_multiply(0.55))
+                            } else {
+                                Stroke::NONE
+                            };
+                            egui::Frame::new()
+                                .fill(row_fill)
+                                .stroke(row_stroke)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(4, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let label = if is_sel {
+                                            format!("▸ {cmd}")
+                                        } else {
+                                            (*cmd).to_string()
+                                        };
+                                        let btn = ui.small_button(label);
+                                        if btn.hovered() {
+                                            selected_idx = idx;
+                                        }
+                                        if btn.clicked() {
+                                            apply_slash_command(cmd, state.prompt, state.store.active_mut(), &mut actions);
+                                            selected_idx = 0;
+                                        }
+                                        ui.label(RichText::new(*desc).color(p.on_surface_variant).size(9.5));
+                                    });
+                                });
                         }
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("↑↓ navigate · Tab/Enter select · Esc dismiss")
+                                .color(p.on_surface_variant)
+                                .size(9.0),
+                        );
                     });
                 ui.add_space(4.0);
             }
 
             // @-mention autocomplete popup
-            if let Some((at_byte, query)) = extract_active_mention_query(state.prompt) {
-                let candidates = suggest_mentions(&query, state.files, state.active_symbols);
-                if !candidates.is_empty() {
-                    popup_active = true;
-                    egui::Frame::new()
-                        .fill(p.surface_high)
-                        .stroke(Stroke::new(1.0_f32, p.secondary.gamma_multiply(0.45)))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(6))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("MENTION CONTEXT (@)").color(p.secondary).strong().size(9.5));
-                            for cand in candidates.into_iter().take(6) {
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .small_button(format!("{}  {}", cand.insert_text, cand.label))
-                                        .clicked()
-                                    {
-                                        state.prompt.replace_range(at_byte.., &format!("{} ", cand.insert_text));
-                                    }
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(RichText::new(cand.category).color(p.on_surface_variant).size(9.5));
+            if popup_active && let Some((at_byte, candidates)) = &mention_match {
+                egui::Frame::new()
+                    .fill(p.surface_high)
+                    .stroke(Stroke::new(1.0_f32, p.secondary.gamma_multiply(0.45)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("MENTION CONTEXT (@)").color(p.secondary).strong().size(9.5));
+                        for (idx, cand) in candidates.iter().enumerate() {
+                            let is_sel = idx == selected_idx;
+                            let row_fill = if is_sel {
+                                p.secondary.gamma_multiply(0.16)
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            let row_stroke = if is_sel {
+                                Stroke::new(1.0_f32, p.secondary.gamma_multiply(0.55))
+                            } else {
+                                Stroke::NONE
+                            };
+                            egui::Frame::new()
+                                .fill(row_fill)
+                                .stroke(row_stroke)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(4, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let prefix = if is_sel { "▸ " } else { "" };
+                                        let btn = ui.small_button(format!("{prefix}{}  {}", cand.insert_text, cand.label));
+                                        if btn.hovered() {
+                                            selected_idx = idx;
+                                        }
+                                        if btn.clicked() {
+                                            apply_mention_candidate(state.prompt, *at_byte, &cand.insert_text);
+                                            selected_idx = 0;
+                                        }
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(RichText::new(cand.category).color(p.on_surface_variant).size(9.5));
+                                        });
                                     });
                                 });
-                            }
-                        });
-                    ui.add_space(4.0);
-                }
+                        }
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("↑↓ navigate · Tab/Enter select · Esc dismiss")
+                                .color(p.on_surface_variant)
+                                .size(9.0),
+                        );
+                    });
+                ui.add_space(4.0);
             }
+
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(popup_sel_id, selected_idx);
+                d.insert_temp(popup_dismiss_id, dismissed_prompt);
+            });
 
             // Workspace File Picker popup
             if *state.file_picker_open {
@@ -614,6 +748,62 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                 }
             });
 
+            // Quick @mention insertion chips
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Insert:")
+                        .color(p.on_surface_variant)
+                        .size(9.5),
+                );
+                let diag_chip_lbl = if state.diags_count > 0 {
+                    format!("@diagnostics ({})", state.diags_count)
+                } else {
+                    "@diagnostics".to_string()
+                };
+                let git_chip_lbl = if state.git_changes_count > 0 {
+                    format!("@git-diff ({})", state.git_changes_count)
+                } else {
+                    "@git-diff".to_string()
+                };
+                for (mention, label, active_col, hint) in [
+                    (
+                        "@diagnostics",
+                        diag_chip_lbl,
+                        p.warning,
+                        "Insert or remove @diagnostics in your prompt",
+                    ),
+                    (
+                        "@git-diff",
+                        git_chip_lbl,
+                        p.secondary,
+                        "Insert or remove @git-diff in your prompt",
+                    ),
+                ] {
+                    let active = has_context_mention(state.prompt, mention);
+                    let stroke_col = if active {
+                        active_col.gamma_multiply(0.55)
+                    } else {
+                        divider
+                    };
+                    let txt_col = if active { active_col } else { p.on_surface_variant };
+                    let resp = egui::Frame::new()
+                        .fill(if active { p.surface_high } else { p.surface_lowest })
+                        .stroke(Stroke::new(1.0_f32, stroke_col))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.monospace(RichText::new(label).color(txt_col).size(9.5).strong());
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_text(hint);
+                    if resp.clicked() {
+                        toggle_context_mention(state.prompt, mention);
+                    }
+                }
+            });
+
             // Explicitly attached files
             let attached_files = &mut state.store.active_mut().attached_files;
             if !attached_files.is_empty() {
@@ -712,12 +902,13 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
 
             ui.add_space(6.0);
             let mode = state.store.active().mode;
-            let enter_send = ui.input(|i| {
-                let enter = i.key_pressed(egui::Key::Enter);
-                let shift = i.modifiers.shift;
-                let ctrl = i.modifiers.ctrl || i.modifiers.mac_cmd;
-                (enter && !shift && !popup_active) || (enter && ctrl)
-            });
+            let enter_send = !accepted_via_key
+                && ui.input(|i| {
+                    let enter = i.key_pressed(egui::Key::Enter);
+                    let shift = i.modifiers.shift;
+                    let ctrl = i.modifiers.ctrl || i.modifiers.mac_cmd;
+                    (enter && !shift && !popup_active) || (enter && ctrl)
+                });
 
             let composer_id = ui.make_persistent_id("ai_floating_composer_focused");
             let was_focused = ui.ctx().data(|d| d.get_temp::<bool>(composer_id).unwrap_or(false));
@@ -899,6 +1090,8 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                         state.files,
                         state.paused,
                         state.busy,
+                        state.diags_count,
+                        state.git_changes_count,
                         state.routing_config,
                         state.selected_profile,
                         &mut search_state,
@@ -925,12 +1118,14 @@ fn render_session_body(
     files: &[WorkspaceFile],
     paused: bool,
     busy: bool,
+    diags_count: usize,
+    git_changes_count: usize,
     _routing_config: Option<&RoutingConfigSummary>,
     _selected_profile: &mut String,
     search_state: &mut ChatSearchState,
     actions: &mut AiPanelActions,
 ) {
-    // 0. Starter Prompts when thread only has welcome message
+    // 0. Context-Aware Empty State & Starter Prompts when thread only has welcome message
     if session.messages.len() <= 1 && session.timeline.is_empty() && !busy {
         egui::Frame::new()
             .fill(p.surface_low)
@@ -938,15 +1133,75 @@ fn render_session_body(
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
-                ui.label(RichText::new("QUICK ACTIONS").color(p.secondary).strong().size(10.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("QUICK ACTIONS")
+                            .color(p.secondary)
+                            .strong()
+                            .size(10.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mode_hint = match session.mode {
+                            AgentMode::Ask => "Read-only Q&A",
+                            AgentMode::Agent => "Edits & tools",
+                            AgentMode::Harness => "SDD multi-agent",
+                        };
+                        ui.label(
+                            RichText::new(mode_hint)
+                                .color(p.on_surface_variant)
+                                .size(9.5),
+                        );
+                    });
+                });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
+                    if diags_count > 0
+                        && ui
+                            .small_button(format!("Fix {diags_count} Diagnostics"))
+                            .clicked()
+                    {
+                        session.mode = AgentMode::Agent;
+                        *prompt_buf =
+                            "Inspect @diagnostics and propose minimal fixes for the active errors."
+                                .to_string();
+                        actions.dispatch = true;
+                    }
+                    if git_changes_count > 0
+                        && ui
+                            .small_button(format!("Review {git_changes_count} Git Changes"))
+                            .clicked()
+                    {
+                        session.mode = AgentMode::Ask;
+                        *prompt_buf =
+                            "Review @git-diff and summarize risks, edge cases, or missing tests."
+                                .to_string();
+                        actions.dispatch = true;
+                    }
                     for (label, text, target_mode) in [
-                        ("Explain Active File", "Explain what the active file does and highlight any risks.", AgentMode::Ask),
-                        ("Fix Diagnostics", "Inspect active diagnostics and propose minimal fixes.", AgentMode::Agent),
-                        ("Write Apex Test", "Create or improve Apex unit tests for the active class.", AgentMode::Agent),
-                        ("Start Bille's Agent Harness", "Implement the requested Salesforce/IDE feature using SDD.", AgentMode::Harness),
+                        (
+                            "Explain Active File",
+                            "Explain what the active file does and highlight any risks.",
+                            AgentMode::Ask,
+                        ),
+                        (
+                            "Fix Diagnostics",
+                            "Inspect @diagnostics and propose minimal fixes.",
+                            AgentMode::Agent,
+                        ),
+                        (
+                            "Write Apex Test",
+                            "Create or improve Apex unit tests for the active class.",
+                            AgentMode::Agent,
+                        ),
+                        (
+                            "Start Bille's Agent Harness",
+                            "Implement the requested Salesforce/IDE feature using SDD.",
+                            AgentMode::Harness,
+                        ),
                     ] {
+                        if diags_count > 0 && label == "Fix Diagnostics" {
+                            continue;
+                        }
                         if ui.small_button(label).clicked() {
                             session.mode = target_mode;
                             *prompt_buf = text.to_string();
@@ -956,6 +1211,12 @@ fn render_session_body(
                         }
                     }
                 });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Tips: use @diagnostics, @git-diff, @file:..., @symbol:... or /harness")
+                        .color(p.on_surface_variant)
+                        .size(9.5),
+                );
             });
         ui.add_space(6.0);
     }
@@ -1597,36 +1858,173 @@ pub enum MessageSegment<'a> {
     Code { lang: &'a str, code: &'a str },
 }
 
-pub fn split_markdown_segments(input: &str) -> Vec<MessageSegment<'_>> {
-    let mut out = Vec::new();
-    let mut rest = input;
-    while let Some(start) = rest.find("```") {
-        let before = &rest[..start];
-        if !before.trim().is_empty() {
-            out.push(MessageSegment::Text(before));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentRange {
+    Text { start: usize, end: usize },
+    Code {
+        lang_start: usize,
+        lang_end: usize,
+        code_start: usize,
+        code_end: usize,
+    },
+}
+
+impl SegmentRange {
+    fn to_segment(self, input: &str) -> MessageSegment<'_> {
+        match self {
+            Self::Text { start, end } => MessageSegment::Text(&input[start..end]),
+            Self::Code {
+                lang_start,
+                lang_end,
+                code_start,
+                code_end,
+            } => MessageSegment::Code {
+                lang: &input[lang_start..lang_end],
+                code: &input[code_start..code_end],
+            },
         }
-        let after_fence = &rest[start + 3..];
-        let (lang, body_start) = match after_fence.find('\n') {
-            Some(nl) => (after_fence[..nl].trim(), &after_fence[nl + 1..]),
-            None => ("", after_fence),
-        };
-        if let Some(end) = body_start.find("```") {
-            let code = body_start[..end].trim_end_matches(['\r', '\n']);
-            out.push(MessageSegment::Code { lang, code });
-            rest = &body_start[end + 3..];
-        } else {
-            out.push(MessageSegment::Code {
-                lang,
-                code: body_start.trim_end_matches(['\r', '\n']),
+    }
+}
+
+fn split_markdown_segment_ranges(input: &str) -> Vec<SegmentRange> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while let Some(start) = input[offset..].find("```") {
+        let before_end = offset + start;
+        if !input[offset..before_end].trim().is_empty() {
+            out.push(SegmentRange::Text {
+                start: offset,
+                end: before_end,
             });
-            rest = "";
+        }
+        let after_fence_offset = before_end + 3;
+        let after_fence = &input[after_fence_offset..];
+        let (lang_start, lang_end, body_offset) = match after_fence.find('\n') {
+            Some(nl) => {
+                let raw_lang = &after_fence[..nl];
+                let trimmed = raw_lang.trim();
+                let leading_ws = raw_lang.len() - raw_lang.trim_start().len();
+                let l_start = after_fence_offset + leading_ws;
+                (l_start, l_start + trimmed.len(), after_fence_offset + nl + 1)
+            }
+            None => (after_fence_offset, after_fence_offset, after_fence_offset),
+        };
+        let body = &input[body_offset..];
+        if let Some(end) = body.find("```") {
+            let trimmed_code = body[..end].trim_end_matches(['\r', '\n']);
+            out.push(SegmentRange::Code {
+                lang_start,
+                lang_end,
+                code_start: body_offset,
+                code_end: body_offset + trimmed_code.len(),
+            });
+            offset = body_offset + end + 3;
+        } else {
+            let trimmed_code = body.trim_end_matches(['\r', '\n']);
+            out.push(SegmentRange::Code {
+                lang_start,
+                lang_end,
+                code_start: body_offset,
+                code_end: body_offset + trimmed_code.len(),
+            });
+            offset = input.len();
             break;
         }
     }
-    if !rest.trim().is_empty() {
-        out.push(MessageSegment::Text(rest));
+    if !input[offset..].trim().is_empty() {
+        out.push(SegmentRange::Text {
+            start: offset,
+            end: input.len(),
+        });
     }
     out
+}
+
+#[cfg(test)]
+pub fn split_markdown_segments(input: &str) -> Vec<MessageSegment<'_>> {
+    split_markdown_segment_ranges(input)
+        .into_iter()
+        .map(|range| range.to_segment(input))
+        .collect()
+}
+
+const MARKDOWN_CACHE_CAPACITY: usize = 128;
+
+struct MarkdownCacheEntry {
+    text: Box<str>,
+    segments: Vec<SegmentRange>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct MarkdownSegmentCache {
+    entries: HashMap<(u64, usize), MarkdownCacheEntry>,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+}
+
+fn hash_markdown_input(input: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    input.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl MarkdownSegmentCache {
+    fn get_or_insert(&mut self, input: &str) -> &[SegmentRange] {
+        let key = (hash_markdown_input(input), input.len());
+        self.tick = self.tick.wrapping_add(1);
+
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.text.as_ref() == input)
+        {
+            self.hits += 1;
+            let entry = self.entries.get_mut(&key).expect("checked entry exists");
+            entry.last_used = self.tick;
+            return &entry.segments;
+        }
+
+        self.misses += 1;
+        if !self.entries.contains_key(&key) && self.entries.len() >= MARKDOWN_CACHE_CAPACITY
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| *k)
+        {
+            self.entries.remove(&oldest_key);
+        }
+
+        let segments = split_markdown_segment_ranges(input);
+        self.entries.insert(
+            key,
+            MarkdownCacheEntry {
+                text: input.into(),
+                segments,
+                last_used: self.tick,
+            },
+        );
+        &self.entries[&key].segments
+    }
+}
+
+thread_local! {
+    static MARKDOWN_SEGMENT_CACHE: RefCell<MarkdownSegmentCache> =
+        RefCell::new(MarkdownSegmentCache::default());
+}
+
+fn with_cached_markdown_segments<R>(input: &str, f: impl FnOnce(&[SegmentRange]) -> R) -> R {
+    MARKDOWN_SEGMENT_CACHE.with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            let segments = cache.get_or_insert(input);
+            f(segments)
+        } else {
+            let segments = split_markdown_segment_ranges(input);
+            f(&segments)
+        }
+    })
 }
 
 fn render_markdown_message(
@@ -1636,54 +2034,55 @@ fn render_markdown_message(
     text: &str,
     actions: &mut AiPanelActions,
 ) {
-    let segments = split_markdown_segments(text);
-    if segments.is_empty() {
-        ui.label(RichText::new(text).color(p.on_surface).size(11.0));
-        return;
-    }
-    for seg in segments {
-        match seg {
-            MessageSegment::Text(t) => {
-                for line in t.lines() {
-                    let trimmed = line.trim_start();
-                    if let Some(h) = trimmed.strip_prefix("### ") {
-                        ui.label(RichText::new(h).color(p.secondary).strong().size(11.2));
-                    } else if let Some(h) = trimmed.strip_prefix("## ") {
-                        ui.label(RichText::new(h).color(p.secondary).strong().size(11.8));
-                    } else if let Some(h) = trimmed.strip_prefix("# ") {
-                        ui.label(RichText::new(h).color(p.primary).strong().size(12.2));
-                    } else {
-                        ui.label(RichText::new(line).color(p.on_surface).size(10.8));
+    with_cached_markdown_segments(text, |segments| {
+        if segments.is_empty() {
+            ui.label(RichText::new(text).color(p.on_surface).size(11.0));
+            return;
+        }
+        for &range in segments {
+            match range.to_segment(text) {
+                MessageSegment::Text(t) => {
+                    for line in t.lines() {
+                        let trimmed = line.trim_start();
+                        if let Some(h) = trimmed.strip_prefix("### ") {
+                            ui.label(RichText::new(h).color(p.secondary).strong().size(11.2));
+                        } else if let Some(h) = trimmed.strip_prefix("## ") {
+                            ui.label(RichText::new(h).color(p.secondary).strong().size(11.8));
+                        } else if let Some(h) = trimmed.strip_prefix("# ") {
+                            ui.label(RichText::new(h).color(p.primary).strong().size(12.2));
+                        } else {
+                            ui.label(RichText::new(line).color(p.on_surface).size(10.8));
+                        }
                     }
                 }
-            }
-            MessageSegment::Code { lang, code } => {
-                ui.add_space(3.0);
-                egui::Frame::new()
-                    .fill(p.surface_lowest)
-                    .stroke(Stroke::new(1.0_f32, divider))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let lang_lbl = if lang.is_empty() { "code" } else { lang };
-                            ui.monospace(RichText::new(lang_lbl).color(p.accent_cyan).size(9.5));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Insert").on_hover_text("Insert at cursor in active editor").clicked() {
-                                    actions.insert_code_to_editor = Some(code.to_string());
-                                }
-                                if ui.small_button("Copy").on_hover_text("Copy code block").clicked() {
-                                    actions.copy_text = Some(code.to_string());
-                                }
+                MessageSegment::Code { lang, code } => {
+                    ui.add_space(3.0);
+                    egui::Frame::new()
+                        .fill(p.surface_lowest)
+                        .stroke(Stroke::new(1.0_f32, divider))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let lang_lbl = if lang.is_empty() { "code" } else { lang };
+                                ui.monospace(RichText::new(lang_lbl).color(p.accent_cyan).size(9.5));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Insert").on_hover_text("Insert at cursor in active editor").clicked() {
+                                        actions.insert_code_to_editor = Some(code.to_string());
+                                    }
+                                    if ui.small_button("Copy").on_hover_text("Copy code block").clicked() {
+                                        actions.copy_text = Some(code.to_string());
+                                    }
+                                });
                             });
+                            ui.add_space(2.0);
+                            ui.monospace(RichText::new(code).color(p.on_surface).size(10.2));
                         });
-                        ui.add_space(2.0);
-                        ui.monospace(RichText::new(code).color(p.on_surface).size(10.2));
-                    });
-                ui.add_space(3.0);
+                    ui.add_space(3.0);
+                }
             }
         }
-    }
+    });
 }
 
 const SLASH_COMMANDS: &[(&str, &str)] = &[
@@ -1751,6 +2150,28 @@ fn apply_slash_command(
             actions.new_thread = true;
         }
         _ => {}
+    }
+}
+
+fn clamp_popup_selection(current: usize, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        current.min(len - 1)
+    }
+}
+
+fn step_popup_selection(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let idx = current.min(len - 1) as isize;
+    (idx + delta).rem_euclid(len as isize) as usize
+}
+
+fn apply_mention_candidate(prompt: &mut String, at_byte: usize, insert_text: &str) {
+    if at_byte <= prompt.len() && prompt.is_char_boundary(at_byte) {
+        prompt.replace_range(at_byte.., &format!("{insert_text} "));
     }
 }
 
@@ -2394,6 +2815,91 @@ impl PromptHistoryState {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod cycle_9_11_tests {
+    use super::*;
+
+    #[test]
+    fn split_markdown_segment_ranges_handles_edge_cases() {
+        let cases = [
+            "",
+            "   \n\t  ",
+            "Plain text without any fences.\nSecond line.",
+            "Intro æøå\r\n``` rust \r\nfn main() {}\r\n```\r\nMiddle\n```\nunlabeled\n```\nEnd",
+            "Unclosed fence:\n```apex\nSystem.debug(1);\n",
+            "```singleline```",
+        ];
+
+        for input in cases {
+            let segs = split_markdown_segments(input);
+            let ranges = split_markdown_segment_ranges(input);
+            let reconstructed: Vec<_> = ranges.iter().map(|r| r.to_segment(input)).collect();
+            assert_eq!(reconstructed, segs, "mismatch for input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn markdown_segment_cache_hits_and_evicts_lru() {
+        let mut cache = MarkdownSegmentCache::default();
+        let msg = "Header\n```rust\nlet x = 1;\n```\nFooter";
+
+        let first = cache.get_or_insert(msg).to_vec();
+        assert_eq!(cache.misses, 1);
+        assert_eq!(cache.hits, 0);
+
+        let second = cache.get_or_insert(msg).to_vec();
+        assert_eq!(cache.misses, 1);
+        assert_eq!(cache.hits, 1);
+        assert_eq!(first, second);
+
+        // Fill cache beyond capacity while keeping `msg` hot at the end.
+        for i in 0..MARKDOWN_CACHE_CAPACITY {
+            let item = format!("Message #{i}\n```txt\nline {i}\n```");
+            let _ = cache.get_or_insert(&item);
+            if i == 10 {
+                // Touch `msg` so it is newer than the earliest inserted items and survives eviction.
+                let _ = cache.get_or_insert(msg);
+            }
+        }
+
+        assert_eq!(cache.entries.len(), MARKDOWN_CACHE_CAPACITY);
+        let hits_before = cache.hits;
+        let _ = cache.get_or_insert(msg);
+        assert_eq!(cache.hits, hits_before + 1, "hot entry should remain cached");
+    }
+
+    #[test]
+    fn step_popup_selection_wraps_and_handles_empty() {
+        assert_eq!(step_popup_selection(0, 0, 1), 0);
+        assert_eq!(step_popup_selection(0, 0, -1), 0);
+        assert_eq!(step_popup_selection(0, 4, 1), 1);
+        assert_eq!(step_popup_selection(3, 4, 1), 0);
+        assert_eq!(step_popup_selection(0, 4, -1), 3);
+        assert_eq!(step_popup_selection(2, 4, -1), 1);
+        assert_eq!(step_popup_selection(99, 4, 1), 0);
+    }
+
+    #[test]
+    fn clamp_popup_selection_bounds_index() {
+        assert_eq!(clamp_popup_selection(5, 0), 0);
+        assert_eq!(clamp_popup_selection(0, 3), 0);
+        assert_eq!(clamp_popup_selection(5, 3), 2);
+    }
+
+    #[test]
+    fn apply_mention_candidate_replaces_active_token() {
+        let mut prompt = "Inspect @prob".to_string();
+        let at_byte = prompt.rfind('@').unwrap();
+        apply_mention_candidate(&mut prompt, at_byte, "@problems");
+        assert_eq!(prompt, "Inspect @problems ");
+
+        // Out-of-bounds byte offset is safely ignored
+        let before = prompt.clone();
+        apply_mention_candidate(&mut prompt, 999, "@diff");
+        assert_eq!(prompt, before);
     }
 }
 
