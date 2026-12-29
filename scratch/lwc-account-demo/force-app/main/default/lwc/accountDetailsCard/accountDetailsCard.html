@@ -1,0 +1,57 @@
+<template>
+    <lightning-card title="Account Details" icon-name="standard:account">
+        <template lwc:if={isLoading}>
+            <div class="slds-p-around_medium" role="status" aria-live="polite">
+                <lightning-spinner alternative-text="Loading account details" size="small"></lightning-spinner>
+                <span class="slds-assistive-text">Loading account details</span>
+            </div>
+        </template>
+        <template lwc:elseif={hasError}>
+            <div class="slds-p-around_medium" role="alert">
+                Account details could not be loaded. Please try again later.
+            </div>
+        </template>
+        <template lwc:else>
+            <dl class="slds-grid slds-wrap slds-p-horizontal_medium slds-p-bottom_medium account-details">
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-p-top_medium account-details__item">
+                    <dt class="slds-text-title_caps">Name</dt>
+                    <dd class="account-details__value"><lightning-formatted-text value={name}></lightning-formatted-text></dd>
+                </div>
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-p-top_medium account-details__item">
+                    <dt class="slds-text-title_caps">Industry</dt>
+                    <dd class="account-details__value"><lightning-formatted-text value={industry}></lightning-formatted-text></dd>
+                </div>
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-p-top_medium account-details__item">
+                    <dt class="slds-text-title_caps">Type</dt>
+                    <dd class="account-details__value"><lightning-formatted-text value={type}></lightning-formatted-text></dd>
+                </div>
+                <template lwc:if={hasAnnualRevenue}>
+                    <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-p-top_medium account-details__item">
+                        <dt class="slds-text-title_caps">Annual Revenue</dt>
+                        <dd class="account-details__value"><lightning-formatted-number value={annualRevenue} format-style="currency"></lightning-formatted-number></dd>
+                    </div>
+                </template>
+                <template lwc:if={hasPhone}>
+                    <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-p-top_medium account-details__item">
+                        <dt class="slds-text-title_caps">Phone</dt>
+                        <dd class="account-details__value"><lightning-formatted-phone value={phone}></lightning-formatted-phone></dd>
+                    </div>
+                </template>
+                <template lwc:if={hasWebsite}>
+                    <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-p-top_medium account-details__item">
+                        <dt class="slds-text-title_caps">Website</dt>
+                        <dd class="account-details__value"><lightning-formatted-url value={website} target="_blank"></lightning-formatted-url></dd>
+                    </div>
+                </template>
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-p-top_medium account-details__item">
+                    <dt class="slds-text-title_caps">Billing City</dt>
+                    <dd class="account-details__value"><lightning-formatted-text value={billingCity}></lightning-formatted-text></dd>
+                </div>
+                <div class="slds-col slds-size_1-of-1 slds-medium-size_1-of-2 slds-p-top_medium account-details__item">
+                    <dt class="slds-text-title_caps">Billing Country</dt>
+                    <dd class="account-details__value"><lightning-formatted-text value={billingCountry}></lightning-formatted-text></dd>
+                </div>
+            </dl>
+        </template>
+    </lightning-card>
+</template>
