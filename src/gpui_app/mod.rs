@@ -90,6 +90,7 @@ pub struct BilleWorkspace {
     git_cockpit: Entity<GitCockpitPanel>,
     open_editors: HashMap<PathBuf, Entity<EditorPanel>>,
     active_editor_path: Option<PathBuf>,
+    logo: std::sync::Arc<gpui_kit::Image>,
     _bridge_pump: Task<()>,
 }
 
@@ -279,6 +280,10 @@ impl BilleWorkspace {
             git_cockpit,
             open_editors,
             active_editor_path,
+            logo: std::sync::Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Png,
+                include_bytes!("../../assets/billes-ide-256.png").to_vec(),
+            )),
             _bridge_pump: bridge_pump,
         }
     }
@@ -755,7 +760,7 @@ impl Render for BilleWorkspace {
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .child(Label::new("Bille's IDE").font_semibold())
+                                .child(img(self.logo.clone()).size(px(22.0)).rounded_sm())
                                 .child(
                                     Button::new("open-ws")
                                         .xsmall()
