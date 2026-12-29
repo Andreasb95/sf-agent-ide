@@ -314,22 +314,36 @@ pub fn highlight_code_for_file(
 ) -> LayoutJob {
     let lang = HighlightLang::from_path(rel_path);
     let palette = SyntaxPalette::for_preset(preset);
-    let mut job = LayoutJob::default();
+    let mut job = LayoutJob {
+        text: String::with_capacity(code.len()),
+        sections: Vec::with_capacity((code.len() / 8).clamp(16, 4096)),
+        ..Default::default()
+    };
     let font_id = egui::FontId::new(font_size, FontFamily::Monospace);
 
     let line_h = (font_size * 1.55).round();
     let push = |job: &mut LayoutJob, text: &str, color: Color32| {
         if !text.is_empty() {
-            job.append(
-                text,
-                0.0,
-                TextFormat {
-                    font_id: font_id.clone(),
-                    color,
-                    line_height: Some(line_h),
-                    ..Default::default()
-                },
-            );
+            let start = job.text.len();
+            job.text.push_str(text);
+            let end = job.text.len();
+            if let Some(last) = job.sections.last_mut()
+                && last.byte_range.end == start
+                && last.format.color == color
+            {
+                last.byte_range.end = end;
+            } else {
+                job.sections.push(egui::text::LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: start..end,
+                    format: TextFormat {
+                        font_id: font_id.clone(),
+                        color,
+                        line_height: Some(line_h),
+                        ..Default::default()
+                    },
+                });
+            }
         }
     };
 
@@ -617,7 +631,7 @@ pub fn apply_layout_overlays(job: &mut LayoutJob, overlays: &[HighlightOverlay])
         return;
     }
     let text_len = job.text.len();
-    let valid_overlays: Vec<&HighlightOverlay> = overlays
+    let mut valid_overlays: Vec<&HighlightOverlay> = overlays
         .iter()
         .filter(|o| {
             o.byte_range.start < o.byte_range.end
@@ -629,25 +643,42 @@ pub fn apply_layout_overlays(job: &mut LayoutJob, overlays: &[HighlightOverlay])
     if valid_overlays.is_empty() {
         return;
     }
+    valid_overlays.sort_unstable_by_key(|o| (o.byte_range.start, o.byte_range.end));
 
     let old_sections = std::mem::take(&mut job.sections);
     let mut new_sections = Vec::with_capacity(old_sections.len() + valid_overlays.len() * 2);
+    let mut cuts: Vec<usize> = Vec::with_capacity(8);
+    let mut active_start = 0usize;
+    let mut prev_s_start = 0usize;
 
     for sec in old_sections {
         let s_start = sec.byte_range.start;
         let s_end = sec.byte_range.end;
-        let mut cuts = vec![s_start, s_end];
-        let mut any_overlap = false;
-        for ov in &valid_overlays {
-            if ov.byte_range.start < s_end && ov.byte_range.end > s_start {
-                any_overlap = true;
+        if s_start < prev_s_start {
+            active_start = 0;
+        }
+        prev_s_start = s_start;
+        while active_start < valid_overlays.len() && valid_overlays[active_start].byte_range.end <= s_start {
+            active_start += 1;
+        }
+
+        cuts.clear();
+        for ov in &valid_overlays[active_start..] {
+            if ov.byte_range.start >= s_end {
+                break;
+            }
+            if ov.byte_range.end > s_start {
+                if cuts.is_empty() {
+                    cuts.push(s_start);
+                    cuts.push(s_end);
+                }
                 let a = ov.byte_range.start.max(s_start);
                 let b = ov.byte_range.end.min(s_end);
                 cuts.push(a);
                 cuts.push(b);
             }
         }
-        if !any_overlap {
+        if cuts.is_empty() {
             new_sections.push(sec);
             continue;
         }
@@ -659,7 +690,10 @@ pub fn apply_layout_overlays(job: &mut LayoutJob, overlays: &[HighlightOverlay])
                 continue;
             }
             let mut fmt = sec.format.clone();
-            for ov in &valid_overlays {
+            for ov in &valid_overlays[active_start..] {
+                if ov.byte_range.start >= b {
+                    break;
+                }
                 if ov.byte_range.start <= a && ov.byte_range.end >= b {
                     if let Some(bg) = ov.background {
                         fmt.background = bg;
@@ -766,5 +800,62 @@ mod tests {
         assert!(xml.sections.iter().any(|s| s.format.color == pal.comment));
         assert!(xml.sections.iter().any(|s| s.format.color == pal.tag_or_key));
         assert!(xml.sections.iter().any(|s| s.format.color == pal.annotation));
+    }
+
+    #[test]
+    fn coalesces_adjacent_same_color_sections_without_dropping_text() {
+        let code = "    alpha   beta + gamma\n    delta   epsilon\n";
+        let job = highlight_code_for_file(code, "demo.cls", IdeThemePreset::CobaltForge, 13.0);
+        assert_eq!(job.text, code);
+        assert!(!job.sections.is_empty());
+        let mut cursor = 0usize;
+        for pair in job.sections.windows(2) {
+            assert_eq!(pair[0].byte_range.start, cursor);
+            assert_eq!(pair[0].byte_range.end, pair[1].byte_range.start);
+            assert_ne!(
+                pair[0].format.color, pair[1].format.color,
+                "adjacent sections with identical color should be coalesced"
+            );
+            cursor = pair[1].byte_range.start;
+        }
+        assert_eq!(job.sections.last().unwrap().byte_range.end, code.len());
+    }
+
+    #[test]
+    fn apply_layout_overlays_handles_unsorted_and_overlapping_ranges() {
+        let code = "public class Foo { Integer x = 42; }";
+        let mut job = highlight_code_for_file(code, "Foo.cls", IdeThemePreset::CobaltForge, 13.0);
+        let bg1 = Color32::from_rgba_unmultiplied(80, 140, 220, 70);
+        let bg2 = Color32::from_rgba_unmultiplied(220, 120, 60, 70);
+        let ul = egui::Stroke::new(1.5_f32, Color32::YELLOW);
+        // Intentionally out-of-order and nested/overlapping overlays
+        apply_layout_overlays(
+            &mut job,
+            &[
+                HighlightOverlay {
+                    byte_range: 27..33, // "x = 42"
+                    background: Some(bg2),
+                    underline: None,
+                },
+                HighlightOverlay {
+                    byte_range: 7..16, // "class Foo"
+                    background: Some(bg1),
+                    underline: Some(ul),
+                },
+                HighlightOverlay {
+                    byte_range: 13..16, // "Foo" nested inside "class Foo"
+                    background: None,
+                    underline: Some(egui::Stroke::new(2.0_f32, Color32::RED)),
+                },
+            ],
+        );
+        assert_eq!(job.text, code);
+        assert!(job.sections.iter().any(|s| s.byte_range == (7..12) && s.format.background == bg1));
+        assert!(job.sections.iter().any(|s| s.byte_range == (13..16)
+            && s.format.background == bg1
+            && s.format.underline == egui::Stroke::new(2.0_f32, Color32::RED)));
+        assert!(job.sections.iter().any(|s| s.byte_range.start >= 27
+            && s.byte_range.end <= 33
+            && s.format.background == bg2));
     }
 }
