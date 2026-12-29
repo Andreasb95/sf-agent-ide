@@ -112,15 +112,7 @@ pub fn spawn_agent_turn(tx: Sender<BridgeEvent>, req: AgentTurnRequest) -> Agent
             let _ = tx.send(BridgeEvent::AgentTurnFinished {
                 session_id: sid,
                 ok: outcome.started && outcome.success,
-                reply: if outcome.started && outcome.success {
-                    Some(if outcome.aborted {
-                        "Bille's Agent Harness run cancelled.".to_string()
-                    } else {
-                        "Bille's Agent Harness run completed.".to_string()
-                    })
-                } else {
-                    None
-                },
+                reply: finalize_harness_reply(&outcome),
                 error: if !outcome.started {
                     Some(outcome.error.unwrap_or_else(|| {
                         "Could not start Bille's Agent Harness. Ensure `SF agent harness` is built (`dist/cli.js`) or `billes-harness` is on PATH.".to_string()
@@ -145,13 +137,7 @@ pub fn spawn_agent_turn(tx: Sender<BridgeEvent>, req: AgentTurnRequest) -> Agent
                     let _ = tx.send(BridgeEvent::AgentTurnFinished {
                         session_id: sid,
                         ok: outcome.success,
-                        reply: outcome.success.then(|| {
-                            if outcome.aborted {
-                                "Bille's Agent Harness run cancelled.".to_string()
-                            } else {
-                                "Bille's Agent Harness run completed.".to_string()
-                            }
-                        }),
+                        reply: finalize_harness_reply(&outcome),
                         error: (!outcome.success).then(|| {
                             outcome.error.unwrap_or_else(|| "Bille's Agent Harness run failed.".to_string())
                         }),
@@ -407,8 +393,23 @@ struct HarnessRunOutcome {
     started: bool,
     success: bool,
     aborted: bool,
+    streamed_markdown: bool,
     error: Option<String>,
     usage_tokens: u64,
+}
+
+fn finalize_harness_reply(outcome: &HarnessRunOutcome) -> Option<String> {
+    if !(outcome.started && outcome.success) {
+        return None;
+    }
+    if outcome.streamed_markdown {
+        return None;
+    }
+    Some(if outcome.aborted {
+        "Bille's Agent Harness run cancelled.".to_string()
+    } else {
+        "Bille's Agent Harness run completed.".to_string()
+    })
 }
 
 struct HarnessBridgeSessionState {
@@ -440,6 +441,7 @@ impl HarnessBridgeSessionState {
                 started: true,
                 success: true,
                 aborted: false,
+                streamed_markdown: false,
                 error: None,
                 usage_tokens: 0,
             },
@@ -621,6 +623,9 @@ fn handle_harness_adapter_event(
         }
         AdapterBridgeEvent::Markdown { chunk } => {
             state.run_started = true;
+            if !chunk.is_empty() {
+                state.outcome.streamed_markdown = true;
+            }
             let _ = tx.send(BridgeEvent::AgentStreamDelta {
                 session_id: sid.clone(),
                 delta: chunk,
@@ -1028,6 +1033,7 @@ fn try_run_cli_harness(
                 started: false,
                 success: false,
                 aborted: false,
+                streamed_markdown: false,
                 error: Some(err.to_string()),
                 usage_tokens: 0,
             };
@@ -1040,6 +1046,7 @@ fn try_run_cli_harness(
             started: false,
             success: false,
             aborted: false,
+            streamed_markdown: false,
             error: Some("Failed to acquire harness event receiver.".to_string()),
             usage_tokens: 0,
         };
@@ -1079,6 +1086,7 @@ fn try_run_cli_harness(
                 started: false,
                 success: false,
                 aborted: false,
+                streamed_markdown: false,
                 error: Some(err.to_string()),
                 usage_tokens: 0,
             };
@@ -1091,12 +1099,28 @@ fn try_run_cli_harness(
         req.config.model.clone(),
     );
 
+    let mut cancel_deadline: Option<std::time::Instant> = None;
+
     loop {
-        if cancel_flag.load(Ordering::Relaxed) {
-            let _ = bridge.cancel_run();
-            let _ = tx.send(BridgeEvent::LogLine("[harness] Cancellation requested.".to_string()));
+        if cancel_deadline.is_none() && cancel_flag.load(Ordering::Relaxed) {
+            if let Err(err) = bridge.cancel_run() {
+                let _ = tx.send(BridgeEvent::LogLine(format!(
+                    "[harness] Failed to send cancel_run: {err}"
+                )));
+            } else {
+                let _ = tx.send(BridgeEvent::LogLine(
+                    "[harness] Cancellation requested; draining trailing events.".to_string(),
+                ));
+            }
             state.outcome.aborted = true;
+            cancel_deadline = Some(std::time::Instant::now() + Duration::from_millis(1500));
+        }
+
+        if let Some(deadline) = cancel_deadline
+            && std::time::Instant::now() >= deadline
+        {
             state.finished = true;
+            state.clear_active_gate(tx);
             break;
         }
 
@@ -1109,7 +1133,12 @@ fn try_run_cli_harness(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                state.mark_disconnected(tx);
+                if cancel_deadline.is_some() {
+                    state.finished = true;
+                    state.clear_active_gate(tx);
+                } else {
+                    state.mark_disconnected(tx);
+                }
                 break;
             }
         }
@@ -1237,9 +1266,14 @@ pub fn spawn_ghost_suggestion(
     });
 }
 
-pub fn spawn_test_connection(tx: Sender<BridgeEvent>, config: LlmConfig) {
+pub fn spawn_test_connection(tx: Sender<BridgeEvent>, config: LlmConfig, workspace_root: PathBuf) {
     thread::spawn(move || {
-        let res = LlmClient::test_connection(&config);
+        let res = if config.provider == AiProvider::CliHarness {
+            let model_override = (!config.model.trim().is_empty()).then_some(config.model.as_str());
+            crate::harness_bridge::probe_harness_bridge(&workspace_root, None, model_override)
+        } else {
+            LlmClient::test_connection(&config)
+        };
         match res {
             Ok(msg) => {
                 let _ = tx.send(BridgeEvent::AiConnectionTestResult { ok: true, message: msg });
@@ -1279,7 +1313,8 @@ fn local_ghost_completion(target_file: &str, prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        handle_harness_adapter_event, parse_harness_spec_summary, HarnessBridgeSessionState,
+        finalize_harness_reply, handle_harness_adapter_event, parse_harness_spec_summary,
+        HarnessBridgeSessionState, HarnessRunOutcome,
     };
     use crate::harness_bridge::BridgeEvent;
     use billes_harness_adapter::{
@@ -1833,5 +1868,83 @@ mod tests {
             e,
             BridgeEvent::HarnessContextUpdate { used_tokens: 4000, max_tokens: 128000, .. }
         )));
+    }
+
+    #[test]
+    fn finalize_harness_reply_preserves_streamed_markdown() {
+        let streamed_ok = HarnessRunOutcome {
+            started: true,
+            success: true,
+            aborted: false,
+            streamed_markdown: true,
+            error: None,
+            usage_tokens: 100,
+        };
+        assert_eq!(finalize_harness_reply(&streamed_ok), None);
+
+        let silent_ok = HarnessRunOutcome {
+            started: true,
+            success: true,
+            aborted: false,
+            streamed_markdown: false,
+            error: None,
+            usage_tokens: 0,
+        };
+        assert_eq!(
+            finalize_harness_reply(&silent_ok).as_deref(),
+            Some("Bille's Agent Harness run completed.")
+        );
+
+        let silent_aborted = HarnessRunOutcome {
+            aborted: true,
+            ..silent_ok
+        };
+        assert_eq!(
+            finalize_harness_reply(&silent_aborted).as_deref(),
+            Some("Bille's Agent Harness run cancelled.")
+        );
+
+        let failed = HarnessRunOutcome {
+            started: true,
+            success: false,
+            aborted: false,
+            streamed_markdown: true,
+            error: Some("boom".to_string()),
+            usage_tokens: 0,
+        };
+        assert_eq!(finalize_harness_reply(&failed), None);
+    }
+
+    #[test]
+    fn markdown_chunk_sets_streamed_markdown_flag() {
+        let (tx, _rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-md".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::Markdown {
+                chunk: String::new(),
+            },
+            &tx,
+            &bridge,
+        );
+        assert!(!state.outcome.streamed_markdown);
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::Markdown {
+                chunk: "Hello from harness".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        assert!(state.run_started);
+        assert!(state.outcome.streamed_markdown);
+        assert_eq!(finalize_harness_reply(&state.outcome), None);
     }
 }

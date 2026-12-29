@@ -1594,7 +1594,11 @@ impl SfAgentIdeApp {
                         }
                     }
                     "ai_test_conn" => {
-                        spawn_test_connection(self.tx.clone(), self.ai_config.clone());
+                        spawn_test_connection(
+                            self.tx.clone(),
+                            self.ai_config.clone(),
+                            self.workspace_root.clone(),
+                        );
                         self.toast(ToastKind::Info, "AI Provider", "Testing connection...");
                     }
                     "deploy_dry" => {

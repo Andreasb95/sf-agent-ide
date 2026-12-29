@@ -347,7 +347,11 @@ impl SfAgentIdeApp {
                                         });
                                     }
                                     if ui.button("Test Provider Connection").clicked() {
-                                        spawn_test_connection(self.tx.clone(), self.ai_config.clone());
+                                        spawn_test_connection(
+                                            self.tx.clone(),
+                                            self.ai_config.clone(),
+                                            self.workspace_root.clone(),
+                                        );
                                         self.toast(ToastKind::Info, "AI Provider", "Testing connection...");
                                     }
                                     ui.separator();
@@ -1358,6 +1362,7 @@ impl SfAgentIdeApp {
 
         if let Some(resp) = response_to_send
             && let Err(err) = gate.req.bridge.respond_gate(&gate.req.gate_id, resp) {
+                keep_open = true;
                 self.toast(ToastKind::Error, "Harness Gate Error", err.to_string());
             }
         if keep_open {

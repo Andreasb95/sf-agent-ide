@@ -1,10 +1,13 @@
 use super::events::{BridgeEvent, HarnessCheckpointSummary, HarnessSpecSummary, RoutingConfigSummary};
-use billes_harness_adapter::{BridgeConfig as AdapterBridgeConfig, HarnessBridge};
+use billes_harness_adapter::{
+    BridgeCommand, BridgeConfig as AdapterBridgeConfig, BridgeEvent as AdapterBridgeEvent,
+    HarnessBridge,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 pub fn list_harness_checkpoints_local(workspace: &Path) -> Vec<HarnessCheckpointSummary> {
     let mut out = Vec::new();
     let cp_root = workspace.join(".harness").join("checkpoints");
@@ -211,6 +214,94 @@ pub fn build_harness_bridge_config(
     cfg
 }
 
+/// Waits for a `Pong` response matching `request_id` (or an untagged `Pong`),
+/// collecting any preceding `BridgeReady` metadata and surfacing matching `BridgeError`
+/// or negative `Ack` failures.
+pub fn await_bridge_pong(
+    rx: &mpsc::Receiver<AdapterBridgeEvent>,
+    request_id: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let deadline = Instant::now() + timeout;
+    let mut ready_info: Option<String> = None;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Timed out waiting for HarnessBridge Pong response.".to_string());
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(AdapterBridgeEvent::BridgeReady {
+                protocol_version,
+                workspace_root,
+            }) => {
+                ready_info = Some(format!("v{protocol_version} ({workspace_root})"));
+            }
+            Ok(AdapterBridgeEvent::Pong {
+                request_id: resp_id,
+                timestamp,
+            }) => {
+                if resp_id.as_deref().is_none_or(|id| id == request_id) {
+                    let prefix = ready_info
+                        .map(|info| format!("HarnessBridge {info}"))
+                        .unwrap_or_else(|| "HarnessBridge".to_string());
+                    return Ok(format!("{prefix} responded to Ping at {timestamp}."));
+                }
+            }
+            Ok(AdapterBridgeEvent::Ack {
+                request_id: resp_id,
+                ok: false,
+                detail,
+            }) => {
+                if resp_id.as_deref().is_none_or(|id| id == request_id) {
+                    return Err(detail.unwrap_or_else(|| "HarnessBridge rejected Ping.".to_string()));
+                }
+            }
+            Ok(AdapterBridgeEvent::BridgeError {
+                request_id: resp_id,
+                message,
+            }) => {
+                if resp_id.as_deref().is_none_or(|id| id == request_id) {
+                    return Err(message);
+                }
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                return Err("Timed out waiting for HarnessBridge Pong response.".to_string());
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("HarnessBridge disconnected before responding to Ping.".to_string());
+            }
+        }
+    }
+}
+
+/// Spawns a lightweight `HarnessBridge` session, sends `BridgeCommand::Ping`,
+/// and verifies a live `Pong` health-check before shutting down.
+pub fn probe_harness_bridge(
+    workspace: &Path,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Result<String, String> {
+    let cfg = build_harness_bridge_config(workspace, provider, model);
+    let bridge = HarnessBridge::spawn(cfg)
+        .map_err(|err| format!("Failed to spawn HarnessBridge: {err}"))?;
+    let Some(rx) = bridge.take_event_receiver() else {
+        let _ = bridge.shutdown();
+        return Err("Failed to acquire HarnessBridge event receiver.".to_string());
+    };
+    let req_id = format!("ping-{}", std::process::id());
+    if let Err(err) = bridge.send_command(&BridgeCommand::Ping {
+        request_id: Some(req_id.clone()),
+    }) {
+        let _ = bridge.shutdown();
+        return Err(format!("Failed to send Ping to HarnessBridge: {err}"));
+    }
+    let res = await_bridge_pong(&rx, &req_id, Duration::from_secs(5));
+    let _ = bridge.shutdown();
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,11 +469,67 @@ mod tests {
             &parsed[3],
             AdapterBridgeEvent::PackageStatus { kind: PackageKind::Developer, status: PackageStatus::Passed, .. }
         ));
-        assert!(matches!(
-            &parsed[4],
-            AdapterBridgeEvent::RunFinished { success: true, .. }
-        ));
+        assert!(matches!(&parsed[4], AdapterBridgeEvent::RunFinished { success: true, .. }));
         assert!(matches!(&parsed[5], AdapterBridgeEvent::Unknown));
+    }
+
+    #[test]
+    fn await_bridge_pong_collects_bridge_ready_and_matching_pong() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(AdapterBridgeEvent::BridgeReady {
+            protocol_version: "1.2.0".to_string(),
+            workspace_root: "/repo".to_string(),
+        })
+        .unwrap();
+        tx.send(AdapterBridgeEvent::Pong {
+            request_id: Some("other-req".to_string()),
+            timestamp: "11:59".to_string(),
+        })
+        .unwrap();
+        tx.send(AdapterBridgeEvent::Pong {
+            request_id: Some("ping-42".to_string()),
+            timestamp: "12:00".to_string(),
+        })
+        .unwrap();
+
+        let msg = await_bridge_pong(&rx, "ping-42", Duration::from_secs(1))
+            .expect("matching pong should succeed");
+        assert!(msg.contains("v1.2.0 (/repo)"));
+        assert!(msg.contains("12:00"));
+    }
+
+    #[test]
+    fn await_bridge_pong_surfaces_matching_bridge_error_and_negative_ack() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(AdapterBridgeEvent::BridgeError {
+            request_id: Some("ping-1".to_string()),
+            message: "CLI auth expired".to_string(),
+        })
+        .unwrap();
+        let err = await_bridge_pong(&rx, "ping-1", Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err, "CLI auth expired");
+
+        let (tx2, rx2) = mpsc::channel();
+        tx2.send(AdapterBridgeEvent::Ack {
+            request_id: Some("ping-2".to_string()),
+            ok: false,
+            detail: Some("Ping unsupported".to_string()),
+        })
+        .unwrap();
+        let err2 = await_bridge_pong(&rx2, "ping-2", Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err2, "Ping unsupported");
+    }
+
+    #[test]
+    fn await_bridge_pong_reports_disconnect_and_timeout() {
+        let (tx, rx) = mpsc::channel::<AdapterBridgeEvent>();
+        drop(tx);
+        let err = await_bridge_pong(&rx, "ping-1", Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("disconnected"));
+
+        let (_tx2, rx2) = mpsc::channel::<AdapterBridgeEvent>();
+        let err2 = await_bridge_pong(&rx2, "ping-1", Duration::from_millis(20)).unwrap_err();
+        assert!(err2.contains("Timed out"));
     }
 }
 
