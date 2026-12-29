@@ -130,10 +130,27 @@ pub fn spawn_run_unit_tests(
                     }
                 };
                 let _ = tx.send(BridgeEvent::LogLine(format!("[test-suite] {cmd_str}")));
+                let extra_env = match crate::secrets::resolve_script_env(&root, &cmd_str) {
+                    Ok(env) => env,
+                    Err(err) => {
+                        let _ = tx.send(BridgeEvent::LogLine(format!(
+                            "[test-suite] 1Password secret warning: {err}"
+                        )));
+                        std::collections::HashMap::new()
+                    }
+                };
                 let output = if cfg!(windows) {
-                    Command::new("cmd").args(["/C", &cmd_str]).current_dir(&root).output()
+                    Command::new("cmd")
+                        .args(["/C", &cmd_str])
+                        .current_dir(&root)
+                        .envs(&extra_env)
+                        .output()
                 } else {
-                    Command::new("sh").args(["-c", &cmd_str]).current_dir(&root).output()
+                    Command::new("sh")
+                        .args(["-c", &cmd_str])
+                        .current_dir(&root)
+                        .envs(&extra_env)
+                        .output()
                 };
                 match output {
                     Ok(out) => {

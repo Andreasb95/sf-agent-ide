@@ -90,6 +90,33 @@ pub fn run_environment_doctor(ai_config: &LlmConfig) -> Vec<DoctorCheckItem> {
         },
     });
 
+    // 5. 1Password CLI (op)
+    let op_status = crate::secrets::detect_op_cli(None);
+    items.push(DoctorCheckItem {
+        name: "1Password CLI (op)".to_string(),
+        ok: op_status.installed,
+        detail: op_status.detail,
+    });
+
+    // 6. Enterprise Security Policy
+    let policy = crate::security::load_enterprise_policy();
+    items.push(DoctorCheckItem {
+        name: "Enterprise Security Policy".to_string(),
+        ok: policy.require_workspace_trust_for_secrets && policy.require_workspace_trust_for_addons,
+        detail: format!(
+            "Trust required: secrets={}, addons={} | Vault allowlist: {} | TTL: {}s | Audit: {}",
+            policy.require_workspace_trust_for_secrets,
+            policy.require_workspace_trust_for_addons,
+            if policy.allowed_vaults.is_empty() {
+                "all".to_string()
+            } else {
+                policy.allowed_vaults.len().to_string()
+            },
+            policy.secret_cache_ttl_seconds,
+            policy.audit_logging
+        ),
+    });
+
     items
 }
 
@@ -174,6 +201,6 @@ mod tests {
     fn environment_doctor_runs_checks_without_panicking() {
         let cfg = LlmConfig::default();
         let items = run_environment_doctor(&cfg);
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 6);
     }
 }

@@ -400,21 +400,35 @@ pub fn execute_propose_edit(
 
 pub fn execute_run_command(workspace_root: &Path, args: &Value) -> Result<String, String> {
     let cmd_str = args["command"].as_str().ok_or("Missing 'command'")?;
+    let resolved_env = crate::secrets::resolve_script_env(workspace_root, cmd_str)?;
+
     #[cfg(target_os = "windows")]
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-Command", cmd_str])
-        .current_dir(workspace_root)
-        .output();
+    let mut cmd = {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", cmd_str]);
+        c
+    };
     #[cfg(not(target_os = "windows"))]
-    let output = Command::new("sh")
-        .args(["-c", cmd_str])
-        .current_dir(workspace_root)
-        .output();
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd_str]);
+        c
+    };
+
+    cmd.current_dir(workspace_root);
+    cmd.envs(&resolved_env);
+    let output = cmd.output();
 
     match output {
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = crate::secrets::redact_resolved_secrets(
+                &String::from_utf8_lossy(&out.stdout),
+                &resolved_env,
+            );
+            let stderr = crate::secrets::redact_resolved_secrets(
+                &String::from_utf8_lossy(&out.stderr),
+                &resolved_env,
+            );
             let combined = format!(
                 "exit={}\nstdout:\n{}\nstderr:\n{}",
                 out.status.code().unwrap_or(-1),

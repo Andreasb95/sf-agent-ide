@@ -16,7 +16,7 @@ use gpui_kit::*;
 
 use super::cli::{
     JiraCliStatus, JiraStory, build_ai_spec_prompt, build_spec_markdown, detect_jira_cli,
-    fetch_jira_stories, fetch_jira_story_detail, sample_jira_stories,
+    fetch_jira_stories_with_workspace, fetch_jira_story_detail_with_workspace, sample_jira_stories,
 };
 use crate::agent::client::{ChatMessage, LlmClient, LlmConfig};
 use crate::gpui_app::theme::{cobalt, danger_col, success_col, teal, warning_col};
@@ -150,8 +150,10 @@ impl JiraStoriesPanel {
         cx.notify();
 
         let (tx, rx) = async_channel::unbounded::<Result<Vec<JiraStory>, String>>();
+        let ws_root = self.workspace_root.clone();
         std::thread::spawn(move || {
-            let res = fetch_jira_stories(
+            let res = fetch_jira_stories_with_workspace(
+                Some(&ws_root),
                 if project.is_empty() {
                     None
                 } else {
@@ -223,8 +225,12 @@ impl JiraStoriesPanel {
         if fetch_detail && self.cli_status.installed && story.description.trim().is_empty() {
             let (tx, rx) = async_channel::unbounded::<Result<JiraStory, String>>();
             let key_bg = key.clone();
+            let ws_root = self.workspace_root.clone();
             std::thread::spawn(move || {
-                let _ = tx.send_blocking(fetch_jira_story_detail(&key_bg));
+                let _ = tx.send_blocking(fetch_jira_story_detail_with_workspace(
+                    Some(&ws_root),
+                    &key_bg,
+                ));
             });
             cx.spawn_in(window, async move |weak_this, window| {
                 if let Ok(Ok(detailed)) = rx.recv().await {

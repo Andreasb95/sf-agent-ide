@@ -15,6 +15,8 @@ mod lwc_validator;
 mod platform;
 mod project_templates;
 mod search;
+mod secrets;
+mod security;
 mod sf_api;
 mod sf_async_monitor;
 mod sf_bulk_api;

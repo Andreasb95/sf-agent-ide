@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,10 +169,28 @@ pub fn detect_jira_cli() -> JiraCliStatus {
 }
 
 pub fn fetch_jira_stories(project: Option<&str>, jql: Option<&str>) -> Result<Vec<JiraStory>, String> {
+    fetch_jira_stories_with_workspace(None, project, jql)
+}
+
+pub fn fetch_jira_stories_with_workspace(
+    workspace_root: Option<&Path>,
+    project: Option<&str>,
+    jql: Option<&str>,
+) -> Result<Vec<JiraStory>, String> {
     let program = resolve_jira_program().ok_or_else(|| {
         "jira CLI is not installed or not in PATH. Install jira-cli or use 'Load Demo Stories'."
             .to_string()
     })?;
+
+    let extra_env = match workspace_root {
+        Some(ws) => crate::secrets::resolve_addon_env(
+            ws,
+            super::ADDON_JIRA_CLI,
+            &HashMap::new(),
+            &HashMap::new(),
+        )?,
+        None => HashMap::new(),
+    };
 
     let mut base_args: Vec<String> = vec![
         "issue".to_string(),
@@ -191,6 +210,7 @@ pub fn fetch_jira_stories(project: Option<&str>, jql: Option<&str>) -> Result<Ve
     // 1. Try `--raw` (JSON output in ankitpokhrel/jira-cli)
     let mut cmd_raw = Command::new(&program);
     cmd_raw.args(&base_args).arg("--raw");
+    cmd_raw.envs(&extra_env);
     configure_command(&mut cmd_raw);
 
     if let Ok(out) = cmd_raw.output() {
@@ -210,6 +230,7 @@ pub fn fetch_jira_stories(project: Option<&str>, jql: Option<&str>) -> Result<Ve
         "KEY,TYPE,STATUS,PRIORITY,ASSIGNEE,SUMMARY",
         "--no-headers",
     ]);
+    cmd_plain.envs(&extra_env);
     configure_command(&mut cmd_plain);
 
     let out = cmd_plain
@@ -232,11 +253,29 @@ pub fn fetch_jira_stories(project: Option<&str>, jql: Option<&str>) -> Result<Ve
 }
 
 pub fn fetch_jira_story_detail(key: &str) -> Result<JiraStory, String> {
+    fetch_jira_story_detail_with_workspace(None, key)
+}
+
+pub fn fetch_jira_story_detail_with_workspace(
+    workspace_root: Option<&Path>,
+    key: &str,
+) -> Result<JiraStory, String> {
     let program = resolve_jira_program()
         .ok_or_else(|| "jira CLI is not installed or not in PATH.".to_string())?;
 
+    let extra_env = match workspace_root {
+        Some(ws) => crate::secrets::resolve_addon_env(
+            ws,
+            super::ADDON_JIRA_CLI,
+            &HashMap::new(),
+            &HashMap::new(),
+        )?,
+        None => HashMap::new(),
+    };
+
     let mut cmd_raw = Command::new(&program);
     cmd_raw.args(["issue", "view", key, "--raw"]);
+    cmd_raw.envs(&extra_env);
     configure_command(&mut cmd_raw);
 
     if let Ok(out) = cmd_raw.output() {
@@ -252,6 +291,7 @@ pub fn fetch_jira_story_detail(key: &str) -> Result<JiraStory, String> {
 
     let mut cmd_plain = Command::new(&program);
     cmd_plain.args(["issue", "view", key, "--plain"]);
+    cmd_plain.envs(&extra_env);
     configure_command(&mut cmd_plain);
 
     let out = cmd_plain

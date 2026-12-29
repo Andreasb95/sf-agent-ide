@@ -130,7 +130,7 @@ pub struct BilleWorkspace {
     git_cockpit: Entity<GitCockpitPanel>,
     addons_panel: Entity<AddonsPanel>,
     jira_stories_panel: Entity<JiraStoriesPanel>,
-    open_editors: HashMap<PathBuf, Entity<EditorPanel>>,
+    open_editors: HashMap<PathBuf, WeakEntity<EditorPanel>>,
     active_editor_path: Option<PathBuf>,
     logo: std::sync::Arc<gpui_kit::Image>,
     _bridge_pump: Task<()>,
@@ -290,6 +290,9 @@ impl BilleWorkspace {
 
         let weak_addons_toggle = cx.weak_entity();
         let weak_addons_open_jira = cx.weak_entity();
+        let weak_addons_open_secrets = cx.weak_entity();
+        let weak_addons_open_policy = cx.weak_entity();
+        let weak_addons_trust = cx.weak_entity();
         let addons_panel = cx.new(|cx| {
             AddonsPanel::new(
                 workspace_root.clone(),
@@ -328,6 +331,89 @@ impl BilleWorkspace {
                             });
                         });
                     }
+                },
+                move |window, cx| {
+                    let _ = weak_addons_open_secrets.update(cx, |ws, cx| {
+                        match crate::secrets::ensure_workspace_secrets_config(&ws.workspace_root) {
+                            Ok(abs_path) => {
+                                let wf = WorkspaceFile {
+                                    name: "secrets.json".to_string(),
+                                    rel_path: ".billes-ide/secrets.json".to_string(),
+                                    abs_path,
+                                    kind: SfFileKind::ConfigJson,
+                                };
+                                ws.open_file(wf, window, cx);
+                                ws.status_note =
+                                    "Opened .billes-ide/secrets.json for 1Password secret configuration"
+                                        .to_string();
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                ws.status_note = format!("Failed to open secrets.json: {err}");
+                                cx.notify();
+                            }
+                        }
+                    });
+                },
+                move |window, cx| {
+                    let _ = weak_addons_open_policy.update(cx, |ws, cx| {
+                        match crate::security::ensure_user_policy_file() {
+                            Ok(abs_path) => {
+                                let wf = WorkspaceFile {
+                                    name: "policy.json".to_string(),
+                                    rel_path: "~/.billes-ide/policy.json".to_string(),
+                                    abs_path,
+                                    kind: SfFileKind::ConfigJson,
+                                };
+                                ws.open_file(wf, window, cx);
+                                ws.status_note =
+                                    "Opened ~/.billes-ide/policy.json for Enterprise Security Policy"
+                                        .to_string();
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                ws.status_note = format!("Failed to open policy.json: {err}");
+                                cx.notify();
+                            }
+                        }
+                    });
+                },
+                move |trusted, _window, cx| {
+                    let _ = weak_addons_trust.update(cx, |ws, cx| {
+                        let ws_str = ws.workspace_root.to_string_lossy().to_string();
+                        if trusted {
+                            if !crate::security::is_workspace_trusted_in_list(
+                                &ws.workspace_root,
+                                &ws.persisted.trusted_workspaces,
+                            ) {
+                                ws.persisted.trusted_workspaces.push(ws_str.clone());
+                            }
+                        } else {
+                            let target = ws.workspace_root.clone();
+                            ws.persisted.trusted_workspaces.retain(|entry| {
+                                !crate::security::is_workspace_trusted_in_list(
+                                    &target,
+                                    std::slice::from_ref(entry),
+                                )
+                            });
+                        }
+                        save_ide_state(&ws.persisted);
+                        let policy = crate::security::load_enterprise_policy();
+                        crate::security::record_audit_event_if_enabled(
+                            policy.audit_logging,
+                            "workspace_trust",
+                            &ws_str,
+                            if trusted { "trusted" } else { "revoked" },
+                            "updated via AddonsPanel",
+                        );
+                        ws.status_note = if trusted {
+                            "Workspace marked as trusted for secrets & add-ons".to_string()
+                        } else {
+                            "Workspace trust revoked — workspace secrets & add-ons blocked"
+                                .to_string()
+                        };
+                        cx.notify();
+                    });
                 },
                 window,
                 cx,
@@ -397,7 +483,7 @@ impl BilleWorkspace {
                 cx.notify();
             });
             active_editor_path = Some(wf.abs_path.clone());
-            open_editors.insert(wf.abs_path.clone(), ed.clone());
+            open_editors.insert(wf.abs_path.clone(), ed.downgrade());
             center_tabs = center_tabs.panel_view(panel_handle(ed), cx);
         }
 
@@ -598,12 +684,7 @@ impl BilleWorkspace {
                 }
             }
             BridgeEvent::GitRefreshed => {
-                let git = load_git_summary(&self.workspace_root);
-                self.git = git.clone();
-                self.source_control.update(cx, |sc, cx| {
-                    sc.git = git;
-                    cx.notify();
-                });
+                self.refresh_git_async(window, cx);
             }
             BridgeEvent::SoqlLoaded(res) => {
                 self.busy_task = None;
@@ -621,13 +702,16 @@ impl BilleWorkspace {
                     sf.status_msg = format!("Described {sobject}");
                     cx.notify();
                 });
-                let updated_cache = self.sf_devtools.read(cx).schema_cache.clone();
+                let updated_cache = std::sync::Arc::new(self.sf_devtools.read(cx).schema_cache.clone());
                 let _ = updated_cache.save_default();
-                for ed in self.open_editors.values() {
-                    ed.update(cx, |panel, cx| {
-                        panel.schema_cache = updated_cache.clone();
-                        cx.notify();
-                    });
+                self.open_editors.retain(|_, w| w.upgrade().is_some());
+                for weak_ed in self.open_editors.values() {
+                    if let Some(ed) = weak_ed.upgrade() {
+                        ed.update(cx, |panel, cx| {
+                            panel.schema_cache = std::sync::Arc::clone(&updated_cache);
+                            cx.notify();
+                        });
+                    }
                 }
             }
             BridgeEvent::WorkspacePicked(path) => {
@@ -637,12 +721,7 @@ impl BilleWorkspace {
                 }
             }
             BridgeEvent::FilesChanged => {
-                self.files = scan_workspace_files(&self.workspace_root, 1200);
-                let files_clone = self.files.clone();
-                self.explorer.update(cx, |exp, cx| {
-                    exp.set_files(files_clone, cx);
-                });
-                let _ = self.tx.send(BridgeEvent::GitRefreshed);
+                self.refresh_files_and_git_async(window, cx);
             }
             BridgeEvent::AgentStreamDelta { delta, .. } => {
                 self.agent_chat.update(cx, |chat, cx| {
@@ -665,12 +744,7 @@ impl BilleWorkspace {
                     cx.notify();
                 });
                 self.status_note = "Ready".to_string();
-                let git = load_git_summary(&self.workspace_root);
-                self.git = git.clone();
-                self.source_control.update(cx, |sc, cx| {
-                    sc.git = git;
-                    cx.notify();
-                });
+                self.refresh_git_async(window, cx);
             }
             BridgeEvent::TestSuiteUpdated { framework, results, .. } => {
                 self.busy_task = None;
@@ -732,15 +806,62 @@ impl BilleWorkspace {
                 .any(|o| o.eq_ignore_ascii_case(&self.selected_org))
     }
 
+    fn refresh_git_async(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.workspace_root.clone();
+        cx.spawn_in(window, async move |weak_this, window| {
+            let git = window
+                .background_executor()
+                .spawn(async move { load_git_summary(&root) })
+                .await;
+            let _ = weak_this.update(window, |this, cx| {
+                this.git = git.clone();
+                this.source_control.update(cx, |sc, cx| {
+                    sc.git = git;
+                    cx.notify();
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_files_and_git_async(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.workspace_root.clone();
+        cx.spawn_in(window, async move |weak_this, window| {
+            let (files, git) = window
+                .background_executor()
+                .spawn(async move {
+                    let files = scan_workspace_files(&root, 1200);
+                    let git = load_git_summary(&root);
+                    (files, git)
+                })
+                .await;
+            let _ = weak_this.update(window, |this, cx| {
+                this.files = files.clone();
+                this.explorer.update(cx, |exp, cx| {
+                    exp.set_files(files, cx);
+                });
+                this.git = git.clone();
+                this.source_control.update(cx, |sc, cx| {
+                    sc.git = git;
+                    cx.notify();
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn open_file(&mut self, wf: WorkspaceFile, window: &mut Window, cx: &mut Context<Self>) {
         self.active_editor_path = Some(wf.abs_path.clone());
-        if let Some(existing) = self.open_editors.get(&wf.abs_path).cloned() {
+        self.open_editors.retain(|_, w| w.upgrade().is_some());
+        if let Some(existing) = self.open_editors.get(&wf.abs_path).and_then(|w| w.upgrade()) {
             self.dock_area.update(cx, |area, cx| {
                 area.add_panel_view(panel_handle(existing), DockPlacement::Center, None, window, cx);
             });
             return;
         }
-        let cache = self.sf_devtools.read(cx).schema_cache.clone();
+        let cache = std::sync::Arc::new(self.sf_devtools.read(cx).schema_cache.clone());
         let ed = cx.new(|cx| EditorPanel::new(&self.workspace_root, wf.clone(), window, cx));
         ed.update(cx, |panel, _| {
             panel.schema_cache = cache;
@@ -750,7 +871,7 @@ impl BilleWorkspace {
             p.items = diags;
             cx.notify();
         });
-        self.open_editors.insert(wf.abs_path, ed.clone());
+        self.open_editors.insert(wf.abs_path, ed.downgrade());
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(panel_handle(ed), DockPlacement::Center, None, window, cx);
         });
@@ -1611,7 +1732,7 @@ impl Render for BilleWorkspace {
                         }
                         "s" => {
                             if let Some(path) = this.active_editor_path.clone() {
-                                if let Some(ed) = this.open_editors.get(&path).cloned() {
+                                if let Some(ed) = this.open_editors.get(&path).and_then(|w| w.upgrade()) {
                                     let res = ed.update(cx, |panel, cx| panel.save(cx));
                                     this.status_note = match res {
                                         Ok(()) => "Saved".to_string(),

@@ -3,6 +3,8 @@ pub mod panel;
 
 pub use panel::JiraStoriesPanel;
 
+use std::collections::HashMap;
+
 use super::{AddonDescriptor, AddonSetting};
 
 pub const ADDON_JIRA_CLI: &str = "jira-cli";
@@ -24,5 +26,7 @@ pub fn descriptor() -> AddonDescriptor {
             default_enabled: false,
         }],
         command: None,
+        env: HashMap::new(),
+        secrets: HashMap::new(),
     }
 }
