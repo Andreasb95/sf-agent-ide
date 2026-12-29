@@ -132,7 +132,7 @@ pub fn spawn_agent_turn(tx: Sender<BridgeEvent>, req: AgentTurnRequest) -> Agent
                 } else {
                     None
                 },
-                usage_tokens: 0,
+                usage_tokens: outcome.usage_tokens,
             });
             let _ = tx.send(BridgeEvent::CommandFinished);
             return;
@@ -155,6 +155,19 @@ pub fn spawn_agent_turn(tx: Sender<BridgeEvent>, req: AgentTurnRequest) -> Agent
                         error: (!outcome.success).then(|| {
                             outcome.error.unwrap_or_else(|| "Bille's Agent Harness run failed.".to_string())
                         }),
+                        usage_tokens: outcome.usage_tokens,
+                    });
+                    let _ = tx.send(BridgeEvent::CommandFinished);
+                    return;
+                }
+                if req.config.provider == AiProvider::CliHarness {
+                    let _ = tx.send(BridgeEvent::AgentTurnFinished {
+                        session_id: sid,
+                        ok: false,
+                        reply: None,
+                        error: Some(outcome.error.unwrap_or_else(|| {
+                            "Could not start Bille's Agent Harness. Ensure `SF agent harness` is built (`dist/cli.js`) or `billes-harness` is on PATH.".to_string()
+                        })),
                         usage_tokens: 0,
                     });
                     let _ = tx.send(BridgeEvent::CommandFinished);
@@ -395,6 +408,7 @@ struct HarnessRunOutcome {
     success: bool,
     aborted: bool,
     error: Option<String>,
+    usage_tokens: u64,
 }
 
 struct HarnessBridgeSessionState {
@@ -406,6 +420,7 @@ struct HarnessBridgeSessionState {
     finished: bool,
     active_gate_id: Option<String>,
     unknown_event_warned: bool,
+    last_package_error: Option<String>,
     outcome: HarnessRunOutcome,
 }
 
@@ -420,11 +435,13 @@ impl HarnessBridgeSessionState {
             finished: false,
             active_gate_id: None,
             unknown_event_warned: false,
+            last_package_error: None,
             outcome: HarnessRunOutcome {
                 started: true,
                 success: true,
                 aborted: false,
                 error: None,
+                usage_tokens: 0,
             },
         }
     }
@@ -490,6 +507,26 @@ fn handle_harness_adapter_event(
             let _ = tx.send(BridgeEvent::LogLine(format!(
                 "[harness] Bridge v{protocol_version} ready at {workspace_root}"
             )));
+            let major = protocol_version.split('.').next().unwrap_or("");
+            if !major.is_empty() && major != "1" {
+                let msg = format!(
+                    "Harness bridge protocol v{protocol_version} may be incompatible with IDE adapter (expected v1.x)."
+                );
+                let _ = tx.send(BridgeEvent::LogLine(format!("[harness:protocol] {msg}")));
+                let _ = tx.send(BridgeEvent::HarnessTimelineEvent {
+                    session_id: sid.clone(),
+                    entry: AgentTimelineEntry {
+                        timestamp: "protocol".to_string(),
+                        role: "harness".to_string(),
+                        package_id: None,
+                        kind: "warning".to_string(),
+                        title: "Protocol Version Mismatch".to_string(),
+                        detail: msg,
+                        status: "warning".to_string(),
+                        duration_ms: None,
+                    },
+                });
+            }
         }
         AdapterBridgeEvent::RunStarted {
             feature_request,
@@ -705,6 +742,9 @@ fn handle_harness_adapter_event(
                 .or_else(|| usage.get("totalCostUsd"))
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
+            if total_tokens > 0 {
+                state.outcome.usage_tokens = state.outcome.usage_tokens.max(total_tokens);
+            }
             let _ = tx.send(BridgeEvent::HarnessUsageUpdate {
                 session_id: sid.clone(),
                 total_tokens,
@@ -749,6 +789,9 @@ fn handle_harness_adapter_event(
                 PackageStatus::Failed => "failed",
             };
             let detail = error_summary.clone().unwrap_or_default();
+            if status == PackageStatus::Failed && !detail.trim().is_empty() {
+                state.last_package_error = Some(format!("{title}: {detail}"));
+            }
             let _ = tx.send(BridgeEvent::LogLine(format!(
                 "[harness] Package `{title}` (cycle {cycle}): {st} {detail}"
             )));
@@ -877,6 +920,8 @@ fn handle_harness_adapter_event(
             state.outcome.aborted = is_aborted;
             if error.is_some() {
                 state.outcome.error = error;
+            } else if !success && state.outcome.error.is_none() {
+                state.outcome.error = state.last_package_error.take();
             }
             state.finished = true;
             state.clear_active_gate(tx);
@@ -984,6 +1029,7 @@ fn try_run_cli_harness(
                 success: false,
                 aborted: false,
                 error: Some(err.to_string()),
+                usage_tokens: 0,
             };
         }
     };
@@ -995,6 +1041,7 @@ fn try_run_cli_harness(
             success: false,
             aborted: false,
             error: Some("Failed to acquire harness event receiver.".to_string()),
+            usage_tokens: 0,
         };
     };
 
@@ -1033,6 +1080,7 @@ fn try_run_cli_harness(
                 success: false,
                 aborted: false,
                 error: Some(err.to_string()),
+                usage_tokens: 0,
             };
         }
     };
@@ -1584,6 +1632,206 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e,
             BridgeEvent::LogLine(line) if line.contains("Pong (ping-9)")
+        )));
+    }
+
+    #[test]
+    fn bridge_ready_warns_on_unsupported_major_protocol_version() {
+        let (tx, rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-ver".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::BridgeReady {
+                protocol_version: "1.2.0".to_string(),
+                workspace_root: "/ws".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        let ok_events: Vec<_> = rx.try_iter().collect();
+        assert!(!ok_events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessTimelineEvent { entry, .. } if entry.title == "Protocol Version Mismatch"
+        )));
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::BridgeReady {
+                protocol_version: "2.0.0".to_string(),
+                workspace_root: "/ws".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        let warn_events: Vec<_> = rx.try_iter().collect();
+        assert!(warn_events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessTimelineEvent { entry, .. }
+                if entry.kind == "warning"
+                    && entry.title == "Protocol Version Mismatch"
+                    && entry.detail.contains("2.0.0")
+        )));
+    }
+
+    #[test]
+    fn workflow_usage_and_package_failure_propagate_to_run_outcome() {
+        use billes_harness_adapter::{PackageKind, PackageStatus};
+
+        let (tx, rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-usage".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::WorkflowUsage {
+                usage: serde_json::json!({
+                    "totalTokens": 12450,
+                    "estimatedCostUsd": 0.042
+                }),
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::PackageStatus {
+                package_id: "pkg-1".to_string(),
+                kind: PackageKind::Tester,
+                title: "Apex Unit Tests".to_string(),
+                specialty: Some("apex".to_string()),
+                status: PackageStatus::Failed,
+                cycle: 1,
+                error_summary: Some("NullPointerException in LeadTriggerTest".to_string()),
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::RunFinished {
+                success: false,
+                error: None,
+                aborted: None,
+            },
+            &tx,
+            &bridge,
+        );
+
+        assert!(state.finished);
+        assert!(!state.outcome.success);
+        assert_eq!(state.outcome.usage_tokens, 12450);
+        assert_eq!(
+            state.outcome.error.as_deref(),
+            Some("Apex Unit Tests: NullPointerException in LeadTriggerTest")
+        );
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessUsageUpdate { total_tokens: 12450, .. }
+        )));
+    }
+
+    #[test]
+    fn tool_activity_and_streaming_events_map_to_bridge_events() {
+        use billes_harness_adapter::ToolActivityStatus;
+
+        let (tx, rx) = mpsc::channel();
+        let bridge = dummy_bridge();
+        let mut state = HarnessBridgeSessionState::new(
+            "sess-stream".to_string(),
+            "rust-1".to_string(),
+            "gpt-5".to_string(),
+        );
+
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::Markdown {
+                chunk: "Analyzing Apex classes...".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::ToolActivity {
+                id: "tc-1".to_string(),
+                role: "developer".to_string(),
+                package_id: Some("pkg-1".to_string()),
+                tool_name: "read_file".to_string(),
+                summary: "force-app/main/default/classes/LeadService.cls".to_string(),
+                status: ToolActivityStatus::Running,
+                duration_ms: None,
+                timestamp: "00:01".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::ToolActivity {
+                id: "tc-1".to_string(),
+                role: "developer".to_string(),
+                package_id: Some("pkg-1".to_string()),
+                tool_name: "read_file".to_string(),
+                summary: "Read 84 lines".to_string(),
+                status: ToolActivityStatus::Done,
+                duration_ms: Some(19),
+                timestamp: "00:01".to_string(),
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::CycleUpdate {
+                cycle: 2,
+                max_cycles: 5,
+            },
+            &tx,
+            &bridge,
+        );
+        handle_harness_adapter_event(
+            &mut state,
+            AdapterBridgeEvent::ContextWindow {
+                breakdown: serde_json::json!({ "usedTokens": 4000, "maxTokens": 128000 }),
+            },
+            &tx,
+            &bridge,
+        );
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::AgentStreamDelta { delta, .. } if delta == "Analyzing Apex classes..."
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::AgentToolCall { call_id, tool_name, .. }
+                if call_id == "tc-1" && tool_name == "developer:read_file"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::AgentToolResult { call_id, ok: true, summary, .. }
+                if call_id == "tc-1" && summary.contains("19ms")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessCycleUpdate { cycle: 2, max_cycles: 5, .. }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BridgeEvent::HarnessContextUpdate { used_tokens: 4000, max_tokens: 128000, .. }
         )));
     }
 }
