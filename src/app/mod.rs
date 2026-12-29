@@ -50,7 +50,8 @@ use crate::harness_bridge::{
     spawn_harness_list_specs, spawn_pick_folder_for, spawn_pick_workspace_folder,
     spawn_run_unit_tests, spawn_sf_anon_apex, spawn_sf_apex_tests, spawn_sf_debug_logs,
     spawn_sf_deploy, spawn_sf_deploy_workflow, spawn_sf_describe_sobject, spawn_sf_org_list,
-    spawn_sf_quick_deploy, spawn_sf_retrieve, start_file_watcher, validate_sf_file_target,
+    spawn_sf_org_list_silent, spawn_sf_quick_deploy, spawn_sf_retrieve, start_file_watcher,
+    validate_sf_file_target,
 };
 use billes_harness_adapter::{GateKind as HarnessGateKind, GateResponse as HarnessGateResponse};
 use crate::lsp_dap::{
@@ -64,8 +65,8 @@ use crate::project_templates::{
 };
 use crate::search::{ProjectSearchMatch, replace_across_project, spawn_project_search};
 use crate::sf_devtools::{
-    SfOrgEntry, create_missing_companion_meta, is_production_org, run_local_metadata_preflight,
-    scaffold_salesforce_component,
+    SfCliDeployOptions, SfDeployVerbosity, SfOrgEntry, create_missing_companion_meta,
+    is_production_org, run_local_metadata_preflight, scaffold_salesforce_component,
 };
 use crate::terminal::PtyTerminalSession;
 use crate::test_suite::{
@@ -79,7 +80,7 @@ use crate::ui_widgets::{
     modal_window_frame, paint_brand_mark, paint_down_arrow, paint_file_type_badge,
     paint_folder_icon, paint_git_branch_icon, paint_search_icon, paint_tree_chevron,
     paint_workspace_split_icon, render_activity_button, render_diff_viewer, render_kbd_chip,
-    render_minimap, render_segmented_control, render_underline_tab, render_welcome_dashboard,
+    render_minimap, render_underline_tab, render_welcome_dashboard,
 };
 use crate::workspace::{
     ExplorerNode, FlowNodeSummary, GitSummary, SfFileKind, WorkspaceFile, build_explorer_tree,
@@ -109,6 +110,7 @@ pub struct SfAgentIdeApp {
     file_filter: String,
     new_item_name: String,
     explorer_show_filter: bool,
+    explorer_show_internal: bool,
     explorer_create_kind: Option<&'static str>,
 
     open_buffers: Vec<OpenBuffer>,
@@ -264,6 +266,7 @@ pub struct SfAgentIdeApp {
     selected_org: String,
     validated_job_id: Option<String>,
     deploy_test_level: String,
+    sf_cli_options: SfCliDeployOptions,
     deploy_workflow: DeployWorkflowState,
     sf_debug_logs: Vec<SfDebugLogEntry>,
 
@@ -456,6 +459,10 @@ pub struct SfAgentIdeApp {
     // GitHub Release Auto-Updater
     update_state: IdeUpdateState,
 
+    screenshot_out: Option<PathBuf>,
+    screenshot_frames: u32,
+    screenshot_requested: bool,
+
     tx: Sender<BridgeEvent>,
     rx: Receiver<BridgeEvent>,
 }
@@ -513,8 +520,27 @@ impl SfAgentIdeApp {
         let deploy_test_level = persisted_state
             .deploy_test_level
             .clone()
-            .filter(|s| matches!(s.as_str(), "NoTestRun" | "RunLocalTests" | "RunAllTestsInOrg" | "RunSpecifiedTests"))
+            .filter(|s| {
+                matches!(
+                    s.as_str(),
+                    "NoTestRun" | "RunLocalTests" | "RunAllTestsInOrg" | "RunSpecifiedTests" | "RunRelevantTests"
+                )
+            })
             .unwrap_or_else(|| "RunLocalTests".to_string());
+        let cached_orgs = persisted_state.cached_orgs.clone();
+        let initial_selected_org = persisted_state
+            .selected_org
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                cached_orgs
+                    .iter()
+                    .find(|o| o.is_default_username)
+                    .or_else(|| cached_orgs.first())
+                    .map(|o| o.display_name().to_string())
+            })
+            .unwrap_or_default();
+        let sf_cli_options = persisted_state.sf_cli_options.clone().unwrap_or_default();
 
         let ws_str = workspace_root.to_string_lossy().to_string();
         let trusted_workspace = persisted_state.trusted_workspaces.contains(&ws_str);
@@ -593,6 +619,7 @@ impl SfAgentIdeApp {
             file_filter: String::new(),
             new_item_name: String::new(),
             explorer_show_filter: false,
+            explorer_show_internal: false,
             explorer_create_kind: None,
             open_buffers: Vec::new(),
             active_tab: 0,
@@ -729,10 +756,11 @@ impl SfAgentIdeApp {
             last_edit_time: 0.0,
             ghost_requested_for_edit: false,
             ai_agent_paused: false,
-            orgs: Vec::new(),
-            selected_org: String::new(),
+            orgs: cached_orgs,
+            selected_org: initial_selected_org,
             validated_job_id: None,
             deploy_test_level: deploy_test_level.clone(),
+            sf_cli_options,
             deploy_workflow: DeployWorkflowState {
                 test_level: deploy_test_level,
                 ..Default::default()
@@ -914,11 +942,31 @@ impl SfAgentIdeApp {
             toasts: ToastManager::default(),
             last_time: 0.0,
             update_state,
+            screenshot_out: std::env::var_os("BILLES_IDE_SCREENSHOT_OUT").map(PathBuf::from),
+            screenshot_frames: 0,
+            screenshot_requested: false,
             tx,
             rx,
         };
 
+        if let Ok(view) = std::env::var("BILLES_IDE_SCREENSHOT_VIEW") {
+            match view.trim().to_ascii_lowercase().as_str() {
+                "devtools" => {
+                    app.left_tab = LeftTab::SfDevTools;
+                }
+                "settings" => {
+                    app.settings_open = true;
+                    app.settings_tab = 4;
+                }
+                "welcome" => {
+                    app.open_buffers.clear();
+                }
+                _ => {}
+            }
+        }
+
         save_ide_state(&app.persisted_state);
+        spawn_sf_org_list_silent(app.tx.clone());
 
         if let Some(first_interesting) = app
             .files
@@ -944,6 +992,28 @@ impl SfAgentIdeApp {
         self.toast(ToastKind::Info, "Theme", format!("Switched to {}", preset.label()));
     }
 
+    pub(super) fn set_selected_org(&mut self, org: String) {
+        if self.selected_org != org {
+            self.selected_org = org;
+            self.persisted_state.selected_org = if self.selected_org.trim().is_empty() {
+                None
+            } else {
+                Some(self.selected_org.clone())
+            };
+            save_ide_state(&self.persisted_state);
+            self.sync_schema_cache_for_selected_org();
+        }
+    }
+
+    pub(super) fn persist_sf_cli_options(&mut self) {
+        self.persisted_state.sf_cli_options = Some(self.sf_cli_options.clone());
+        save_ide_state(&self.persisted_state);
+    }
+
+    pub(super) fn is_deploy_guarded(&self, org: &str) -> bool {
+        self.sf_cli_options.deploy_guard_enabled && self.is_org_write_protected(org)
+    }
+
     fn persist_editor_prefs(&mut self) {
         self.persisted_state.editor_font_size = Some(self.editor_font_size);
         self.persisted_state.show_minimap = Some(self.show_minimap);
@@ -951,6 +1021,7 @@ impl SfAgentIdeApp {
         self.persisted_state.auto_save = Some(self.auto_save);
         self.persisted_state.show_flow_panel = Some(self.show_flow_panel);
         self.persisted_state.deploy_test_level = Some(self.deploy_test_level.clone());
+        self.persisted_state.sf_cli_options = Some(self.sf_cli_options.clone());
         self.persisted_state.reduced_motion = Some(self.reduced_motion);
         self.persisted_state.show_codelens = Some(self.show_codelens);
         self.persisted_state.show_ai_suggestions = Some(self.show_ai_suggestions);
@@ -974,7 +1045,7 @@ impl SfAgentIdeApp {
         if self.busy_task.is_some() {
             return;
         }
-        if !dry_run && self.is_org_write_protected(&self.selected_org) {
+        if !dry_run && self.is_deploy_guarded(&self.selected_org) {
             self.protected_org_confirm = Some(ProtectedOrgConfirm {
                 org: self.selected_org.clone(),
                 reason: "Deploying to a Production or write-protected org requires explicit confirmation.".to_string(),
@@ -998,6 +1069,7 @@ impl SfAgentIdeApp {
                     valid,
                     self.deploy_test_level.clone(),
                     dry_run,
+                    self.sf_cli_options.clone(),
                 );
             }
             Err(err) => {
@@ -1020,6 +1092,7 @@ impl SfAgentIdeApp {
                     self.workspace_root.clone(),
                     self.selected_org.clone(),
                     valid,
+                    self.sf_cli_options.clone(),
                 );
             }
             Err(err) => {

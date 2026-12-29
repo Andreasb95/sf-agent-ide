@@ -1,7 +1,7 @@
 ﻿use super::events::{BridgeEvent, SObjectFieldInfo};
 use super::test_runner::spawn_run_unit_tests;
 use crate::deploy_workflow::{DeployComponentError, DeploymentRecord, SfDebugLogEntry};
-use crate::sf_devtools::SfOrgEntry;
+use crate::sf_devtools::{SfCliDeployOptions, SfOrgEntry};
 use crate::test_suite::TestFramework;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -86,56 +86,137 @@ fn emit_sf_error(tx: &Sender<BridgeEvent>, title: &str, message: String) {
     });
 }
 
+/// Parses `sf org list --json` output into a deduplicated list of `SfOrgEntry` items.
+pub fn parse_sf_org_list_json(raw: &str) -> Result<Vec<SfOrgEntry>, String> {
+    let json: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid JSON from `sf org list`: {e}"))?;
+    let mut orgs: Vec<SfOrgEntry> = Vec::new();
+    let mut seen_keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for (key, default_type) in [
+        ("nonScratchOrgs", "Production"),
+        ("scratchOrgs", "Scratch"),
+        ("sandboxes", "Sandbox"),
+        ("other", "Production"),
+    ] {
+        if let Some(arr) = json.pointer(&format!("/result/{key}")).and_then(|v| v.as_array()) {
+            for item in arr {
+                let alias = item.get("alias").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let username = item.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if alias.is_empty() && username.is_empty() {
+                    continue;
+                }
+                let is_dev_hub = item.get("isDevHub").and_then(|v| v.as_bool()).unwrap_or(false);
+                let is_sandbox = item.get("isSandbox").and_then(|v| v.as_bool()).unwrap_or(false);
+                let is_scratch = item.get("isScratch").and_then(|v| v.as_bool()).unwrap_or(false);
+                let is_default_username = item
+                    .get("isDefaultUsername")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let edition = item.get("orgEdition").and_then(|v| v.as_str()).unwrap_or("");
+                let instance_url = item
+                    .get("instanceUrl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let connected_status = item
+                    .get("connectedStatus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                let org_type = if is_scratch || key == "scratchOrgs" {
+                    "Scratch".to_string()
+                } else if is_sandbox || key == "sandboxes" {
+                    "Sandbox".to_string()
+                } else if is_dev_hub {
+                    "Production".to_string()
+                } else if edition.to_ascii_lowercase().contains("developer") {
+                    "Developer".to_string()
+                } else {
+                    default_type.to_string()
+                };
+
+                let dedup_key = if !username.is_empty() {
+                    username.to_ascii_lowercase()
+                } else {
+                    alias.to_ascii_lowercase()
+                };
+
+                if let Some(&idx) = seen_keys.get(&dedup_key) {
+                    let existing = &mut orgs[idx];
+                    if existing.alias.is_empty() && !alias.is_empty() {
+                        existing.alias = alias;
+                    }
+                    existing.is_dev_hub |= is_dev_hub;
+                    existing.is_default_username |= is_default_username;
+                    if existing.instance_url.is_empty() && !instance_url.is_empty() {
+                        existing.instance_url = instance_url;
+                    }
+                    if existing.connected_status.is_empty() && !connected_status.is_empty() {
+                        existing.connected_status = connected_status;
+                    }
+                } else {
+                    seen_keys.insert(dedup_key, orgs.len());
+                    orgs.push(SfOrgEntry {
+                        alias,
+                        username,
+                        org_type,
+                        is_dev_hub,
+                        is_default_username,
+                        instance_url,
+                        connected_status,
+                    });
+                }
+            }
+        }
+    }
+    Ok(orgs)
+}
+
 pub fn spawn_sf_org_list(tx: Sender<BridgeEvent>) {
+    spawn_sf_org_list_internal(tx, false);
+}
+
+pub fn spawn_sf_org_list_silent(tx: Sender<BridgeEvent>) {
+    spawn_sf_org_list_internal(tx, true);
+}
+
+fn spawn_sf_org_list_internal(tx: Sender<BridgeEvent>, silent: bool) {
     thread::spawn(move || {
         let _ = tx.send(BridgeEvent::LogLine("[sf] Running: sf org list --json".to_string()));
         let output = sf_command().args(["org", "list", "--json"]).output();
         match output {
             Ok(out) => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&stdout) {
-                    let mut orgs = Vec::new();
-                    for (key, default_type) in [
-                        ("nonScratchOrgs", "Sandbox"),
-                        ("scratchOrgs", "Scratch"),
-                        ("sandboxes", "Sandbox"),
-                    ] {
-                        if let Some(arr) = json.pointer(&format!("/result/{key}")).and_then(|v| v.as_array()) {
-                            for item in arr {
-                                let alias = item.get("alias").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                let username = item.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                if alias.is_empty() && username.is_empty() {
-                                    continue;
-                                }
-                                let is_dev_hub = item.get("isDevHub").and_then(|v| v.as_bool()).unwrap_or(false);
-                                let org_type = if is_dev_hub {
-                                    "Production".to_string()
-                                } else {
-                                    default_type.to_string()
-                                };
-                                orgs.push(SfOrgEntry {
-                                    alias,
-                                    username,
-                                    org_type,
-                                    is_dev_hub,
-                                });
-                            }
+                match parse_sf_org_list_json(&stdout) {
+                    Ok(orgs) => {
+                        let count = orgs.len();
+                        let _ = tx.send(BridgeEvent::OrgsLoaded(orgs));
+                        let _ = tx.send(BridgeEvent::LogLine(format!("[sf] Discovered {count} authenticated org(s).")));
+                    }
+                    Err(_) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        let detail = if stdout.trim().is_empty() { stderr.trim().to_string() } else { stdout.trim().to_string() };
+                        if silent {
+                            let _ = tx.send(BridgeEvent::LogLine(format!("[sf] Startup org list note: {detail}")));
+                        } else {
+                            emit_sf_error(&tx, "SF Org List", detail);
                         }
                     }
-                    let count = orgs.len();
-                    let _ = tx.send(BridgeEvent::OrgsLoaded(orgs));
-                    let _ = tx.send(BridgeEvent::LogLine(format!("[sf] Discovered {count} authenticated org(s).")));
-                } else {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let detail = if stdout.trim().is_empty() { stderr.trim().to_string() } else { stdout.trim().to_string() };
-                    emit_sf_error(&tx, "SF Org List", detail);
                 }
             }
             Err(err) => {
-                emit_sf_error(&tx, "SF CLI Launch Failed", format!("Could not run `sf`: {err}"));
+                if silent {
+                    let _ = tx.send(BridgeEvent::LogLine(format!("[sf] Could not run `sf` on startup: {err}")));
+                } else {
+                    emit_sf_error(&tx, "SF CLI Launch Failed", format!("Could not run `sf`: {err}"));
+                }
             }
         }
-        let _ = tx.send(BridgeEvent::CommandFinished);
+        if !silent {
+            let _ = tx.send(BridgeEvent::CommandFinished);
+        }
     });
 }
 
@@ -167,6 +248,7 @@ pub fn spawn_sf_deploy(
     source_path: String,
     test_level: String,
     dry_run: bool,
+    cli_opts: SfCliDeployOptions,
 ) {
     thread::spawn(move || {
         let validated_path = match validate_sf_file_target(&root, &source_path) {
@@ -198,6 +280,7 @@ pub fn spawn_sf_deploy(
         if dry_run {
             args.push("--dry-run".to_string());
         }
+        cli_opts.append_deploy_flags(&mut args);
         let _ = tx.send(BridgeEvent::LogLine(format!("[sf] sf {}", args.join(" "))));
         match sf_command().args(&args).current_dir(&root).output() {
             Ok(out) => {
@@ -265,7 +348,13 @@ pub fn spawn_sf_quick_deploy(tx: Sender<BridgeEvent>, root: PathBuf, org: String
     });
 }
 
-pub fn spawn_sf_retrieve(tx: Sender<BridgeEvent>, root: PathBuf, org: String, source_path: String) {
+pub fn spawn_sf_retrieve(
+    tx: Sender<BridgeEvent>,
+    root: PathBuf,
+    org: String,
+    source_path: String,
+    cli_opts: SfCliDeployOptions,
+) {
     thread::spawn(move || {
         let validated_path = match validate_sf_file_target(&root, &source_path) {
             Ok(p) => p,
@@ -286,6 +375,7 @@ pub fn spawn_sf_retrieve(tx: Sender<BridgeEvent>, root: PathBuf, org: String, so
             args.push("--target-org".to_string());
             args.push(org);
         }
+        cli_opts.append_retrieve_flags(&mut args);
         let _ = tx.send(BridgeEvent::LogLine(format!("[sf] sf {}", args.join(" "))));
         match sf_command().args(&args).current_dir(&root).output() {
             Ok(out) => {
@@ -517,6 +607,7 @@ pub fn spawn_sf_apex_tests(tx: Sender<BridgeEvent>, root: PathBuf, org: String) 
 
 
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_sf_deploy_workflow(
     tx: Sender<BridgeEvent>,
     root: PathBuf,
@@ -525,6 +616,7 @@ pub fn spawn_sf_deploy_workflow(
     test_level: String,
     specific_tests: String,
     dry_run: bool,
+    cli_opts: SfCliDeployOptions,
 ) {
     thread::spawn(move || {
         let mut args = vec![
@@ -591,6 +683,7 @@ pub fn spawn_sf_deploy_workflow(
             args.push("--target-org".to_string());
             args.push(org.clone());
         }
+        cli_opts.append_deploy_flags(&mut args);
         args.push("--json".to_string());
         let _ = tx.send(BridgeEvent::LogLine(format!("[deploy] sf {}", args.join(" "))));
 
@@ -883,6 +976,8 @@ pub fn spawn_sf_deploy_file_list(
     org: String,
     rel_paths: Vec<String>,
     dry_run: bool,
+    test_level: String,
+    cli_opts: SfCliDeployOptions,
 ) {
     thread::spawn(move || {
         let cancel = crate::sf_api::global_sf_cancel();
@@ -910,6 +1005,10 @@ pub fn spawn_sf_deploy_file_list(
             args.push("--source-dir".to_string());
             args.push(p.clone());
         }
+        if !test_level.trim().is_empty() {
+            args.push("--test-level".to_string());
+            args.push(test_level);
+        }
         if dry_run {
             args.push("--dry-run".to_string());
         }
@@ -917,6 +1016,7 @@ pub fn spawn_sf_deploy_file_list(
             args.push("--target-org".to_string());
             args.push(org);
         }
+        cli_opts.append_deploy_flags(&mut args);
         let _ = tx.send(BridgeEvent::LogLine(format!(
             "[sf] {} {} file(s)...",
             if dry_run { "Validating" } else { "Deploying" },
@@ -967,6 +1067,7 @@ pub fn spawn_sf_retrieve_metadata_batch(
     root: PathBuf,
     org: String,
     metadata_specs: Vec<String>,
+    cli_opts: SfCliDeployOptions,
 ) {
     thread::spawn(move || {
         if metadata_specs.is_empty() {
@@ -982,6 +1083,7 @@ pub fn spawn_sf_retrieve_metadata_batch(
             args.push("--target-org".to_string());
             args.push(org);
         }
+        cli_opts.append_retrieve_flags(&mut args);
         let _ = tx.send(BridgeEvent::LogLine(format!(
             "[sf] Retrieving {} component(s) from org...",
             metadata_specs.len()
@@ -1389,5 +1491,64 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn parse_sf_org_list_deduplicates_and_classifies_orgs() {
+        let json = r#"{
+            "status": 0,
+            "result": {
+                "other": [
+                    {
+                        "alias": "Dev",
+                        "username": "dev@agentforce.com",
+                        "orgEdition": "Developer Edition",
+                        "isSandbox": false,
+                        "isScratch": false,
+                        "isDevHub": false,
+                        "isDefaultUsername": true,
+                        "connectedStatus": "Connected",
+                        "instanceUrl": "https://example.my.salesforce.com"
+                    }
+                ],
+                "nonScratchOrgs": [
+                    {
+                        "alias": "Dev",
+                        "username": "dev@agentforce.com",
+                        "orgEdition": "Developer Edition",
+                        "isSandbox": false,
+                        "isScratch": false,
+                        "isDevHub": false,
+                        "isDefaultUsername": true,
+                        "connectedStatus": "Connected",
+                        "instanceUrl": "https://example.my.salesforce.com"
+                    },
+                    {
+                        "alias": "UAT",
+                        "username": "uat@example.com",
+                        "orgEdition": "Enterprise Edition",
+                        "isSandbox": true,
+                        "isScratch": false,
+                        "isDevHub": false,
+                        "isDefaultUsername": false,
+                        "connectedStatus": "Connected"
+                    }
+                ],
+                "scratchOrgs": [
+                    {
+                        "alias": "Scratch1",
+                        "username": "test-123@example.com",
+                        "isScratch": true
+                    }
+                ]
+            }
+        }"#;
+        let orgs = parse_sf_org_list_json(json).unwrap();
+        assert_eq!(orgs.len(), 3);
+        assert_eq!(orgs[0].alias, "Dev");
+        assert_eq!(orgs[0].org_type, "Developer");
+        assert!(orgs[0].is_default_username);
+        assert_eq!(orgs[1].org_type, "Sandbox");
+        assert_eq!(orgs[2].org_type, "Scratch");
     }
 }

@@ -1,4 +1,5 @@
 use crate::deploy_workflow::DeploymentRecord;
+use crate::sf_devtools::{SfCliDeployOptions, SfOrgEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -61,6 +62,12 @@ pub struct IdePersistedState {
     pub update_github_repo: Option<String>,
     #[serde(default)]
     pub auto_check_updates: Option<bool>,
+    #[serde(default)]
+    pub cached_orgs: Vec<SfOrgEntry>,
+    #[serde(default)]
+    pub selected_org: Option<String>,
+    #[serde(default)]
+    pub sf_cli_options: Option<SfCliDeployOptions>,
 }
 
 

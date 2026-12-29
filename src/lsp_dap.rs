@@ -1318,7 +1318,7 @@ pub fn run_local_diagnostics(rel_path: &str, content: &str) -> Vec<DiagnosticIte
                     file: rel_path.to_string(),
                     line: idx + 1,
                     severity: "warning",
-                    message: "Possible SOQL inside loop â€” verify bulkification.".to_string(),
+                    message: "Possible SOQL inside loop — verify bulkification.".to_string(),
                 });
             }
             for ch in trimmed.chars() {

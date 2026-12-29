@@ -62,11 +62,11 @@ impl ToastManager {
 
         let mut dismiss_id: Option<u64> = None;
         egui::Area::new(egui::Id::new("toast_stack"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-14.0, -34.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -34.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
-                    ui.set_max_width(340.0);
+                    ui.set_max_width(360.0);
                     for item in self.items.iter().rev() {
                         let accent = match item.kind {
                             ToastKind::Info => p.accent_cyan,
@@ -76,12 +76,12 @@ impl ToastManager {
                         };
                         let progress = (1.0 - (now - item.created_at) / item.duration_secs).clamp(0.0, 1.0) as f32;
                         egui::Frame::new()
-                            .fill(p.surface_high)
-                            .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                            .fill(p.surface_highest)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 65)))
                             .corner_radius(CornerRadius::same(crate::theme::ForgeDesignTokens::RADIUS_LG))
-                            .inner_margin(Margin::symmetric(12, 9))
+                            .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.set_min_width(260.0);
+                                ui.set_min_width(240.0);
                                 ui.horizontal(|ui| {
                                     let (bar_r, _) = ui.allocate_exact_size(vec2(3.0, 28.0), Sense::hover());
                                     ui.painter().rect_filled(bar_r, 2.0, accent);
@@ -222,70 +222,70 @@ pub fn paint_search_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
 }
 
 
-/// Modern 2026 Explorer file-type icon badge (22x15px rounded pill with semantic color + micro-label).
+/// Maps a file name to a semantic Lucide-style vector icon and accent color.
+pub fn file_icon_for_name(
+    file_name: &str,
+    p: CobaltForgePalette,
+) -> (crate::ui::icons::UiIcon, Color32) {
+    use crate::ui::icons::UiIcon;
+    let lower = file_name.to_lowercase();
+    if lower.ends_with(".cls") {
+        (UiIcon::Code, Color32::from_rgb(0x38, 0xBD, 0xF8))
+    } else if lower.ends_with(".trigger") {
+        (UiIcon::Bolt, Color32::from_rgb(0xF5, 0x9E, 0x0B))
+    } else if lower.ends_with(".apex") {
+        (UiIcon::Bolt, Color32::from_rgb(0x38, 0xBD, 0xF8))
+    } else if lower.ends_with(".flow-meta.xml") {
+        (UiIcon::Layers, Color32::from_rgb(0xA7, 0x8B, 0xFA))
+    } else if lower.ends_with(".permissionset-meta.xml") || lower.ends_with(".profile-meta.xml") {
+        (UiIcon::Shield, Color32::from_rgb(0xA7, 0x8B, 0xFA))
+    } else if lower.ends_with(".object-meta.xml") || lower.ends_with(".field-meta.xml") {
+        (UiIcon::Database, Color32::from_rgb(0x2D, 0xD4, 0xBF))
+    } else if lower.ends_with("-meta.xml") || lower.ends_with(".xml") || lower.ends_with(".cmp") || lower.ends_with(".svg") {
+        (UiIcon::Xml, Color32::from_rgb(0x2D, 0xD4, 0xBF))
+    } else if lower.ends_with(".rs") {
+        (UiIcon::Code, Color32::from_rgb(0xF9, 0x73, 0x16))
+    } else if lower.ends_with(".toml") {
+        (UiIcon::Settings, Color32::from_rgb(0xD9, 0x77, 0x06))
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+        (UiIcon::Js, Color32::from_rgb(0xFA, 0xCC, 0x15))
+    } else if lower.ends_with(".ts") || lower.ends_with(".tsx") {
+        (UiIcon::Code, Color32::from_rgb(0x3B, 0x82, 0xF6))
+    } else if lower.ends_with(".jsx") {
+        (UiIcon::Js, Color32::from_rgb(0x38, 0xBD, 0xF8))
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        (UiIcon::Html, Color32::from_rgb(0xFB, 0x71, 0x85))
+    } else if lower.ends_with(".css") || lower.ends_with(".scss") {
+        (UiIcon::Css, Color32::from_rgb(0x38, 0xBD, 0xF8))
+    } else if lower.ends_with(".json") {
+        (UiIcon::Braces, Color32::from_rgb(0x34, 0xD3, 0x99))
+    } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        (UiIcon::BookOpen, Color32::from_rgb(0x93, 0xC5, 0xFD))
+    } else if lower.ends_with(".soql") || lower.ends_with(".sql") {
+        (UiIcon::Database, Color32::from_rgb(0x14, 0xB8, 0xA6))
+    } else if lower.ends_with(".py") {
+        (UiIcon::Code, Color32::from_rgb(0x60, 0xA5, 0xFA))
+    } else if lower.ends_with(".go") {
+        (UiIcon::Code, Color32::from_rgb(0x22, 0xD3, 0xEE))
+    } else if lower.ends_with(".yml") || lower.ends_with(".yaml") {
+        (UiIcon::Settings, Color32::from_rgb(0xF4, 0x72, 0xB6))
+    } else if lower.ends_with(".sh") || lower.ends_with(".ps1") || lower.ends_with(".bat") {
+        (UiIcon::Terminal, Color32::from_rgb(0x4A, 0xDE, 0x80))
+    } else if lower.starts_with(".git") {
+        (UiIcon::GitBranch, Color32::from_rgb(0xF8, 0x71, 0x71))
+    } else {
+        (UiIcon::File, p.on_surface_variant)
+    }
+}
+
+/// Crisp 15px Lucide-inspired vector file icon for Explorer and Editor tabs.
 pub fn paint_file_type_badge(
     ui: &mut egui::Ui,
     file_name: &str,
     p: CobaltForgePalette,
 ) -> Color32 {
-    let lower = file_name.to_lowercase();
-    let (label, col): (&str, Color32) = if lower.ends_with(".cls") {
-        ("CLS", Color32::from_rgb(0x38, 0xBD, 0xF8))
-    } else if lower.ends_with(".trigger") {
-        ("TRG", Color32::from_rgb(0xF5, 0x9E, 0x0B))
-    } else if lower.ends_with(".flow-meta.xml") {
-        ("FLW", Color32::from_rgb(0xA7, 0x8B, 0xFA))
-    } else if lower.ends_with("-meta.xml") {
-        ("MTA", Color32::from_rgb(0x2D, 0xD4, 0xBF))
-    } else if lower.ends_with(".xml") || lower.ends_with(".cmp") || lower.ends_with(".svg") {
-        ("XML", Color32::from_rgb(0x2D, 0xD4, 0xBF))
-    } else if lower.ends_with(".rs") {
-        ("RS", Color32::from_rgb(0xF9, 0x73, 0x16))
-    } else if lower.ends_with(".toml") {
-        ("TML", Color32::from_rgb(0xD9, 0x77, 0x06))
-    } else if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
-        ("JS", Color32::from_rgb(0xFA, 0xCC, 0x15))
-    } else if lower.ends_with(".ts") || lower.ends_with(".tsx") {
-        ("TS", Color32::from_rgb(0x3B, 0x82, 0xF6))
-    } else if lower.ends_with(".jsx") {
-        ("JSX", Color32::from_rgb(0x38, 0xBD, 0xF8))
-    } else if lower.ends_with(".html") {
-        ("HTM", Color32::from_rgb(0xFB, 0x71, 0x85))
-    } else if lower.ends_with(".css") || lower.ends_with(".scss") {
-        ("CSS", Color32::from_rgb(0x81, 0x8C, 0xF8))
-    } else if lower.ends_with(".json") {
-        ("{}", Color32::from_rgb(0x34, 0xD3, 0x99))
-    } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
-        ("MD", Color32::from_rgb(0x93, 0xC5, 0xFD))
-    } else if lower.ends_with(".soql") || lower.ends_with(".sql") {
-        ("SQL", Color32::from_rgb(0x14, 0xB8, 0xA6))
-    } else if lower.ends_with(".py") {
-        ("PY", Color32::from_rgb(0x60, 0xA5, 0xFA))
-    } else if lower.ends_with(".go") {
-        ("GO", Color32::from_rgb(0x22, 0xD3, 0xEE))
-    } else if lower.ends_with(".yml") || lower.ends_with(".yaml") {
-        ("YML", Color32::from_rgb(0xF4, 0x72, 0xB6))
-    } else if lower.ends_with(".sh") || lower.ends_with(".ps1") || lower.ends_with(".bat") {
-        ("SH", Color32::from_rgb(0x4A, 0xDE, 0x80))
-    } else if lower.starts_with(".git") {
-        ("GIT", Color32::from_rgb(0xF8, 0x71, 0x71))
-    } else if lower.ends_with(".lock") {
-        ("LCK", p.on_surface_variant)
-    } else {
-        ("TXT", p.on_surface_variant)
-    };
-
-    let (rect, _) = ui.allocate_exact_size(vec2(24.0, 14.0), Sense::hover());
-    let bg = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 34);
-    let border = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 105);
-    ui.painter().rect(rect, 3.0, bg, Stroke::new(0.75_f32, border), egui::StrokeKind::Inside);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::monospace(8.0),
-        col,
-    );
+    let (icon_kind, col) = file_icon_for_name(file_name, p);
+    crate::ui::icons::icon(ui, icon_kind, 14.0, col);
     col
 }
 
@@ -494,8 +494,11 @@ pub fn render_minimap(
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, p.surface_low);
-    painter.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(1.0_f32, p.outline_variant));
+    painter.rect_filled(rect, 0.0, p.surface_lowest);
+    painter.line_segment(
+        [rect.left_top(), rect.left_bottom()],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(p.outline_variant.r(), p.outline_variant.g(), p.outline_variant.b(), 80)),
+    );
 
     let total = count_text_lines(text).max(1);
     let usable_h = (rect.height() - 12.0).max(40.0);
@@ -551,16 +554,17 @@ pub fn render_minimap(
         painter.rect_filled(Rect::from_min_size(Pos2::new(rect.right() - 12.0, y), vec2(10.0, 2.0)), 0.5, col);
     }
 
-    // Active cursor marker
+    // Active cursor marker (subtle wash + left accent tick)
     let cur_y = rect.top() + 6.0 + ((cursor_line.saturating_sub(1)) as f32 / total as f32) * usable_h;
     painter.rect_filled(
-        Rect::from_min_size(Pos2::new(rect.left() + 1.0, (cur_y - 3.0).max(rect.top())), vec2(rect.width() - 2.0, 7.0)),
+        Rect::from_min_size(Pos2::new(rect.left() + 1.0, (cur_y - 4.0).max(rect.top())), vec2(rect.width() - 2.0, 9.0)),
         1.0,
-        Color32::from_rgba_unmultiplied(p.primary.r(), p.primary.g(), p.primary.b(), 42),
+        Color32::from_rgba_unmultiplied(p.primary.r(), p.primary.g(), p.primary.b(), 22),
     );
-    painter.line_segment(
-        [Pos2::new(rect.left() + 1.0, cur_y), Pos2::new(rect.right() - 1.0, cur_y)],
-        Stroke::new(1.2_f32, p.primary),
+    painter.rect_filled(
+        Rect::from_min_size(Pos2::new(rect.left() + 1.0, (cur_y - 4.0).max(rect.top())), vec2(2.0, 9.0)),
+        0.5,
+        p.primary,
     );
 
     if (resp.clicked() || resp.dragged()) && let Some(pos) = resp.interact_pointer_pos() {
@@ -958,6 +962,7 @@ pub fn render_welcome_dashboard(
 ) -> WelcomeAction {
     let mut action = WelcomeAction::None;
 
+    let subtle = p.subtle_divider(true);
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
@@ -965,9 +970,9 @@ pub fn render_welcome_dashboard(
 
             // Precision Futurism Hero Card
             egui::Frame::new()
-                .fill(p.surface)
-                .stroke(Stroke::new(1.0_f32, p.outline))
-                .corner_radius(CornerRadius::same(12))
+                .fill(p.surface_low)
+                .stroke(Stroke::new(1.0_f32, subtle))
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::same(22))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -982,7 +987,7 @@ pub fn render_welcome_dashboard(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             egui::Frame::new()
                                 .fill(p.surface_high)
-                                .stroke(Stroke::new(1.0_f32, p.outline))
+                                .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(10, 5))
                                 .show(ui, |ui| {
@@ -1032,7 +1037,7 @@ pub fn render_welcome_dashboard(
                         ] {
                             egui::Frame::new()
                                 .fill(p.surface_high)
-                                .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                                .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(12, 6))
                                 .show(ui, |ui| {

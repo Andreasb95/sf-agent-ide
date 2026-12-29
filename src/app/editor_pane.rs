@@ -84,8 +84,10 @@ impl SfAgentIdeApp {
                         self.lsp_completion_cache = None;
                         self.lsp_pending_completion = None;
                         self.language_registry.set_status(lang_id, LanguageServerStatus::Running);
-                        let verb = if was_running { "Restarted" } else { "Started" };
-                        self.toast(ToastKind::Success, &format!("LSP {verb}"), format!("{} ({launched_via})", lang.name));
+                        self.logs.push(format!("[lsp] {} ready ({launched_via})", lang.name));
+                        if was_running {
+                            self.toast(ToastKind::Success, "LSP Restarted", format!("{} ({launched_via})", lang.name));
+                        }
                     }
                     Err(err) => {
                         self.language_registry.set_status(lang_id, LanguageServerStatus::Error(err.clone()));
@@ -341,16 +343,16 @@ impl SfAgentIdeApp {
             )
             .or_else(|| crate::sf_debug_center::extract_anon_apex_target_org(&buf.buf.text_cache));
 
-            egui::Frame::new()
+            let cl_resp = egui::Frame::new()
                 .fill(p.surface_lowest)
-                .inner_margin(Margin::symmetric(14, 2))
+                .inner_margin(Margin::symmetric(14, 5))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let org_badge = directive_org
                             .as_deref()
                             .map(|o| format!("☁ Target Org: [{o}] (Directive)"))
-                            .unwrap_or_else(|| "☁ Target Org ▼".to_string());
+                            .unwrap_or_else(|| "☁ Target Org  ▼".to_string());
                         if is_soql_doc {
                             if ui.add(egui::Button::new(RichText::new(org_badge).color(p.accent_cyan).size(10.8)).frame(false)).clicked() {
                                 actions.sf_set_soql_target_org = true;
@@ -381,13 +383,22 @@ impl SfAgentIdeApp {
                             }
                         }
                     });
-                });
+                })
+                .response;
+            ui.painter().line_segment(
+                [cl_resp.rect.left_bottom(), cl_resp.rect.right_bottom()],
+                Stroke::new(1.0_f32, p.subtle_divider(theme_preset.is_dark())),
+            );
         }
 
-        if show_codelens && matches!(buf.file.kind, SfFileKind::ApexClass | SfFileKind::ApexTrigger) {
-            egui::Frame::new()
+        if show_codelens
+            && !is_soql_doc
+            && !is_apex_anon_doc
+            && matches!(buf.file.kind, SfFileKind::ApexClass | SfFileKind::ApexTrigger)
+        {
+            let cl_resp = egui::Frame::new()
                 .fill(p.surface_lowest)
-                .inner_margin(Margin::symmetric(14, 2))
+                .inner_margin(Margin::symmetric(14, 5))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
@@ -421,7 +432,12 @@ impl SfAgentIdeApp {
                             actions.open_debug_logs = true;
                         }
                     });
-                });
+                })
+                .response;
+            ui.painter().line_segment(
+                [cl_resp.rect.left_bottom(), cl_resp.rect.right_bottom()],
+                Stroke::new(1.0_f32, p.subtle_divider(theme_preset.is_dark())),
+            );
         }
 
         if buf.disk_changed_prompt {
@@ -470,8 +486,13 @@ impl SfAgentIdeApp {
                 });
         }
 
-        // Screen 2: Subtle Inline Bille's AI Suggestion Banner
-        if show_ai_suggestion && matches!(buf.file.kind, SfFileKind::ApexClass | SfFileKind::RustSource) {
+        // Screen 2: Subtle Inline Bille's AI Suggestion Banner (skip on scratchpads)
+        if show_ai_suggestion
+            && !is_apex_anon_doc
+            && !is_soql_doc
+            && !buf.is_scratchpad
+            && matches!(buf.file.kind, SfFileKind::ApexClass | SfFileKind::RustSource)
+        {
             let suggestion = if let Some(d) = buf.diagnostics.first() {
                 Some(format!("Fix diagnostic on Ln {}: {}", d.line, d.message))
             } else if buf.file.kind == SfFileKind::ApexClass && !buf.file.name.to_lowercase().contains("test") {
@@ -480,26 +501,46 @@ impl SfAgentIdeApp {
                 None
             };
             if let Some(msg) = suggestion {
-                let ai_tint = Color32::from_rgba_unmultiplied(p.secondary.r(), p.secondary.g(), p.secondary.b(), 18);
-                let ai_border = Color32::from_rgba_unmultiplied(p.secondary.r(), p.secondary.g(), p.secondary.b(), 70);
+                let ai_tint = Color32::from_rgba_unmultiplied(p.secondary.r(), p.secondary.g(), p.secondary.b(), 16);
+                let ai_border = Color32::from_rgba_unmultiplied(p.secondary.r(), p.secondary.g(), p.secondary.b(), 60);
                 egui::Frame::new()
                     .fill(ai_tint)
-                    .stroke(Stroke::new(0.75_f32, ai_border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(12, 5))
+                    .stroke(Stroke::new(1.0_f32, ai_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 5))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Bille's AI").color(p.secondary).strong().size(10.5));
-                            ui.label(RichText::new(&msg).color(p.on_surface_variant).size(10.8));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 22.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
                                 if ui.small_button("Dismiss").clicked() {
                                     actions.dismiss_ai_suggestion = true;
                                 }
-                                if ui.add(egui::Button::new(RichText::new("Draft with Bille's AI").color(p.on_secondary_container).size(10.5)).fill(p.secondary_container)).clicked() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Draft with Bille's AI")
+                                                .color(p.on_secondary_container)
+                                                .size(10.5),
+                                        )
+                                        .fill(p.secondary_container),
+                                    )
+                                    .clicked()
+                                {
                                     actions.ai_draft_suggestion = Some(msg.clone());
                                 }
-                            });
-                        });
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new("Bille's AI").color(p.secondary).strong().size(10.5));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&msg).color(p.on_surface_variant).size(10.8),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&msg);
+                                });
+                            },
+                        );
                     });
             }
         }
@@ -512,27 +553,23 @@ impl SfAgentIdeApp {
             let fixable = first_diag.message.contains("missing explicit `with sharing`")
                 || first_diag.message.contains("Unescaped '&'")
                 || first_diag.message.contains("Missing companion metadata file");
+            let diag_msg = format!("Preflight (Ln {}): {}", first_diag.line, first_diag.message);
             ui.add_space(4.0);
             egui::Frame::new()
                 .fill(diag_tint)
-                .stroke(Stroke::new(0.75_f32, diag_border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 6))
+                .stroke(Stroke::new(1.0_f32, diag_border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 5))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot_r.center(), 3.6, diag_col);
-                        ui.label(
-                            RichText::new(format!("Preflight (Ln {}): {}", first_diag.line, first_diag.message))
-                                .color(p.on_surface)
-                                .size(11.5),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 22.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
                             if fixable
                                 && ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Quick Fix").color(p.on_primary_container).strong().size(11.0),
+                                            RichText::new("Quick Fix").color(p.on_primary_container).strong().size(10.8),
                                         )
                                         .fill(p.primary_container),
                                     )
@@ -543,8 +580,19 @@ impl SfAgentIdeApp {
                             if ui.small_button("Jump").clicked() {
                                 actions.goto_line = Some(first_diag.line);
                             }
-                        });
-                    });
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot_r.center(), 3.6, diag_col);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&diag_msg).color(p.on_surface).size(11.2),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&diag_msg);
+                            });
+                        },
+                    );
                 });
         }
 
@@ -564,17 +612,12 @@ impl SfAgentIdeApp {
         let word_occ_bg = Color32::from_rgba_unmultiplied(p.primary.r(), p.primary.g(), p.primary.b(), 36);
         let search_match_bg = Color32::from_rgba_unmultiplied(p.warning.r(), p.warning.g(), p.warning.b(), 55);
         let search_active_bg = Color32::from_rgba_unmultiplied(p.secondary.r(), p.secondary.g(), p.secondary.b(), 105);
-        let editor_bg = if theme_preset == IdeThemePreset::ForgeDark {
-            Color32::from_rgb(0x1E, 0x1E, 0x1E)
-        } else {
-            p.surface_lowest
-        };
+        let editor_bg = p.surface_lowest;
         let active_line_fill = if theme_preset.is_dark() {
-            Color32::from_white_alpha(9)
+            Color32::from_white_alpha(4)
         } else {
-            Color32::from_black_alpha(9)
+            Color32::from_black_alpha(5)
         };
-        let active_line_border = p.subtle_divider(theme_preset.is_dark());
         let rainbow_guides_dim: [Color32; 3] = [
             Color32::from_rgba_unmultiplied(0xFF, 0xD7, 0x00, 34), // Gold
             Color32::from_rgba_unmultiplied(0xDA, 0x70, 0xD6, 34), // Violet
@@ -746,14 +789,16 @@ impl SfAgentIdeApp {
 
         egui::Frame::new()
             .fill(editor_bg)
-            .inner_margin(Margin::symmetric(6, 6))
+            .inner_margin(Margin { left: 0, right: 6, top: 6, bottom: 6 })
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
+                    let show_minimap = show_minimap && buf.buf.line_count() >= 12;
                     let minimap_w = if show_minimap { 50.0 } else { 0.0 };
                     let editor_area_w = (ui.available_width() - minimap_w).max(200.0);
+                    let editor_viewport_h = ui.available_height();
 
                     ui.allocate_ui_with_layout(
-                        egui::vec2(editor_area_w, ui.available_height()),
+                        egui::vec2(editor_area_w, editor_viewport_h),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             egui::ScrollArea::both()
@@ -772,9 +817,14 @@ impl SfAgentIdeApp {
                                             p.on_surface_variant.b(),
                                             88,
                                         );
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 0.0;
-                                            ui.set_min_width(62.0);
+                                        let gutter_resp = egui::Frame::new()
+                                            .fill(p.surface_low)
+                                            .inner_margin(Margin { left: 6, right: 4, top: 0, bottom: 0 })
+                                            .show(ui, |ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                                    ui.set_min_width(58.0);
+                                                    ui.set_min_height((editor_viewport_h - 12.0).max(140.0));
                                             for line_no in 1..=line_total {
                                                 let has_bp = buf.buf.breakpoints.contains(&line_no);
                                                 let has_bm = buf.buf.bookmarks.contains(&line_no);
@@ -853,7 +903,17 @@ impl SfAgentIdeApp {
                                                     ui.scroll_to_rect(row_resp.response.rect, Some(egui::Align::Center));
                                                 }
                                             }
-                                        });
+                                                });
+                                            })
+                                            .response;
+                                        let g_div_col = p.subtle_divider(theme_preset.is_dark());
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(gutter_resp.rect.right(), gutter_resp.rect.top() - 6.0),
+                                                egui::pos2(gutter_resp.rect.right(), gutter_resp.rect.bottom().max(gutter_resp.rect.top() + editor_viewport_h)),
+                                            ],
+                                            Stroke::new(1.0_f32, g_div_col),
+                                        );
 
                                         // Rope-backed Polyglot Syntax-Highlighted Code Editor
                                         let prev_cursor = buf.cursor_char_idx;
@@ -922,6 +982,7 @@ impl SfAgentIdeApp {
                                             .code_editor()
                                             .frame(false)
                                             .desired_width(if word_wrap { (editor_area_w - 76.0).max(200.0) } else { f32::INFINITY })
+                                            .min_size(egui::vec2((editor_area_w - 76.0).max(200.0), (editor_viewport_h - 12.0).max(160.0)))
                                             .layouter(&mut layouter)
                                             .show(ui);
                                         let prev_for_edit = edit_output.response.changed().then(|| buf.buf.rope.to_string());
@@ -1038,7 +1099,7 @@ impl SfAgentIdeApp {
                                                 }
                                             }
                                         }
-                                        // Subtle active line highlight + 1px hairline
+                                        // Subtle active line highlight + crisp 2px left accent bar (no full-width box lines)
                                         if let Some(cur_row) = galley.rows.get(buf.cursor_line.saturating_sub(1)) {
                                             let y_t = gpos.y + cur_row.rect.top();
                                             let y_b = gpos.y + cur_row.rect.bottom();
@@ -1048,9 +1109,11 @@ impl SfAgentIdeApp {
                                                     egui::pos2(edit_rect.right(), y_b),
                                                 );
                                                 painter.rect_filled(line_rect, 0.0, active_line_fill);
-                                                let stroke = Stroke::new(1.0_f32, active_line_border);
-                                                painter.line_segment([egui::pos2(edit_rect.left(), y_t), egui::pos2(edit_rect.right(), y_t)], stroke);
-                                                painter.line_segment([egui::pos2(edit_rect.left(), y_b), egui::pos2(edit_rect.right(), y_b)], stroke);
+                                                let bar_rect = egui::Rect::from_min_max(
+                                                    egui::pos2(edit_rect.left(), y_t + 1.0),
+                                                    egui::pos2(edit_rect.left() + 2.0, (y_b - 1.0).max(y_t + 2.0)),
+                                                );
+                                                painter.rect_filled(bar_rect, 1.0, p.primary_container);
                                             }
                                         }
                                         let mut rendered_inline_diag_lines: HashSet<usize> = HashSet::new();

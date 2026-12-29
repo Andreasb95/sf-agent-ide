@@ -195,7 +195,13 @@ impl<'a> DirBuilder<'a> {
 
     fn into_nodes(self, prefix: &str) -> Vec<ExplorerNode> {
         let mut out = Vec::with_capacity(self.dirs.len() + self.files.len());
-        for (dir_name, child) in self.dirs {
+        let mut dirs: Vec<(&'a str, DirBuilder<'a>)> = self.dirs.into_iter().collect();
+        dirs.sort_by(|(a, _), (b, _)| {
+            a.starts_with('.')
+                .cmp(&b.starts_with('.'))
+                .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+        });
+        for (dir_name, child) in dirs {
             let name = dir_name.to_string();
             let rel_path = if prefix.is_empty() {
                 name.clone()
@@ -209,7 +215,14 @@ impl<'a> DirBuilder<'a> {
                 children,
             });
         }
-        for file in self.files {
+        let mut files = self.files;
+        files.sort_by(|a, b| {
+            a.name
+                .starts_with('.')
+                .cmp(&b.name.starts_with('.'))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        for file in files {
             out.push(ExplorerNode::File(file));
         }
         out
@@ -435,6 +448,17 @@ pub fn default_expanded_dirs(nodes: &[ExplorerNode]) -> HashSet<String> {
                     set.insert(sub.clone());
                 }
             }
+        }
+    }
+    set
+}
+
+pub fn collect_all_dir_paths(nodes: &[ExplorerNode]) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for node in nodes {
+        if let ExplorerNode::Dir { rel_path, children, .. } = node {
+            set.insert(rel_path.clone());
+            set.extend(collect_all_dir_paths(children));
         }
     }
     set
@@ -677,6 +701,12 @@ mod explorer_v2_tests {
         assert_eq!(sf_tree.len(), 2);
         assert!(dir_has_git_changes(&sf_tree, &git));
         assert!(is_companion_meta_xml("LeadSvc.cls-meta.xml"));
+
+        let uncompacted = build_explorer_tree(&files, "");
+        let all_dirs = collect_all_dir_paths(&uncompacted);
+        assert!(all_dirs.contains("force-app"));
+        assert!(all_dirs.contains("force-app/main/default/classes"));
+        assert!(all_dirs.contains("force-app/main/default/lwc/leadCard"));
     }
 }
 

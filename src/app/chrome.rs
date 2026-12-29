@@ -46,7 +46,7 @@ impl SfAgentIdeApp {
                             } else {
                                 for rel in recents {
                                     let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
-                                    if ui.button(format!("{name}  Â·  {rel}")).clicked() {
+                                    if ui.button(format!("{name}  ·  {rel}")).clicked() {
                                         let abs = self.workspace_root.join(&rel);
                                         let kind = SfFileKind::from_path(&abs);
                                         self.open_file(WorkspaceFile { name, rel_path: rel, abs_path: abs, kind });
@@ -214,24 +214,48 @@ impl SfAgentIdeApp {
                                 spawn_sf_org_list(self.tx.clone());
                                 ui.close_menu();
                             }
+                            if !self.selected_org.is_empty() && ui.button("Set Active as CLI Default").clicked() {
+                                crate::harness_bridge::spawn_sf_set_default_org(
+                                    self.tx.clone(),
+                                    self.workspace_root.clone(),
+                                    self.selected_org.clone(),
+                                );
+                                ui.close_menu();
+                            }
                             if !self.orgs.is_empty() {
                                 ui.separator();
+                                let mut next_org = self.selected_org.clone();
                                 for org in self.orgs.clone() {
                                     let name = org.display_name().to_string();
                                     let prod_mark = if is_production_org(&name, &self.orgs) { " [PROD]" } else { "" };
-                                    ui.selectable_value(&mut self.selected_org, name.clone(), format!("{name}{prod_mark}"));
+                                    ui.selectable_value(&mut next_org, name.clone(), format!("{name}{prod_mark}"));
+                                }
+                                if next_org != self.selected_org {
+                                    self.set_selected_org(next_org);
                                 }
                             }
                         });
                         ui.menu_button("Deploy Test Level", |ui| {
-                            for lvl in ["NoTestRun", "RunLocalTests", "RunAllTestsInOrg"] {
+                            for lvl in ["NoTestRun", "RunLocalTests", "RunAllTestsInOrg", "RunRelevantTests", "RunSpecifiedTests"] {
                                 if ui.radio_value(&mut self.deploy_test_level, lvl.to_string(), lvl).changed() {
+                                    self.deploy_workflow.test_level = self.deploy_test_level.clone();
                                     self.persist_editor_prefs();
                                 }
                             }
                         });
+                        if ui.checkbox(&mut self.sf_cli_options.deploy_guard_enabled, "Deploy Guard (Protect Prod/Folders)").changed() {
+                            self.persist_sf_cli_options();
+                        }
+                        if ui.checkbox(&mut self.sf_cli_options.check_conflicts, "Check for Conflicts").changed() {
+                            self.persist_sf_cli_options();
+                        }
+                        if ui.button("Configure Deploy & CLI Options...").clicked() {
+                            self.settings_open = true;
+                            self.settings_tab = 4;
+                            ui.close_menu();
+                        }
                         ui.separator();
-                        let is_prod = is_production_org(&self.selected_org, &self.orgs);
+                        let guard_blocked = self.is_deploy_guarded(&self.selected_org);
                         let active_sf_file = self.active_file_rel_path();
                         let has_sf_file = active_sf_file.is_some();
                         if ui
@@ -244,7 +268,7 @@ impl SfAgentIdeApp {
                             ui.close_menu();
                         }
                         if ui
-                            .add_enabled(self.busy_task.is_none() && !is_prod && has_sf_file, egui::Button::new("Deploy Active File"))
+                            .add_enabled(self.busy_task.is_none() && !guard_blocked && has_sf_file, egui::Button::new("Deploy Active File"))
                             .clicked()
                         {
                             if let Some(rel) = active_sf_file.clone() {
@@ -412,7 +436,7 @@ impl SfAgentIdeApp {
                     ui.label(RichText::new("Bille's IDE").color(p.on_surface).strong().size(13.5));
                     ui.label(RichText::new("/").color(p.outline).size(12.5));
 
-                    // Workspace switcher pill
+                    // Workspace switcher (borderless tonal chip)
                     let ws_label = self
                         .workspace_root
                         .file_name()
@@ -420,7 +444,7 @@ impl SfAgentIdeApp {
                         .unwrap_or("workspace");
                     let ws_resp = egui::Frame::new()
                         .fill(p.surface_high)
-                        .stroke(Stroke::new(1.0_f32, hairline))
+                        .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_MD))
                         .inner_margin(Margin::symmetric(9, 4))
                         .show(ui, |ui| {
@@ -444,10 +468,10 @@ impl SfAgentIdeApp {
                         spawn_pick_workspace_folder(self.tx.clone(), self.workspace_root.clone());
                     }
 
-                    // Git branch pill
+                    // Git branch pill (borderless tonal chip)
                     egui::Frame::new()
                         .fill(p.surface_high)
-                        .stroke(Stroke::new(1.0_f32, hairline))
+                        .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_MD))
                         .inner_margin(Margin::symmetric(9, 4))
                         .show(ui, |ui| {
@@ -473,28 +497,28 @@ impl SfAgentIdeApp {
                         self.toast(ToastKind::Success, "Trusted", "Workspace marked as trusted");
                     }
 
-                    ui.add_space(6.0);
+                    ui.add_space(12.0);
 
-                    // Compact Spotlight Command / Search Trigger
+                    // Wider Spotlight Command / Search Trigger
                     let cmd_resp = egui::Frame::new()
                         .fill(p.surface_lowest)
                         .stroke(Stroke::new(1.0_f32, hairline))
                         .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_MD))
-                        .inner_margin(Margin::symmetric(10, 4))
+                        .inner_margin(Margin::symmetric(12, 4))
                         .show(ui, |ui| {
-                            ui.set_min_width(180.0);
-                            ui.set_max_width(210.0);
+                            ui.set_min_width(290.0);
+                            ui.set_max_width(360.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let (sr_r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                                 paint_search_icon(ui.painter(), sr_r.center(), p.on_surface_variant);
                                 ui.label(
-                                    RichText::new("Search...")
+                                    RichText::new("Search files, > commands...")
                                         .color(p.on_surface_variant)
                                         .size(11.5),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    render_kbd_chip(ui, "Shift×2", p);
+                                    render_kbd_chip(ui, "Ctrl+P", p);
                                 });
                             });
                         })
@@ -513,6 +537,8 @@ impl SfAgentIdeApp {
                         let has_sf_file = active_sf_file.is_some();
                         let retrieve_btn = egui::Button::new(RichText::new("Retrieve").color(p.on_surface).size(11.5))
                             .fill(p.surface_high)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(egui::vec2(0.0, 26.0))
                             .stroke(Stroke::NONE);
                         if ui
                             .add_enabled(self.busy_task.is_none() && has_sf_file, retrieve_btn)
@@ -527,31 +553,28 @@ impl SfAgentIdeApp {
                                 self.trigger_sf_retrieve_file(rel);
                             }
 
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("â–¶ Run")
-                                        .color(p.on_primary)
-                                        .strong()
-                                        .size(11.5),
-                                )
-                                .fill(p.success),
-                            )
-                            .on_hover_text("Run active project in Terminal (F5)")
-                            .clicked()
+                        if crate::ui::components::icon_text_button(
+                            ui,
+                            crate::ui::icons::UiIcon::Play,
+                            "Run",
+                            false,
+                            p,
+                        )
+                        .on_hover_text("Run active project in Terminal (F5)")
+                        .clicked()
                         {
                             self.run_active_project();
                         }
 
                         if let Some(job_id) = self.validated_job_id.clone() {
-                            let is_prod = is_production_org(&self.selected_org, &self.orgs);
+                            let guard_blocked = self.is_deploy_guarded(&self.selected_org);
                             let qd_btn = egui::Button::new(
                                 RichText::new(format!("Quick ({})", &job_id[..job_id.len().min(8)]))
                                     .color(p.on_secondary_container)
                                     .size(11.0),
                             )
                             .fill(p.secondary_container);
-                            if ui.add_enabled(self.busy_task.is_none() && !is_prod, qd_btn).clicked() {
+                            if ui.add_enabled(self.busy_task.is_none() && !guard_blocked, qd_btn).clicked() {
                                 self.busy_task = Some(format!("sf quick-deploy {job_id}"));
                                 self.bottom_tab = BottomTab::Terminal;
                                 self.show_terminal = true;
@@ -564,15 +587,19 @@ impl SfAgentIdeApp {
                             }
                         }
 
-                        let is_prod = is_production_org(&self.selected_org, &self.orgs);
+                        let guard_blocked = self.is_deploy_guarded(&self.selected_org);
+                        let is_prot = self.is_org_write_protected(&self.selected_org);
                         let deploy_btn = egui::Button::new(
                             RichText::new("Deploy").color(p.on_primary_container).strong().size(11.5),
                         )
-                        .fill(if is_prod { p.error } else { p.primary_container });
+                        .fill(if guard_blocked { p.error } else { p.primary_container })
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(egui::vec2(0.0, 26.0))
+                        .stroke(Stroke::NONE);
                         if ui
-                            .add_enabled(self.busy_task.is_none() && !is_prod && has_sf_file, deploy_btn)
-                            .on_hover_text(if is_prod {
-                                "BLOCKED: Production/DevHub orgs cannot be deployed directly from IDE".to_string()
+                            .add_enabled(self.busy_task.is_none() && !guard_blocked && has_sf_file, deploy_btn)
+                            .on_hover_text(if guard_blocked {
+                                "BLOCKED: Deploy Guard active on Production/protected org (click Guard pill to configure)".to_string()
                             } else if let Some(rel) = active_sf_file.as_deref() {
                                 format!("Deploy `{rel}` to selected org")
                             } else {
@@ -585,6 +612,8 @@ impl SfAgentIdeApp {
 
                         let validate_btn = egui::Button::new(RichText::new("Validate").color(p.on_surface).size(11.5))
                             .fill(p.surface_high)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(egui::vec2(0.0, 26.0))
                             .stroke(Stroke::NONE);
                         if ui
                             .add_enabled(self.busy_task.is_none() && has_sf_file, validate_btn)
@@ -599,55 +628,101 @@ impl SfAgentIdeApp {
                                 self.trigger_sf_deploy_file(rel, true);
                             }
 
-                        // Compound Org Selector + Guard Safe Pill (laid out right-to-left to avoid overlapping Validate)
+                        // Compound Org Selector + Guard Status Label (single dot inside Org ComboBox)
                         egui::Frame::new()
-                            .fill(p.surface_container)
-                            .stroke(Stroke::new(1.0_f32, hairline))
+                            .fill(p.surface_high)
+                            .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 2))
+                            .inner_margin(Margin::symmetric(8, 3))
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let guard_col = if is_prod { p.error } else { p.success };
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let guard_col = if !self.sf_cli_options.deploy_guard_enabled {
+                                    p.warning
+                                } else if is_prot {
+                                    p.error
+                                } else {
+                                    p.success
+                                };
+                                let guard_txt = if !self.sf_cli_options.deploy_guard_enabled {
+                                    "Guard Off"
+                                } else if is_prot {
+                                    "Prod Locked"
+                                } else {
+                                    "Guard Safe"
+                                };
 
-                                egui::Frame::new()
-                                    .fill(p.surface_high)
-                                    .corner_radius(CornerRadius::same(3))
-                                    .inner_margin(Margin::symmetric(5, 1))
+                                let guard_resp = egui::Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(guard_col.r(), guard_col.g(), guard_col.b(), 24))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(6, 2))
                                     .show(ui, |ui| {
                                         ui.label(
-                                            RichText::new(if is_prod { "Prod Locked" } else { "Guard Safe" })
+                                            RichText::new(guard_txt)
                                                 .color(guard_col)
-                                                .strong()
-                                                .size(10.0),
+                                                .size(10.0)
+                                                .strong(),
                                         );
-                                    });
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Click to configure Deploy Guard, Check Conflicts & SF CLI Options");
+                                if guard_resp.clicked() {
+                                    self.settings_open = true;
+                                    self.settings_tab = 4;
+                                }
 
                                 let org_label = if self.selected_org.is_empty() {
-                                    "DevSandbox".to_string()
+                                    "Select Org".to_string()
                                 } else {
                                     self.selected_org.clone()
                                 };
-                                egui::ComboBox::from_id_salt("top_org_selector")
-                                    .selected_text(RichText::new(&org_label).color(p.on_surface).size(11.5))
-                                    .width(96.0)
-                                    .show_ui(ui, |ui| {
-                                        if self.orgs.is_empty() {
+                                ui.scope(|ui| {
+                                    let vis = ui.visuals_mut();
+                                    vis.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                                    vis.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                                    vis.widgets.inactive.bg_stroke = Stroke::NONE;
+                                    vis.widgets.hovered.bg_stroke = Stroke::NONE;
+                                    egui::ComboBox::from_id_salt("top_org_selector")
+                                        .selected_text(RichText::new(&org_label).color(p.on_surface).size(11.5))
+                                        .width(78.0)
+                                        .show_ui(ui, |ui| {
+                                            let mut next_org = self.selected_org.clone();
+                                            if self.orgs.is_empty() {
+                                                ui.weak("No cached orgs");
+                                            } else {
+                                                for org in self.orgs.clone() {
+                                                    let name = org.display_name().to_string();
+                                                    let prod_mark = if is_production_org(&name, &self.orgs) { " [PROD]" } else { "" };
+                                                    let def_mark = if org.is_default_username { " ★" } else { "" };
+                                                    let label = format!("{name}{prod_mark}{def_mark}");
+                                                    ui.selectable_value(&mut next_org, name, label);
+                                                }
+                                                ui.separator();
+                                            }
+                                            if next_org != self.selected_org {
+                                                self.set_selected_org(next_org);
+                                            }
+                                            if !self.selected_org.is_empty() && ui.button("Set as CLI Default").clicked() {
+                                                crate::harness_bridge::spawn_sf_set_default_org(
+                                                    self.tx.clone(),
+                                                    self.workspace_root.clone(),
+                                                    self.selected_org.clone(),
+                                                );
+                                            }
                                             if ui.button("Refresh SF Orgs...").clicked() && self.busy_task.is_none() {
                                                 self.busy_task = Some("sf org list".to_string());
                                                 spawn_sf_org_list(self.tx.clone());
                                             }
-                                        } else {
-                                            for org in self.orgs.clone() {
-                                                let name = org.display_name().to_string();
-                                                let prod_mark = if is_production_org(&name, &self.orgs) { " [PROD]" } else { "" };
-                                                let label = format!("{name}{prod_mark}");
-                                                ui.selectable_value(&mut self.selected_org, name, label);
+                                            if ui.button("Configure Deploy & CLI...").clicked() {
+                                                self.settings_open = true;
+                                                self.settings_tab = 4;
                                             }
-                                        }
-                                    });
+                                        });
+                                });
 
-                                let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                                ui.painter().circle_filled(dot_r.center(), 3.6, guard_col);
+                                let (dot_r, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot_r.center(), 3.2, guard_col);
                             });
                     });
                 });
@@ -662,15 +737,21 @@ impl SfAgentIdeApp {
         egui::SidePanel::left("activity_bar")
             .exact_width(ForgeDesignTokens::ACTIVITY_BAR_W)
             .resizable(false)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.surface)
-                    .outer_margin(Margin { left: 6, right: 2, top: 4, bottom: 4 })
-                    .inner_margin(Margin::symmetric(6, 10))
-                    .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_LG))
-                    .stroke(Stroke::new(1.0_f32, divider)),
+                    .outer_margin(Margin::same(0))
+                    .inner_margin(Margin::symmetric(8, 10))
+                    .corner_radius(CornerRadius::ZERO)
+                    .stroke(Stroke::NONE),
             )
             .show(ctx, |ui| {
+                let r = ui.max_rect().expand2(egui::vec2(8.0, 10.0));
+                ui.painter().line_segment(
+                    [egui::pos2(r.right(), r.top()), egui::pos2(r.right(), r.bottom())],
+                    Stroke::new(1.0_f32, divider),
+                );
                 ui.vertical_centered(|ui| {
                     let git_count = self.git_summary.changes.len();
                     let bm_count = self.total_bookmark_count();
@@ -836,20 +917,13 @@ impl SfAgentIdeApp {
                     crate::ui::icons::icon(
                         ui,
                         crate::ui::icons::UiIcon::Cloud,
-                        13.0,
-                        if self.selected_org.is_empty() { p.on_surface_variant } else { p.accent_cyan },
+                        12.0,
+                        if is_prod { p.error } else { p.on_surface_variant },
                     );
                     if ui
                         .link(
                             RichText::new(format!("SF: {org_disp}"))
-                                .color(if is_prod {
-                                    p.error
-                                } else if self.selected_org.is_empty() {
-                                    p.on_surface_variant
-                                } else {
-                                    p.accent_cyan
-                                })
-                                .strong()
+                                .color(if is_prod { p.error } else { p.on_surface_variant })
                                 .monospace()
                                 .size(11.0),
                         )
@@ -909,9 +983,9 @@ impl SfAgentIdeApp {
                             }
                         }
                     }
-                    crate::ui::icons::icon(ui, crate::ui::icons::UiIcon::Code, 12.0, p.secondary);
+                    crate::ui::icons::icon(ui, crate::ui::icons::UiIcon::Code, 11.5, p.on_surface_variant);
                     if ui
-                        .link(RichText::new("Anon Apex").color(p.secondary).monospace().size(11.0))
+                        .link(RichText::new("Anon Apex").color(p.on_surface_variant).monospace().size(11.0))
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Open Anonymous Apex Scratchpad (Ctrl+Alt+N)")
                         .clicked()
@@ -992,7 +1066,7 @@ impl SfAgentIdeApp {
                         .flat_map(|s| s.tests.iter())
                         .filter(|t| t.status == TestStatus::Failed)
                         .count();
-                    let test_col = if fail_tests > 0 { p.error } else { p.success };
+                    let test_col = if fail_tests > 0 { p.error } else { p.on_surface_variant };
                     if ui
                         .link(RichText::new(format!("Tests: {total_tests} ({fail_tests} fail)")).color(test_col).monospace().size(11.0))
                         .clicked()
@@ -1003,6 +1077,8 @@ impl SfAgentIdeApp {
                     }
                     ui.separator();
                     let active_steps = &self.agent_sessions.active().steps;
+                    let is_agent_busy = active_steps.iter().any(|s| s.status == "running")
+                        || self.agent_sessions.active().harness_cycle.is_some();
                     let active_role = active_steps
                         .iter()
                         .find(|s| s.status == "running")
@@ -1011,10 +1087,14 @@ impl SfAgentIdeApp {
                             if let Some((c, m)) = self.agent_sessions.active().harness_cycle {
                                 format!("Harness: Cycle {c}/{m}")
                             } else {
-                                "Agent Chat Ready".to_string()
+                                "Agent Ready".to_string()
                             }
                         });
-                    ui.monospace(RichText::new(active_role).color(p.secondary).size(11.0));
+                    ui.monospace(
+                        RichText::new(active_role)
+                            .color(if is_agent_busy { p.secondary } else { p.on_surface_variant })
+                            .size(11.0),
+                    );
                     let total_tok = self.agent_sessions.active().total_tokens;
                     if total_tok > 0 {
                         let tok_label = if total_tok >= 1000 {
@@ -1049,7 +1129,7 @@ impl SfAgentIdeApp {
                         ui.separator();
                         if ui
                             .link(
-                                RichText::new(format!("âŸ³ Restart to Update ({})", staged.version_tag))
+                                RichText::new(format!("↻ Restart to Update ({})", staged.version_tag))
                                     .color(p.success)
                                     .strong()
                                     .monospace()
@@ -1064,13 +1144,13 @@ impl SfAgentIdeApp {
                         ui.separator();
                         if ui
                             .link(
-                                RichText::new(format!("â¬† Update {}", rel.latest_version))
+                                RichText::new(format!("⬆ Update {}", rel.latest_version))
                                     .color(p.primary)
                                     .strong()
                                     .monospace()
                                     .size(11.0),
                             )
-                            .on_hover_text("A new GitHub release is available â€” click to update")
+                            .on_hover_text("A new GitHub release is available — click to update")
                             .clicked()
                         {
                             self.update_state.modal_open = true;
@@ -1551,7 +1631,7 @@ impl SfAgentIdeApp {
                     _ => SfDevToolTab::Soql,
                 };
             } else if let Some(org_name) = act.strip_prefix("org_switch:") {
-                self.selected_org = org_name.to_string();
+                self.set_selected_org(org_name.to_string());
                 self.toast(ToastKind::Info, "Target Org", format!("Switched to {org_name}"));
             } else {
                 match act.as_str() {
@@ -1734,6 +1814,7 @@ impl SfAgentIdeApp {
         apex_line_coverage: &HashMap<String, crate::test_suite::ClassLineCoverage>,
         p: CobaltForgePalette,
         force_expand: bool,
+        show_internal: bool,
         sf_busy: bool,
         sf_is_prod: bool,
         clicked_file: &mut Option<WorkspaceFile>,
@@ -1745,54 +1826,74 @@ impl SfAgentIdeApp {
     ) {
         let indent_step = 13.0_f32;
         let indent = (depth as f32) * indent_step;
-        let guide_col = Color32::from_rgba_unmultiplied(p.outline_variant.r(), p.outline_variant.g(), p.outline_variant.b(), 80);
+        let guide_col = Color32::from_rgba_unmultiplied(p.outline_variant.r(), p.outline_variant.g(), p.outline_variant.b(), 145);
 
         for node in nodes {
             match node {
                 ExplorerNode::Dir { name, rel_path, children } => {
+                    if depth == 0 && !show_internal && !force_expand && name.starts_with('.') {
+                        continue;
+                    }
                     let is_open = force_expand || expanded_dirs.contains(rel_path);
                     let mut toggle_dir = false;
-                    let row_resp = egui::Frame::new()
+                    let mut guide_left_x: Option<f32> = None;
+                    let row_frame = egui::Frame::new()
                         .fill(Color32::TRANSPARENT)
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(Margin::symmetric(4, 2))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                if depth > 0 {
-                                    let (g_rect, _) = ui.allocate_exact_size(egui::vec2(indent, 16.0), egui::Sense::hover());
-                                    for d in 1..=depth {
-                                        let gx = g_rect.left() + ((d - 1) as f32) * indent_step + 6.0;
-                                        ui.painter().line_segment(
-                                            [egui::pos2(gx, g_rect.top() - 2.0), egui::pos2(gx, g_rect.bottom() + 2.0)],
-                                            Stroke::new(1.0_f32, guide_col),
-                                        );
-                                    }
-                                }
-                                let (chev_r, chev_resp) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::click());
-                                paint_tree_chevron(ui.painter(), chev_r.center(), is_open, p.on_surface_variant);
-                                if chev_resp.clicked() {
-                                    toggle_dir = true;
-                                }
-                                paint_folder_icon(ui, name, is_open, p);
-                                let lbl_col = if is_open { p.on_surface } else { p.on_surface_variant };
-                                if ui.selectable_label(false, RichText::new(name).color(lbl_col).strong().size(12.0)).clicked() {
-                                    toggle_dir = true;
-                                }
-                                if !is_open && !children.is_empty() {
-                                    let has_git = crate::workspace::dir_has_git_changes(children, git_statuses);
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 20.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    if !is_open && !children.is_empty() {
+                                        let has_git = crate::workspace::dir_has_git_changes(children, git_statuses);
                                         if has_git {
                                             let (dot_r, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
                                             ui.painter().circle_filled(dot_r.center(), 2.5, p.warning);
                                         }
                                         ui.monospace(RichText::new(format!("{}", children.len())).color(p.outline).size(9.5));
+                                    }
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if depth > 0 {
+                                            let (g_rect, _) = ui.allocate_exact_size(egui::vec2(indent, 16.0), egui::Sense::hover());
+                                            guide_left_x = Some(g_rect.left());
+                                        }
+                                        let (chev_r, chev_resp) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::click());
+                                        paint_tree_chevron(ui.painter(), chev_r.center(), is_open, p.on_surface_variant);
+                                        if chev_resp.clicked() {
+                                            toggle_dir = true;
+                                        }
+                                        paint_folder_icon(ui, name, is_open, p);
+                                        let lbl_col = if is_open { p.on_surface } else { p.on_surface_variant };
+                                        if ui
+                                            .add(
+                                                egui::Label::new(RichText::new(name).color(lbl_col).strong().size(12.0))
+                                                    .truncate()
+                                                    .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text(rel_path)
+                                            .clicked()
+                                        {
+                                            toggle_dir = true;
+                                        }
                                     });
-                                }
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
+                                },
+                            );
+                        });
+                    if let Some(left_x) = guide_left_x {
+                        let r = row_frame.response.rect;
+                        for d in 1..=depth {
+                            let gx = (left_x + ((d - 1) as f32) * indent_step + 6.0).round() + 0.5;
+                            ui.painter().line_segment(
+                                [egui::pos2(gx, r.top()), egui::pos2(gx, r.bottom())],
+                                Stroke::new(1.0_f32, guide_col),
+                            );
+                        }
+                    }
+                    let row_resp = row_frame.response.interact(egui::Sense::click());
                     if row_resp.clicked() {
                         toggle_dir = true;
                     }
@@ -1814,6 +1915,7 @@ impl SfAgentIdeApp {
                             apex_line_coverage,
                             p,
                             force_expand,
+                            show_internal,
                             sf_busy,
                             sf_is_prod,
                             clicked_file,
@@ -1826,26 +1928,24 @@ impl SfAgentIdeApp {
                     }
                 }
                 ExplorerNode::File(file) => {
+                    if depth == 0 && !show_internal && !force_expand && file.name.starts_with('.') {
+                        continue;
+                    }
                     let is_active = active_path.is_some_and(|ap| ap == file.abs_path);
                     let git_ch = git_statuses.get(&file.rel_path).copied();
                     let row_bg = if is_active { p.surface_high } else { Color32::TRANSPARENT };
 
+                    let mut guide_left_x: Option<f32> = None;
                     let row_frame = egui::Frame::new()
                         .fill(row_bg)
                         .corner_radius(CornerRadius::same(5))
-                        .inner_margin(Margin::symmetric(4, 2))
+                        .inner_margin(Margin::symmetric(4, 3))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 if depth > 0 {
                                     let (g_rect, _) = ui.allocate_exact_size(egui::vec2(indent, 16.0), egui::Sense::hover());
-                                    for d in 1..=depth {
-                                        let gx = g_rect.left() + ((d - 1) as f32) * indent_step + 6.0;
-                                        ui.painter().line_segment(
-                                            [egui::pos2(gx, g_rect.top() - 2.0), egui::pos2(gx, g_rect.bottom() + 2.0)],
-                                            Stroke::new(1.0_f32, guide_col),
-                                        );
-                                    }
+                                    guide_left_x = Some(g_rect.left());
                                 }
                                 ui.add_space(4.0);
                                 let badge_col = paint_file_type_badge(ui, &file.name, p);
@@ -1864,7 +1964,12 @@ impl SfAgentIdeApp {
                                     name_rt = name_rt.strong();
                                 }
                                 let resp = ui
-                                    .selectable_label(false, name_rt)
+                                    .add(
+                                        egui::Label::new(name_rt)
+                                            .truncate()
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(&file.rel_path);
                                 if resp.clicked() {
                                     *clicked_file = Some(file.clone());
@@ -1934,6 +2039,16 @@ impl SfAgentIdeApp {
                                 }
                             });
                         });
+                    if let Some(left_x) = guide_left_x {
+                        let r = row_frame.response.rect;
+                        for d in 1..=depth {
+                            let gx = (left_x + ((d - 1) as f32) * indent_step + 6.0).round() + 0.5;
+                            ui.painter().line_segment(
+                                [egui::pos2(gx, r.top()), egui::pos2(gx, r.bottom())],
+                                Stroke::new(1.0_f32, guide_col),
+                            );
+                        }
+                    }
                     if is_active {
                         let accent = egui::Rect::from_min_size(
                             row_frame.response.rect.left_top() + egui::vec2(1.0, 3.0),

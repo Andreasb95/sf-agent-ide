@@ -184,10 +184,7 @@ impl AgentSession {
             id: id.into(),
             title: "New Thread".to_string(),
             mode,
-            messages: vec![(
-                "Agent Chat".to_string(),
-                "Agent Chat ready. Use `@file`, `@symbol`, `@problems`, `@diff`, or `/harness` to run Ask, Agent, or Bille's Agent Harness.".to_string(),
-            )],
+            messages: Vec::new(),
             timeline: Vec::new(),
             steps: Vec::new(),
             tool_activities: Vec::new(),
@@ -296,6 +293,11 @@ impl SessionStore {
         if store.sessions.is_empty() {
             store.sessions.push(AgentSession::new("thread-1", AgentMode::Agent));
             store.active_idx = 0;
+        }
+        for sess in &mut store.sessions {
+            sess.messages.retain(|(role, text)| {
+                !(role == "Agent Chat" && text.starts_with("Agent Chat ready."))
+            });
         }
         if store.active_idx >= store.sessions.len() {
             store.active_idx = 0;

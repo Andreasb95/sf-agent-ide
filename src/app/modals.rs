@@ -25,13 +25,26 @@ impl SfAgentIdeApp {
         ];
 
         let screen = ctx.screen_rect();
-        let win_w = (screen.width() - 48.0).clamp(480.0, 760.0);
-        let win_h = (screen.height() - 64.0).clamp(360.0, 540.0);
-        let body_h = (win_h - 115.0).max(200.0);
-        let right_w = (win_w - 196.0).max(260.0);
-        let mut close_clicked = false;
+        let win_w = (screen.width() - 48.0).clamp(520.0, 780.0);
+        let win_h = (screen.height() - 40.0).clamp(440.0, 680.0);
+        let body_h = (win_h - 104.0).max(260.0);
+        let right_w = (win_w - 208.0).max(260.0);
+        let card_w = (right_w - 24.0).max(220.0);
+        let hairline = p.subtle_divider(self.theme_preset.is_dark());
+        let mut close_clicked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        // Subtle modal backdrop scrim
+        egui::Area::new(egui::Id::new("settings_backdrop_scrim"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Middle)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(135));
+            });
 
         egui::Window::new("Bille's IDE Settings")
+            .title_bar(false)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -42,18 +55,35 @@ impl SfAgentIdeApp {
             .frame(modal_window_frame(ctx, p))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Search:").color(p.on_surface_variant).size(11.5));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_search)
-                            .desired_width((win_w - 180.0).max(200.0))
-                            .hint_text("Search settings (theme, LSP, WASM, deploy, AI, motion)..."),
-                    );
+                    ui.label(RichText::new("Bille's IDE Settings").color(p.on_surface).strong().size(14.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close (Esc)").clicked() {
+                        if crate::ui::components::icon_button(ui, crate::ui::icons::UiIcon::X, false, "Close (Esc)", p).clicked() {
                             close_clicked = true;
                         }
                     });
                 });
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(p.surface_lowest)
+                    .stroke(Stroke::new(1.0_f32, hairline))
+                    .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_MD))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            crate::ui::icons::icon(ui, crate::ui::icons::UiIcon::Search, 12.0, p.on_surface_variant);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_search)
+                                    .frame(false)
+                                    .desired_width((win_w - 72.0).max(220.0))
+                                    .hint_text("Search settings (theme, LSP, WASM, deploy, AI, motion)..."),
+                            );
+                            if !self.settings_search.is_empty()
+                                && ui.add(egui::Button::new(RichText::new("×").color(p.on_surface_variant)).frame(false)).clicked()
+                            {
+                                self.settings_search.clear();
+                            }
+                        });
+                    });
                 ui.add_space(6.0);
                 ui.separator();
                 let search_q = self.settings_search.trim().to_lowercase();
@@ -72,19 +102,27 @@ impl SfAgentIdeApp {
                             let active = self.settings_tab == idx;
                             let resp = egui::Frame::new()
                                 .fill(if active { p.surface_high } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::new(1.0_f32, if active { p.primary } else { Color32::TRANSPARENT }))
-                                .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_SM))
-                                .inner_margin(Margin::symmetric(10, 6))
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_MD))
+                                .inner_margin(Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
                                     ui.set_min_width(116.0);
                                     ui.label(
                                         RichText::new(*lbl)
-                                            .color(if active { p.primary } else { p.on_surface_variant })
+                                            .color(if active { p.on_surface } else { p.on_surface_variant })
                                             .strong(),
                                     );
                                 })
                                 .response
-                                .interact(egui::Sense::click());
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if active {
+                                let bar = egui::Rect::from_min_size(
+                                    egui::pos2(resp.rect.left(), resp.rect.top() + 5.0),
+                                    egui::vec2(2.5, (resp.rect.height() - 10.0).max(6.0)),
+                                );
+                                ui.painter().rect_filled(bar, 1.0, p.primary);
+                            }
                             if resp.clicked() {
                                 self.settings_tab = idx;
                             }
@@ -94,6 +132,8 @@ impl SfAgentIdeApp {
 
                     ui.vertical(|ui| {
                         ui.set_width(right_w);
+                        ui.visuals_mut().widgets.inactive.bg_fill = p.surface_highest;
+                        ui.visuals_mut().widgets.inactive.weak_bg_fill = p.surface_highest;
                         egui::ScrollArea::vertical()
                             .id_salt("settings_body_scroll")
                             .max_height(body_h)
@@ -265,40 +305,278 @@ impl SfAgentIdeApp {
                                 }
                                 4 => {
                                     ui.label(RichText::new("SALESFORCE CLI & DEPLOYMENT").color(p.accent_cyan).strong().size(10.5));
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label("Deploy Test Level:");
-                                        egui::ComboBox::from_id_salt("settings_test_level")
-                                            .selected_text(&self.deploy_test_level)
-                                            .show_ui(ui, |ui| {
-                                                for lvl in ["NoTestRun", "RunLocalTests", "RunAllTestsInOrg", "RunSpecifiedTests"] {
-                                                    if ui.selectable_value(&mut self.deploy_test_level, lvl.to_string(), lvl).changed() {
-                                                        changed_prefs = true;
-                                                    }
+                                    ui.add_space(6.0);
+
+                                    // Active / Target Org Configuration
+                                    egui::Frame::new()
+                                        .fill(p.surface_low)
+                                        .stroke(Stroke::new(1.0_f32, hairline))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(card_w);
+                                            ui.label(RichText::new("Target Org").color(p.on_surface).strong().size(11.5));
+                                            ui.add_space(6.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                                let org_lbl = if self.selected_org.is_empty() {
+                                                    "Select Org...".to_string()
+                                                } else {
+                                                    self.selected_org.clone()
+                                                };
+                                                let mut next_org = self.selected_org.clone();
+                                                egui::ComboBox::from_id_salt("settings_target_org")
+                                                    .selected_text(&org_lbl)
+                                                    .width(190.0)
+                                                    .show_ui(ui, |ui| {
+                                                        for org in &self.orgs {
+                                                            let name = org.display_name().to_string();
+                                                            let mark = if is_production_org(&name, &self.orgs) { " [PROD]" } else { "" };
+                                                            let def = if org.is_default_username { " ★" } else { "" };
+                                                            ui.selectable_value(&mut next_org, name.clone(), format!("{name}{mark}{def}"));
+                                                        }
+                                                    });
+                                                if next_org != self.selected_org {
+                                                    self.set_selected_org(next_org);
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        self.busy_task.is_none(),
+                                                        egui::Button::new(RichText::new("Refresh SF Orgs").color(p.on_surface).size(11.0))
+                                                            .fill(p.surface_highest)
+                                                            .stroke(Stroke::new(1.0_f32, hairline))
+                                                            .corner_radius(CornerRadius::same(5)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.busy_task = Some("sf org list".to_string());
+                                                    spawn_sf_org_list(self.tx.clone());
+                                                }
+                                                if !self.selected_org.is_empty()
+                                                    && crate::ui::components::secondary_button(ui, "Set CLI Default", p).clicked()
+                                                {
+                                                    crate::harness_bridge::spawn_sf_set_default_org(
+                                                        self.tx.clone(),
+                                                        self.workspace_root.clone(),
+                                                        self.selected_org.clone(),
+                                                    );
+                                                }
+                                                if crate::ui::components::secondary_button(ui, "Org Browser...", p).clicked() {
+                                                    self.show_org_manager = true;
                                                 }
                                             });
-                                    });
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Refresh SF Orgs").clicked() && self.busy_task.is_none() {
-                                            self.busy_task = Some("sf org list".to_string());
-                                            spawn_sf_org_list(self.tx.clone());
-                                        }
-                                        if ui.button("Open 4-Step Deployment Wizard").clicked() {
-                                            self.deploy_workflow.open = true;
-                                        }
-                                    });
-                                    let is_prod = is_production_org(&self.selected_org, &self.orgs);
-                                    ui.monospace(
-                                        RichText::new(if is_prod { "Production Guard: LOCKED" } else { "Production Guard: Safe Sandbox" })
-                                            .color(if is_prod { p.warning } else { p.success })
-                                            .size(11.0),
-                                    );
-                                    ui.monospace(
-                                        RichText::new("Folder Deploy/Retrieve: BLOCKED (file-level only)")
-                                            .color(p.warning)
-                                            .size(11.0),
-                                    );
+                                            if let Some(entry) = self.orgs.iter().find(|o| o.display_name() == self.selected_org) {
+                                                ui.add_space(5.0);
+                                                ui.monospace(
+                                                    RichText::new(format!(
+                                                        "{} · {} · {}",
+                                                        entry.username,
+                                                        entry.org_type,
+                                                        if entry.connected_status.is_empty() { "Cached" } else { &entry.connected_status }
+                                                    ))
+                                                    .color(p.on_surface_variant)
+                                                    .size(10.0),
+                                                );
+                                            }
+                                        });
+
+                                    ui.add_space(8.0);
+
+                                    // Deploy Guard & Safety
+                                    egui::Frame::new()
+                                        .fill(p.surface_low)
+                                        .stroke(Stroke::new(1.0_f32, hairline))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(card_w);
+                                            ui.label(RichText::new("Deploy Guard & Safety").color(p.on_surface).strong().size(11.5));
+                                            ui.add_space(6.0);
+                                            if ui
+                                                .checkbox(
+                                                    &mut self.sf_cli_options.deploy_guard_enabled,
+                                                    "Enable Deploy Guard (confirm/block deploys to Production & write-protected orgs)",
+                                                )
+                                                .changed()
+                                            {
+                                                changed_prefs = true;
+                                            }
+                                            if !self.selected_org.is_empty() {
+                                                ui.add_space(4.0);
+                                                let is_prot = self.is_org_write_protected(&self.selected_org);
+                                                let is_auto_prod = is_production_org(&self.selected_org, &self.orgs);
+                                                let status_col = if !self.sf_cli_options.deploy_guard_enabled {
+                                                    p.warning
+                                                } else if is_prot {
+                                                    p.error
+                                                } else {
+                                                    p.success
+                                                };
+                                                let status_txt = if !self.sf_cli_options.deploy_guard_enabled {
+                                                    "Guard Disabled"
+                                                } else if is_prot {
+                                                    "Production Guard Active"
+                                                } else {
+                                                    "Guard Safe (Sandbox / Dev)"
+                                                };
+                                                ui.horizontal(|ui| {
+                                                    egui::Frame::new()
+                                                        .fill(Color32::from_rgba_unmultiplied(status_col.r(), status_col.g(), status_col.b(), 24))
+                                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(status_col.r(), status_col.g(), status_col.b(), 80)))
+                                                        .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_SM))
+                                                        .inner_margin(Margin::symmetric(7, 2))
+                                                        .show(ui, |ui| {
+                                                            ui.label(RichText::new(status_txt).color(status_col).strong().size(10.5));
+                                                        });
+                                                    if !is_auto_prod
+                                                        && crate::ui::components::secondary_button(
+                                                            ui,
+                                                            if is_prot { "Remove Org Protection" } else { "Protect This Org" },
+                                                            p,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        let org_name = self.selected_org.clone();
+                                                        self.toggle_org_write_protection(&org_name);
+                                                    }
+                                                });
+                                            }
+                                            ui.add_space(5.0);
+                                            egui::Frame::new()
+                                                .fill(Color32::from_rgba_unmultiplied(p.warning.r(), p.warning.g(), p.warning.b(), 20))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(p.warning.r(), p.warning.g(), p.warning.b(), 70)))
+                                                .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_SM))
+                                                .inner_margin(Margin::symmetric(7, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new("Folder Deploy/Retrieve: BLOCKED (file-level only)")
+                                                            .color(p.warning)
+                                                            .size(10.2),
+                                                    );
+                                                });
+                                        });
+
+                                    ui.add_space(8.0);
+
+                                    // SF CLI Deploy & Retrieve Flags
+                                    egui::Frame::new()
+                                        .fill(p.surface_low)
+                                        .stroke(Stroke::new(1.0_f32, hairline))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(card_w);
+                                            ui.label(RichText::new("SF CLI Deploy & Retrieve Flags").color(p.on_surface).strong().size(11.5));
+                                            ui.add_space(4.0);
+                                            if ui
+                                                .checkbox(
+                                                    &mut self.sf_cli_options.check_conflicts,
+                                                    "Check for Conflicts (uncheck to pass --ignore-conflicts / -c)",
+                                                )
+                                                .changed()
+                                            {
+                                                changed_prefs = true;
+                                            }
+                                            if ui
+                                                .checkbox(
+                                                    &mut self.sf_cli_options.ignore_warnings,
+                                                    "Ignore Warnings (--ignore-warnings / -g)",
+                                                )
+                                                .changed()
+                                            {
+                                                changed_prefs = true;
+                                            }
+                                            if ui
+                                                .checkbox(
+                                                    &mut self.sf_cli_options.ignore_errors,
+                                                    "Ignore Errors & Don't Roll Back (--ignore-errors / -r)",
+                                                )
+                                                .changed()
+                                            {
+                                                changed_prefs = true;
+                                            }
+                                            if ui
+                                                .checkbox(
+                                                    &mut self.sf_cli_options.async_mode,
+                                                    "Async Deploy (--async)",
+                                                )
+                                                .changed()
+                                            {
+                                                changed_prefs = true;
+                                            }
+                                            ui.add_space(6.0);
+                                            egui::Grid::new("sf_cli_flags_dropdown_grid")
+                                                .num_columns(2)
+                                                .spacing([12.0, 6.0])
+                                                .show(ui, |ui| {
+                                                    ui.label("Deploy Test Level (--test-level):");
+                                                    egui::ComboBox::from_id_salt("settings_test_level")
+                                                        .selected_text(&self.deploy_test_level)
+                                                        .width(156.0)
+                                                        .show_ui(ui, |ui| {
+                                                            for lvl in ["NoTestRun", "RunLocalTests", "RunAllTestsInOrg", "RunRelevantTests", "RunSpecifiedTests"] {
+                                                                if ui.selectable_value(&mut self.deploy_test_level, lvl.to_string(), lvl).changed() {
+                                                                    self.deploy_workflow.test_level = self.deploy_test_level.clone();
+                                                                    changed_prefs = true;
+                                                                }
+                                                            }
+                                                        });
+                                                    ui.end_row();
+
+                                                    ui.label("Output Verbosity:");
+                                                    egui::ComboBox::from_id_salt("settings_deploy_verbosity")
+                                                        .selected_text(self.sf_cli_options.verbosity.label())
+                                                        .width(156.0)
+                                                        .show_ui(ui, |ui| {
+                                                            for v in SfDeployVerbosity::ALL {
+                                                                if ui.selectable_value(&mut self.sf_cli_options.verbosity, *v, v.label()).changed() {
+                                                                    changed_prefs = true;
+                                                                }
+                                                            }
+                                                        });
+                                                    ui.end_row();
+                                                });
+                                            if self.deploy_test_level == "RunSpecifiedTests" {
+                                                ui.add_space(4.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Specific Tests (--tests):");
+                                                    ui.add(egui::TextEdit::singleline(&mut self.deploy_workflow.specific_tests).desired_width(240.0).hint_text("TestClassA,TestClassB"));
+                                                });
+                                            }
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("Wait Timeout (--wait mins):");
+                                                if ui.add(egui::DragValue::new(&mut self.sf_cli_options.wait_minutes).range(0..=240)).changed() {
+                                                    changed_prefs = true;
+                                                }
+                                                ui.add_space(10.0);
+                                                ui.label("API Version (--api-version):");
+                                                egui::Frame::new()
+                                                    .fill(p.surface_highest)
+                                                    .stroke(Stroke::new(1.0_f32, hairline))
+                                                    .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_SM))
+                                                    .inner_margin(Margin::symmetric(7, 3))
+                                                    .show(ui, |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::TextEdit::singleline(&mut self.sf_cli_options.api_version)
+                                                                    .frame(false)
+                                                                    .desired_width(64.0)
+                                                                    .hint_text("default"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            changed_prefs = true;
+                                                        }
+                                                    });
+                                            });
+                                        });
+
+                                    ui.add_space(8.0);
+                                    if crate::ui::components::secondary_button(ui, "Open 4-Step Deployment Wizard", p).clicked() {
+                                        self.deploy_workflow.open = true;
+                                    }
+                                    ui.add_space(12.0);
                                 }
                                 5 => {
                                     ui.label(RichText::new("AI & AGENT PLATFORM").color(p.secondary).strong().size(10.5));
@@ -1410,7 +1688,7 @@ impl SfAgentIdeApp {
             return;
         }
         let mut open = self.deploy_workflow.open;
-        let is_prod = is_production_org(&self.selected_org, &self.orgs);
+        let is_prod = self.is_deploy_guarded(&self.selected_org);
         let mut trigger_start_deploy = false;
         let mut jump_to_error: Option<(String, usize)> = None;
         let mut preview_diff_path: Option<String> = None;
@@ -1580,20 +1858,59 @@ impl SfAgentIdeApp {
                         if is_prod {
                             self.deploy_workflow.dry_run = true;
                         }
-                        ui.add_enabled(
-                            !is_prod,
-                            egui::Checkbox::new(&mut self.deploy_workflow.dry_run, "Validation Only (--dry-run)"),
-                        );
-                        ui.horizontal(|ui| {
+                        let mut cli_opts_changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled(
+                                !is_prod,
+                                egui::Checkbox::new(&mut self.deploy_workflow.dry_run, "Validation Only (--dry-run)"),
+                            );
+                            if ui.checkbox(&mut self.sf_cli_options.deploy_guard_enabled, "Deploy Guard").changed() {
+                                cli_opts_changed = true;
+                            }
+                            if ui.checkbox(&mut self.sf_cli_options.check_conflicts, "Check Conflicts").changed() {
+                                cli_opts_changed = true;
+                            }
+                            if ui.checkbox(&mut self.sf_cli_options.ignore_warnings, "--ignore-warnings").changed() {
+                                cli_opts_changed = true;
+                            }
+                            if ui.checkbox(&mut self.sf_cli_options.ignore_errors, "--ignore-errors").changed() {
+                                cli_opts_changed = true;
+                            }
+                            if ui.checkbox(&mut self.sf_cli_options.async_mode, "--async").changed() {
+                                cli_opts_changed = true;
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Test Level:");
                             egui::ComboBox::from_id_salt("deploy_wf_test_level")
                                 .selected_text(&self.deploy_workflow.test_level)
                                 .show_ui(ui, |ui| {
-                                    for lvl in ["NoTestRun", "RunLocalTests", "RunAllTestsInOrg", "RunSpecifiedTests"] {
+                                    for lvl in ["NoTestRun", "RunLocalTests", "RunAllTestsInOrg", "RunRelevantTests", "RunSpecifiedTests"] {
                                         ui.selectable_value(&mut self.deploy_workflow.test_level, lvl.to_string(), lvl);
                                     }
                                 });
+                            ui.label("Verbosity:");
+                            egui::ComboBox::from_id_salt("deploy_wf_verbosity")
+                                .selected_text(self.sf_cli_options.verbosity.label())
+                                .show_ui(ui, |ui| {
+                                    for v in SfDeployVerbosity::ALL {
+                                        if ui.selectable_value(&mut self.sf_cli_options.verbosity, *v, v.label()).changed() {
+                                            cli_opts_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.label("Wait(m):");
+                            if ui.add(egui::DragValue::new(&mut self.sf_cli_options.wait_minutes).range(0..=240)).changed() {
+                                cli_opts_changed = true;
+                            }
+                            ui.label("API:");
+                            if ui.add(egui::TextEdit::singleline(&mut self.sf_cli_options.api_version).desired_width(55.0).hint_text("auto")).changed() {
+                                cli_opts_changed = true;
+                            }
                         });
+                        if cli_opts_changed {
+                            self.persist_sf_cli_options();
+                        }
                         if self.deploy_workflow.test_level == "RunSpecifiedTests" {
                             ui.horizontal(|ui| {
                                 ui.label("Specific Tests (comma-separated):");
@@ -1706,6 +2023,7 @@ impl SfAgentIdeApp {
                 self.deploy_workflow.test_level.clone(),
                 self.deploy_workflow.specific_tests.clone(),
                 self.deploy_workflow.dry_run,
+                self.sf_cli_options.clone(),
             );
         }
         if let Some(rel) = preview_diff_path {

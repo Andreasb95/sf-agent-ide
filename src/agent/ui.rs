@@ -182,7 +182,7 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
 
     // 1. Header: Title + Segmented Mode Switch + Thread Bar
     egui::Frame::new()
-        .fill(p.surface)
+        .fill(p.surface_low)
         .inner_margin(Margin::symmetric(12, 8))
         .stroke(Stroke::NONE)
         .show(ui, |ui| {
@@ -222,12 +222,13 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
             });
             ui.add_space(4.0);
 
-            // Thread controls
+            // Thread controls (compact tonal row)
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if *state.renaming_thread {
                     let resp = ui.add(
                         egui::TextEdit::singleline(state.rename_draft)
-                            .desired_width(140.0)
+                            .desired_width(130.0)
                             .hint_text("Thread title..."),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -246,7 +247,7 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                     let current_idx = state.store.active_idx;
                     egui::ComboBox::from_id_salt("ai_thread_selector")
                         .selected_text(RichText::new(&active_title).color(p.on_surface).size(10.8))
-                        .width(130.0)
+                        .width(120.0)
                         .show_ui(ui, |ui| {
                             for (idx, sess) in state.store.sessions.iter().enumerate() {
                                 if ui.selectable_label(idx == current_idx, &sess.title).clicked() {
@@ -266,79 +267,40 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                     {
                         actions.new_thread = true;
                     }
-                    if crate::ui::components::secondary_button(ui, "Rename", p)
-                        .on_hover_text("Rename current thread")
-                        .clicked()
-                    {
-                        *state.rename_draft = active_title;
-                        *state.renaming_thread = true;
-                    }
-                    if ui.small_button("Clear").on_hover_text("Clear messages in thread").clicked() {
-                        actions.clear_thread = true;
-                    }
-                    if state.store.sessions.len() > 1
-                        && ui.small_button("Del").on_hover_text("Delete current thread").clicked()
-                    {
-                        actions.delete_thread = true;
-                    }
-                    if !state.store.active().checkpoints.is_empty()
-                        && ui
-                            .small_button("↺ Rollback")
-                            .on_hover_text("Revert last applied agent checkpoint")
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        if state.store.sessions.len() > 1
+                            && ui.add(egui::Button::new(RichText::new("Del").color(p.on_surface_variant).size(10.5)).frame(false))
+                                .on_hover_text("Delete current thread")
+                                .clicked()
+                        {
+                            actions.delete_thread = true;
+                        }
+                        if ui
+                            .add(egui::Button::new(RichText::new("Clear").color(p.on_surface_variant).size(10.5)).frame(false))
+                            .on_hover_text("Clear messages in thread")
                             .clicked()
-                    {
-                        actions.rollback_checkpoint = true;
-                    }
-                }
-            });
-
-            ui.add_space(4.0);
-            // Inline Provider / Model / Approval bar
-            ui.horizontal(|ui| {
-                let prev_prov = state.ai_config.provider;
-                egui::ComboBox::from_id_salt("agent_chat_provider")
-                    .selected_text(RichText::new(state.ai_config.provider.label()).color(p.accent_cyan).size(10.0))
-                    .width(110.0)
-                    .show_ui(ui, |ui| {
-                        for prov in AiProvider::all() {
-                            ui.selectable_value(&mut state.ai_config.provider, prov, prov.label());
+                        {
+                            actions.clear_thread = true;
+                        }
+                        if ui
+                            .add(egui::Button::new(RichText::new("Rename").color(p.on_surface_variant).size(10.5)).frame(false))
+                            .on_hover_text("Rename current thread")
+                            .clicked()
+                        {
+                            *state.rename_draft = active_title;
+                            *state.renaming_thread = true;
+                        }
+                        if !state.store.active().checkpoints.is_empty()
+                            && ui
+                                .small_button("↺ Rollback")
+                                .on_hover_text("Revert last applied agent checkpoint")
+                                .clicked()
+                        {
+                            actions.rollback_checkpoint = true;
                         }
                     });
-                if state.ai_config.provider != prev_prov {
-                    actions.provider_changed = Some(state.ai_config.provider);
                 }
-
-                let model_resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.ai_config.model)
-                        .desired_width(115.0)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text("model"),
-                );
-                if model_resp.changed() {
-                    actions.model_changed = true;
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let lbl = if *state.ai_require_approval { "Ask Edits" } else { "Auto-Apply" };
-                    let active = !*state.ai_require_approval;
-                    let btn = egui::Button::new(
-                        RichText::new(lbl)
-                            .color(if active { p.accent_cyan } else { p.on_surface_variant })
-                            .size(10.0)
-                            .strong(),
-                    )
-                    .fill(if active { p.surface_highest } else { p.surface_high })
-                    .stroke(Stroke::new(0.75_f32, if active { p.accent_cyan } else { p.outline_variant }))
-                    .corner_radius(CornerRadius::same(6));
-                    if ui
-                        .add(btn)
-                        .on_hover_text("Toggle whether Agent edits require manual approval")
-                        .clicked()
-                    {
-                        *state.ai_require_approval = !*state.ai_require_approval;
-                        actions.require_approval_changed = true;
-                    }
-                });
             });
 
             // Integrated Bille's Agent Harness Launch Bar
@@ -460,16 +422,22 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
             }
         });
 
-    // 2. Bottom Docked Composer: Slash Commands, @-mentions, File Picker, Context Chips, Input, Token Budget
+    // 2. Bottom Docked Composer (flush tonal layer with 1px top hairline)
     egui::TopBottomPanel::bottom("agent_composer_dock")
         .resizable(false)
+        .show_separator_line(false)
         .frame(
             egui::Frame::new()
                 .fill(p.surface_low)
-                .inner_margin(Margin::same(12))
-                .stroke(Stroke::new(1.0_f32, divider)),
+                .inner_margin(Margin::symmetric(12, 8))
+                .stroke(Stroke::NONE),
         )
         .show_inside(ui, |ui| {
+            let comp_r = ui.max_rect().expand2(egui::vec2(12.0, 8.0));
+            ui.painter().line_segment(
+                [egui::pos2(comp_r.left(), comp_r.top()), egui::pos2(comp_r.right(), comp_r.top())],
+                Stroke::new(1.0_f32, divider),
+            );
             let composer_id = ui.make_persistent_id("ai_floating_composer_focused");
             let popup_sel_id = ui.make_persistent_id("ai_composer_popup_selected");
             let popup_dismiss_id = ui.make_persistent_id("ai_composer_popup_dismissed");
@@ -702,24 +670,28 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                 ui.add_space(4.0);
             }
 
-            // Context Chips + Attached Files
+            // Unified Context Chips + Quick @mention toggles on one compact wrapped strip
             ui.horizontal_wrapped(|ui| {
-                if ui.small_button("+ File").on_hover_text("Attach a workspace file").clicked() {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                if crate::ui::components::ghost_button(ui, "+ File", p)
+                    .on_hover_text("Attach a workspace file")
+                    .clicked()
+                {
                     *state.file_picker_open = !*state.file_picker_open;
                 }
                 let org_lbl = if state.selected_org.is_empty() {
                     "Org".to_string()
                 } else {
-                    format!("Org: {}", state.selected_org)
+                    state.selected_org.to_string()
                 };
                 for (flag, label, active_col) in [
                     (state.attach_active_file, "Active File".to_string(), p.primary),
                     (
                         state.attach_diagnostics,
                         if state.diags_count > 0 {
-                            format!("Diagnostics ({})", state.diags_count)
+                            format!("Diag ({})", state.diags_count)
                         } else {
-                            "Diagnostics".to_string()
+                            "Diag".to_string()
                         },
                         p.warning,
                     ),
@@ -739,77 +711,55 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                     } else {
                         format!("+ {label}")
                     };
-                    let stroke_col = if *flag {
-                        active_col.gamma_multiply(0.45)
-                    } else {
-                        divider
-                    };
                     let txt_col = if *flag { active_col } else { p.on_surface_variant };
+                    let fill_col = if *flag {
+                        egui::Color32::from_rgba_unmultiplied(active_col.r(), active_col.g(), active_col.b(), 26)
+                    } else {
+                        p.surface_high
+                    };
                     let resp = egui::Frame::new()
-                        .fill(if *flag { p.surface_high } else { p.surface_container })
-                        .stroke(Stroke::new(1.0_f32, stroke_col))
+                        .fill(fill_col)
+                        .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(7, 3))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(chip_txt).color(txt_col).size(9.8).strong());
+                            ui.add(
+                                egui::Label::new(RichText::new(chip_txt).color(txt_col).size(9.8).strong())
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                            );
                         })
                         .response
-                        .interact(egui::Sense::click());
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if resp.clicked() {
                         *flag = !*flag;
                     }
                 }
-            });
-
-            // Quick @mention insertion chips
-            ui.add_space(3.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Insert:")
-                        .color(p.on_surface_variant)
-                        .size(9.5),
-                );
-                let diag_chip_lbl = if state.diags_count > 0 {
-                    format!("@diagnostics ({})", state.diags_count)
-                } else {
-                    "@diagnostics".to_string()
-                };
-                let git_chip_lbl = if state.git_changes_count > 0 {
-                    format!("@git-diff ({})", state.git_changes_count)
-                } else {
-                    "@git-diff".to_string()
-                };
                 for (mention, label, active_col, hint) in [
-                    (
-                        "@diagnostics",
-                        diag_chip_lbl,
-                        p.warning,
-                        "Insert or remove @diagnostics in your prompt",
-                    ),
-                    (
-                        "@git-diff",
-                        git_chip_lbl,
-                        p.secondary,
-                        "Insert or remove @git-diff in your prompt",
-                    ),
+                    ("@diagnostics", "@diag", p.warning, "Insert or remove @diagnostics in your prompt"),
+                    ("@git-diff", "@diff", p.secondary, "Insert or remove @git-diff in your prompt"),
                 ] {
                     let active = has_context_mention(state.prompt, mention);
-                    let stroke_col = if active {
-                        active_col.gamma_multiply(0.55)
-                    } else {
-                        divider
-                    };
                     let txt_col = if active { active_col } else { p.on_surface_variant };
+                    let fill_col = if active {
+                        egui::Color32::from_rgba_unmultiplied(active_col.r(), active_col.g(), active_col.b(), 26)
+                    } else {
+                        p.surface_container
+                    };
                     let resp = egui::Frame::new()
-                        .fill(if active { p.surface_high } else { p.surface_lowest })
-                        .stroke(Stroke::new(1.0_f32, stroke_col))
+                        .fill(fill_col)
+                        .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(7, 2))
+                        .inner_margin(Margin::symmetric(7, 3))
                         .show(ui, |ui| {
-                            ui.monospace(RichText::new(label).color(txt_col).size(9.5).strong());
+                            ui.add(
+                                egui::Label::new(RichText::new(label).color(txt_col).size(9.5).monospace())
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                            );
                         })
                         .response
                         .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(hint);
                     if resp.clicked() {
                         toggle_context_mention(state.prompt, mention);
@@ -1143,12 +1093,82 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                     history_state.clear();
                 }
             }
+
+            ui.add_space(6.0);
+            // Unified Model / Provider / Approval Footer Pill Row
+            let subtle = p.subtle_divider(true);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, subtle))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.scope(|ui| {
+                            let vis = ui.visuals_mut();
+                            vis.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+                            vis.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                            vis.widgets.inactive.bg_stroke = Stroke::NONE;
+                            vis.widgets.hovered.bg_stroke = Stroke::NONE;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let prev_prov = state.ai_config.provider;
+                                egui::ComboBox::from_id_salt("agent_chat_provider")
+                                    .selected_text(RichText::new(state.ai_config.provider.label()).color(p.on_surface).size(10.5).strong())
+                                    .width(74.0)
+                                    .show_ui(ui, |ui| {
+                                        for prov in AiProvider::all() {
+                                            ui.selectable_value(&mut state.ai_config.provider, prov, prov.label());
+                                        }
+                                    });
+                                if state.ai_config.provider != prev_prov {
+                                    actions.provider_changed = Some(state.ai_config.provider);
+                                }
+                                let (div_r, _) = ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
+                                ui.painter().line_segment([div_r.center_top(), div_r.center_bottom()], Stroke::new(1.0_f32, subtle));
+                                let model_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut state.ai_config.model)
+                                        .frame(false)
+                                        .desired_width(106.0)
+                                        .font(egui::TextStyle::Monospace)
+                                        .hint_text("model"),
+                                );
+                                if model_resp.changed() {
+                                    actions.model_changed = true;
+                                }
+                            });
+                        });
+                    });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lbl = if *state.ai_require_approval { "Ask Edits" } else { "Auto-Apply" };
+                    let active = !*state.ai_require_approval;
+                    let btn = egui::Button::new(
+                        RichText::new(lbl)
+                            .color(if active { p.accent_cyan } else { p.on_surface_variant })
+                            .size(10.0)
+                            .strong(),
+                    )
+                    .fill(if active { p.surface_highest } else { p.surface_high })
+                    .stroke(Stroke::new(0.75_f32, if active { p.accent_cyan } else { subtle }))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui
+                        .add(btn)
+                        .on_hover_text("Toggle whether Agent edits require manual approval")
+                        .clicked()
+                    {
+                        *state.ai_require_approval = !*state.ai_require_approval;
+                        actions.require_approval_changed = true;
+                    }
+                });
+            });
         });
 
     // 3. Main Scrollable Body
     egui::Frame::new()
-        .fill(p.surface_container)
-        .inner_margin(Margin::same(12))
+        .fill(p.surface_low)
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("agent_roles_scroll")
@@ -1200,10 +1220,10 @@ fn render_session_body(
     actions: &mut AiPanelActions,
 ) {
     // 0. Context-Aware Empty State & Starter Prompts when thread only has welcome message
-    if session.messages.len() <= 1 && session.timeline.is_empty() && !busy {
+    if session.messages.is_empty() && session.timeline.is_empty() && !busy {
         egui::Frame::new()
-            .fill(p.surface_low)
-            .stroke(Stroke::new(1.0_f32, divider))
+            .fill(p.surface_container)
+            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
@@ -1229,10 +1249,17 @@ fn render_session_body(
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                    let tonal_chip = |ui: &mut egui::Ui, label: &str| {
+                        ui.add(
+                            egui::Button::new(RichText::new(label).color(p.on_surface).size(11.0))
+                                .fill(p.surface_high)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                    };
                     if diags_count > 0
-                        && ui
-                            .small_button(format!("Fix {diags_count} Diagnostics"))
-                            .clicked()
+                        && tonal_chip(ui, &format!("Fix {diags_count} Diagnostics")).clicked()
                     {
                         session.mode = AgentMode::Agent;
                         *prompt_buf =
@@ -1241,9 +1268,7 @@ fn render_session_body(
                         actions.dispatch = true;
                     }
                     if git_changes_count > 0
-                        && ui
-                            .small_button(format!("Review {git_changes_count} Git Changes"))
-                            .clicked()
+                        && tonal_chip(ui, &format!("Review {git_changes_count} Git Changes")).clicked()
                     {
                         session.mode = AgentMode::Ask;
                         *prompt_buf =
@@ -1276,7 +1301,7 @@ fn render_session_body(
                         if diags_count > 0 && label == "Fix Diagnostics" {
                             continue;
                         }
-                        if ui.small_button(label).clicked() {
+                        if tonal_chip(ui, label).clicked() {
                             session.mode = target_mode;
                             *prompt_buf = text.to_string();
                             if target_mode != AgentMode::Harness {
@@ -1292,14 +1317,29 @@ fn render_session_body(
                         .size(9.5),
                 );
             });
-        ui.add_space(6.0);
+        ui.add_space(48.0);
+        ui.vertical_centered(|ui| {
+            crate::ui::icons::icon(ui, crate::ui::icons::UiIcon::Sparkles, 18.0, p.outline);
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Ready for Apex, LWC, SOQL, or Flow tasks")
+                    .color(p.on_surface_variant)
+                    .size(11.5),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Type below or attach @file, @diag, or @git-diff")
+                    .color(p.outline)
+                    .size(10.0),
+            );
+        });
     }
 
     // 1. Timeline
     if !session.timeline.is_empty() {
         egui::Frame::new()
-            .fill(p.surface_low)
-            .stroke(Stroke::new(1.0_f32, divider))
+            .fill(p.surface_container)
+            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
@@ -1613,8 +1653,8 @@ fn render_session_body(
 
     if filter_active && shown_count == 0 && !session.messages.is_empty() {
         egui::Frame::new()
-            .fill(p.surface_low)
-            .stroke(Stroke::new(1.0_f32, divider))
+            .fill(p.surface_container)
+            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
@@ -1656,7 +1696,10 @@ fn render_session_body(
         ui.add_space(6.0);
     }
 
-    if session.mode == AgentMode::Ask && ui.small_button("Send Last Question to Agent Mode").clicked() {
+    if session.mode == AgentMode::Ask
+        && !session.messages.is_empty()
+        && ui.small_button("Send Last Question to Agent Mode").clicked()
+    {
         actions.send_last_ask_to_agent = true;
     }
 }

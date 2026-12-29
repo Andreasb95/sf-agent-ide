@@ -33,21 +33,28 @@ impl eframe::App for SfAgentIdeApp {
         let t_bars = t_bars_start.elapsed().as_secs_f32() * 1000.0;
         let t_left_start = std::time::Instant::now();
 
-        // Left Sidebar: Precision Futurism 260px Explorer / Search / Git / Salesforce / Outline
+        // Left Sidebar: Precision Futurism 268px Explorer / Search / Git / Salesforce / Outline
         if !self.zen_mode && self.show_left_sidebar && self.left_tab != LeftTab::SfDevTools {
-            egui::SidePanel::left("explorer_panel")
+            egui::SidePanel::left("explorer_sidebar_v2")
                 .resizable(true)
-                .default_width(ForgeDesignTokens::SIDEBAR_DEFAULT_W)
-                .min_width(200.0)
+                .default_width(268.0)
+                .min_width(220.0)
+                .max_width(400.0)
+                .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(p.surface)
-                        .outer_margin(Margin { left: 2, right: 2, top: 4, bottom: 4 })
+                        .fill(p.surface_low)
+                        .outer_margin(Margin::same(0))
                         .inner_margin(Margin::same(0))
-                        .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_LG))
-                        .stroke(Stroke::new(1.0_f32, divider)),
+                        .corner_radius(CornerRadius::ZERO)
+                        .stroke(Stroke::NONE),
                 )
                 .show(ctx, |ui| {
+                    let panel_r = ui.max_rect();
+                    ui.painter().line_segment(
+                        [egui::pos2(panel_r.right(), panel_r.top()), egui::pos2(panel_r.right(), panel_r.bottom())],
+                        Stroke::new(1.0_f32, divider),
+                    );
                     let header_title = match self.left_tab {
                         LeftTab::Explorer => "EXPLORER",
                         LeftTab::Search => "SEARCH & REPLACE",
@@ -70,24 +77,59 @@ impl eframe::App for SfAgentIdeApp {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(header_title).color(if self.left_tab == LeftTab::Salesforce { p.accent_cyan } else { p.on_surface_variant }).strong().size(11.0));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
                                     if self.left_tab == LeftTab::Explorer {
+                                        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                                        ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                                        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                                        let all_collapsed = self.expanded_dirs.is_empty();
                                         if crate::ui::components::icon_button(
                                             ui,
                                             crate::ui::icons::UiIcon::Layers,
-                                            false,
-                                            "Collapse All Folders",
+                                            all_collapsed,
+                                            if all_collapsed {
+                                                "Expand All Folders"
+                                            } else {
+                                                "Collapse All Folders"
+                                            },
                                             p,
                                         )
                                         .clicked()
                                         {
-                                            self.expanded_dirs.clear();
+                                            if all_collapsed {
+                                                self.expanded_dirs = crate::workspace::collect_all_dir_paths(&self.explorer_tree);
+                                            } else {
+                                                self.expanded_dirs.clear();
+                                            }
                                         }
                                         let filter_active = self.explorer_show_filter || !self.file_filter.trim().is_empty();
-                                        let mode_lbl = if self.explorer_sf_mode { "SF" } else { "Files" };
-                                        if ui
-                                            .selectable_label(self.explorer_sf_mode, RichText::new(mode_lbl).size(10.0).strong())
-                                            .on_hover_text("Toggle Files vs Salesforce Metadata tree")
-                                            .clicked()
+                                        if crate::ui::components::icon_button(
+                                            ui,
+                                            crate::ui::icons::UiIcon::Eye,
+                                            self.explorer_show_internal,
+                                            "Toggle hidden dotfiles & internal folders (.vscode, .agent, ...)",
+                                            p,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.explorer_show_internal = !self.explorer_show_internal;
+                                        }
+                                        if crate::ui::components::icon_button(
+                                            ui,
+                                            if self.explorer_sf_mode {
+                                                crate::ui::icons::UiIcon::Cloud
+                                            } else {
+                                                crate::ui::icons::UiIcon::File
+                                            },
+                                            self.explorer_sf_mode,
+                                            if self.explorer_sf_mode {
+                                                "Salesforce Metadata View (click for Files)"
+                                            } else {
+                                                "Files View (click for Salesforce Metadata)"
+                                            },
+                                            p,
+                                        )
+                                        .clicked()
                                         {
                                             self.explorer_sf_mode = !self.explorer_sf_mode;
                                             self.explorer_tree = crate::workspace::build_explorer_tree_with_options(
@@ -150,9 +192,11 @@ impl eframe::App for SfAgentIdeApp {
                         });
 
                     egui::Frame::new()
-                        .fill(p.surface_container)
-                        .inner_margin(Margin::same(10))
+                        .fill(p.surface_low)
+                        .inner_margin(Margin::symmetric(8, 8))
                         .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.set_min_height(ui.available_height());
                     match self.left_tab {
                         LeftTab::Explorer => {
                             if let Some(create_kind) = self.explorer_create_kind {
@@ -171,26 +215,31 @@ impl eframe::App for SfAgentIdeApp {
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::symmetric(8, 6))
                                     .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let resp = ui.add(
-                                                egui::TextEdit::singleline(&mut self.new_item_name)
-                                                    .desired_width((ui.available_width() - 48.0).max(80.0))
-                                                    .hint_text(hint),
-                                            );
-                                            resp.request_focus();
-                                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                                submit = true;
-                                            }
-                                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                                cancel = true;
-                                            }
-                                            if ui.small_button("✓").on_hover_text("Create (Enter)").clicked() {
-                                                submit = true;
-                                            }
-                                            if ui.small_button("×").on_hover_text("Cancel (Esc)").clicked() {
-                                                cancel = true;
-                                            }
-                                        });
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(ui.available_width(), 24.0),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("×").on_hover_text("Cancel (Esc)").clicked() {
+                                                    cancel = true;
+                                                }
+                                                if ui.small_button("✓").on_hover_text("Create (Enter)").clicked() {
+                                                    submit = true;
+                                                }
+                                                let w = ui.available_width().max(60.0);
+                                                let resp = ui.add_sized(
+                                                    [w, 20.0],
+                                                    egui::TextEdit::singleline(&mut self.new_item_name)
+                                                        .hint_text(hint),
+                                                );
+                                                resp.request_focus();
+                                                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                                    submit = true;
+                                                }
+                                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                                    cancel = true;
+                                                }
+                                            },
+                                        );
                                     });
                                 ui.add_space(4.0);
                                 if cancel {
@@ -240,33 +289,40 @@ impl eframe::App for SfAgentIdeApp {
                                 }
                             }
                             if self.explorer_show_filter || !self.file_filter.trim().is_empty() {
-                                ui.horizontal(|ui| {
-                                    let filter_resp = ui.add(
-                                        egui::TextEdit::singleline(&mut self.file_filter)
-                                            .desired_width((ui.available_width() - 26.0).max(80.0))
-                                            .hint_text("Filter (type:apex, type:lwc, git:changed, name)..."),
-                                    );
-                                    if filter_resp.changed() {
-                                        self.explorer_tree = crate::workspace::build_explorer_tree_with_options(
-                                            &self.files,
-                                            &self.file_filter,
-                                            &self.git_summary.statuses,
-                                            self.explorer_sf_mode,
-                                            !self.explorer_sf_mode,
-                                        );
-                                    }
-                                    if ui.small_button("×").on_hover_text("Clear & hide filter").clicked() {
-                                        self.file_filter.clear();
-                                        self.explorer_show_filter = false;
-                                        self.explorer_tree = crate::workspace::build_explorer_tree_with_options(
-                                            &self.files,
-                                            "",
-                                            &self.git_summary.statuses,
-                                            self.explorer_sf_mode,
-                                            !self.explorer_sf_mode,
-                                        );
-                                    }
-                                });
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), 24.0),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").on_hover_text("Clear & hide filter").clicked() {
+                                            self.file_filter.clear();
+                                            self.explorer_show_filter = false;
+                                            self.explorer_tree = crate::workspace::build_explorer_tree_with_options(
+                                                &self.files,
+                                                "",
+                                                &self.git_summary.statuses,
+                                                self.explorer_sf_mode,
+                                                !self.explorer_sf_mode,
+                                            );
+                                        }
+                                        let w = ui.available_width().max(60.0);
+                                        let filter_resp = ui
+                                            .add_sized(
+                                                [w, 20.0],
+                                                egui::TextEdit::singleline(&mut self.file_filter)
+                                                    .hint_text("Filter files..."),
+                                            )
+                                            .on_hover_text("Smart filters: type:apex, type:lwc, type:flow, type:perm, git:changed");
+                                        if filter_resp.changed() {
+                                            self.explorer_tree = crate::workspace::build_explorer_tree_with_options(
+                                                &self.files,
+                                                &self.file_filter,
+                                                &self.git_summary.statuses,
+                                                self.explorer_sf_mode,
+                                                !self.explorer_sf_mode,
+                                            );
+                                        }
+                                    },
+                                );
                                 ui.add_space(4.0);
                             }
 
@@ -277,7 +333,7 @@ impl eframe::App for SfAgentIdeApp {
                             let mut sf_file_action: Option<SfFileAction> = None;
                             let mut pin_to_ai_rel: Option<String> = None;
                             let sf_busy = self.busy_task.is_some();
-                            let sf_is_prod = is_production_org(&self.selected_org, &self.orgs);
+                            let sf_is_prod = self.is_deploy_guarded(&self.selected_org);
                             let active_path = self.open_buffers.get(self.active_tab).map(|b| b.file.abs_path.clone());
                             let force_expand = !self.file_filter.trim().is_empty();
 
@@ -300,6 +356,7 @@ impl eframe::App for SfAgentIdeApp {
                                 });
                             } else {
                                 egui::ScrollArea::vertical().id_salt("explorer_scroll").show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
                                     Self::render_explorer_nodes(
                                         ui,
                                         &self.explorer_tree,
@@ -310,6 +367,7 @@ impl eframe::App for SfAgentIdeApp {
                                         &self.apex_line_coverage,
                                         p,
                                         force_expand,
+                                        self.explorer_show_internal,
                                         sf_busy,
                                         sf_is_prod,
                                         &mut clicked_file,
@@ -695,6 +753,7 @@ impl eframe::App for SfAgentIdeApp {
                                                 spawn_git_diff(self.tx.clone(), self.workspace_root.clone(), ch.path.clone(), true);
                                             }
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
                                                 if ui.small_button("−").on_hover_text("Unstage").clicked() && self.busy_task.is_none() {
                                                     self.busy_task = Some("git unstage".to_string());
                                                     spawn_git_command(self.tx.clone(), self.workspace_root.clone(), vec!["reset".into(), "HEAD".into(), "--".into(), ch.path.clone()]);
@@ -726,6 +785,7 @@ impl eframe::App for SfAgentIdeApp {
                                                 spawn_git_diff(self.tx.clone(), self.workspace_root.clone(), ch.path.clone(), false);
                                             }
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
                                                 if ui.small_button("×").on_hover_text("Discard changes").clicked() && self.busy_task.is_none() {
                                                     self.busy_task = Some("git discard".to_string());
                                                     spawn_git_command(self.tx.clone(), self.workspace_root.clone(), vec!["checkout".into(), "--".into(), ch.path.clone()]);
@@ -955,6 +1015,7 @@ impl eframe::App for SfAgentIdeApp {
                                                     }
                                                 }
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
                                                     ui.monospace(RichText::new(hint).color(p.outline).size(9.5));
                                                 });
                                             });
@@ -1011,12 +1072,13 @@ impl eframe::App for SfAgentIdeApp {
                                                                     let (sr, _) = ui.allocate_exact_size(egui::vec2(3.0, 20.0), egui::Sense::hover());
                                                                     ui.painter().rect_filled(sr, 1.5, stripe_col);
                                                                     if ui.selectable_label(is_sel, RichText::new(&name).color(p.on_surface).strong().size(10.8)).on_hover_text(&org.username).clicked() {
-                                                                        self.selected_org = name.clone();
+                                                                        self.set_selected_org(name.clone());
                                                                     }
                                                                     if is_prot {
                                                                         ui.label(RichText::new("🛡").size(10.0)).on_hover_text("Write Protection Enabled");
                                                                     }
                                                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
                                                                         if ui.small_button("🌐").on_hover_text("Open Org in Browser").clicked() {
                                                                             crate::harness_bridge::spawn_sf_org_open(self.tx.clone(), self.workspace_root.clone(), name.clone(), None);
                                                                         }
@@ -1024,7 +1086,7 @@ impl eframe::App for SfAgentIdeApp {
                                                                             crate::harness_bridge::spawn_sf_org_open(self.tx.clone(), self.workspace_root.clone(), name.clone(), Some("/lightning/setup/SetupOneHome/home".to_string()));
                                                                         }
                                                                         if !is_sel && ui.small_button("★").on_hover_text("Set Target Org").clicked() {
-                                                                            self.selected_org = name.clone();
+                                                                            self.set_selected_org(name.clone());
                                                                             crate::harness_bridge::spawn_sf_set_default_org(self.tx.clone(), self.workspace_root.clone(), name.clone());
                                                                         }
                                                                     });
@@ -1230,48 +1292,66 @@ impl eframe::App for SfAgentIdeApp {
                 .active_harness_gate
                 .as_ref()
                 .map(|g| g.req.title.clone());
-            egui::SidePanel::right("agent_panel")
+            egui::SidePanel::right("agent_sidebar_v2")
                 .resizable(true)
-                .default_width(ForgeDesignTokens::AI_PANEL_DEFAULT_W)
+                .default_width(340.0)
                 .min_width(280.0)
+                .max_width(480.0)
+                .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(p.surface)
-                        .outer_margin(Margin { left: 2, right: 6, top: 4, bottom: 4 })
+                        .fill(p.surface_low)
+                        .outer_margin(Margin::same(0))
                         .inner_margin(Margin::same(0))
-                        .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_LG))
-                        .stroke(Stroke::new(1.0_f32, divider)),
+                        .corner_radius(CornerRadius::ZERO)
+                        .stroke(Stroke::NONE),
                 )
                 .show(ctx, |ui| {
-                    // Top RightPanel 2026 segmented pill switcher: Chat | Workspace | Timeline | Memory
-                    egui::Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .inner_margin(Margin::symmetric(10, 7))
+                    let panel_r = ui.max_rect();
+                    ui.painter().line_segment(
+                        [egui::pos2(panel_r.left(), panel_r.top()), egui::pos2(panel_r.left(), panel_r.bottom())],
+                        Stroke::new(1.0_f32, divider),
+                    );
+                    // Top RightPanel crisp underline tabs: Chat | Workspace | Timeline | Memory
+                    let tab_strip_resp = egui::Frame::new()
+                        .fill(p.surface_low)
+                        .inner_margin(Margin::symmetric(12, 6))
                         .stroke(Stroke::NONE)
                         .show(ui, |ui| {
-                            let sess = self.agent_sessions.active();
-                            let pkg_badge = if sess.harness_packages.is_empty() {
-                                "Workspace".to_string()
-                            } else {
-                                format!("Workspace ({})", sess.harness_packages.len())
-                            };
-                            let tl_badge = if sess.timeline_entries.is_empty() {
-                                "Timeline".to_string()
-                            } else {
-                                format!("Timeline ({})", sess.timeline_entries.len())
-                            };
-                            render_segmented_control(
-                                ui,
-                                &mut self.right_panel_tab,
-                                &[
-                                    (RightPanelTab::Chat, "Chat"),
-                                    (RightPanelTab::Workspace, pkg_badge.as_str()),
-                                    (RightPanelTab::Timeline, tl_badge.as_str()),
-                                    (RightPanelTab::Memory, "Memory"),
-                                ],
-                                p,
-                            );
-                        });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 14.0;
+                                let sess = self.agent_sessions.active();
+                                let pkg_str = sess.harness_packages.len().to_string();
+                                let pkg_badge = if sess.harness_packages.is_empty() {
+                                    None
+                                } else {
+                                    Some((pkg_str.as_str(), p.secondary, Color32::from_rgba_unmultiplied(p.secondary.r(), p.secondary.g(), p.secondary.b(), 32)))
+                                };
+                                let tl_str = sess.timeline_entries.len().to_string();
+                                let tl_badge = if sess.timeline_entries.is_empty() {
+                                    None
+                                } else {
+                                    Some((tl_str.as_str(), p.on_surface_variant, p.surface_high))
+                                };
+                                if render_underline_tab(ui, "Chat", None, self.right_panel_tab == RightPanelTab::Chat, p).clicked() {
+                                    self.right_panel_tab = RightPanelTab::Chat;
+                                }
+                                if render_underline_tab(ui, "Workspace", pkg_badge, self.right_panel_tab == RightPanelTab::Workspace, p).clicked() {
+                                    self.right_panel_tab = RightPanelTab::Workspace;
+                                }
+                                if render_underline_tab(ui, "Timeline", tl_badge, self.right_panel_tab == RightPanelTab::Timeline, p).clicked() {
+                                    self.right_panel_tab = RightPanelTab::Timeline;
+                                }
+                                if render_underline_tab(ui, "Memory", None, self.right_panel_tab == RightPanelTab::Memory, p).clicked() {
+                                    self.right_panel_tab = RightPanelTab::Memory;
+                                }
+                            });
+                        })
+                        .response;
+                    ui.painter().line_segment(
+                        [tab_strip_resp.rect.left_bottom(), tab_strip_resp.rect.right_bottom()],
+                        Stroke::new(1.0_f32, divider),
+                    );
 
                     match self.right_panel_tab {
                         RightPanelTab::Chat => {
@@ -1660,189 +1740,256 @@ impl eframe::App for SfAgentIdeApp {
                     egui::TopBottomPanel::bottom("center_pty_panel")
                         .resizable(true)
                         .default_height(ForgeDesignTokens::BOTTOM_PANEL_DEFAULT_H)
+                        .show_separator_line(false)
                         .frame(
                             egui::Frame::new()
-                                .fill(p.surface)
-                                .outer_margin(Margin { left: 2, right: 2, top: 4, bottom: 4 })
-                                .inner_margin(Margin::same(12))
-                                .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_LG))
-                                .stroke(Stroke::new(1.0_f32, divider)),
+                                .fill(p.surface_low)
+                                .outer_margin(Margin::same(0))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .corner_radius(CornerRadius::ZERO)
+                                .stroke(Stroke::NONE),
                         )
                         .show_inside(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
-                                let probs = self.total_problem_count();
-                                let prob_badge_str = probs.to_string();
-                                let total_discovered: usize = self.test_suites.iter().map(|s| s.tests.len()).sum();
-                                let failed_discovered: usize = self
-                                    .test_suites
-                                    .iter()
-                                    .flat_map(|s| s.tests.iter())
-                                    .filter(|t| t.status == TestStatus::Failed)
-                                    .count();
-                                let test_badge_str = if failed_discovered > 0 {
-                                    format!("{failed_discovered}!")
-                                } else {
-                                    total_discovered.to_string()
-                                };
-
-                                if render_underline_tab(ui, "PTY Terminal", None, self.bottom_tab == BottomTab::Terminal, p).clicked() {
-                                    self.bottom_tab = BottomTab::Terminal;
-                                }
-                                let p_badge = if probs > 0 {
-                                    Some((
-                                        prob_badge_str.as_str(),
-                                        p.warning,
-                                        Color32::from_rgba_unmultiplied(p.warning.r(), p.warning.g(), p.warning.b(), 36),
-                                    ))
-                                } else {
-                                    None
-                                };
-                                if render_underline_tab(ui, "Problems", p_badge, self.bottom_tab == BottomTab::Problems, p).clicked() {
-                                    self.bottom_tab = BottomTab::Problems;
-                                }
-                                let t_badge = if total_discovered > 0 {
-                                    Some((
-                                        test_badge_str.as_str(),
-                                        if failed_discovered > 0 { p.error } else { p.on_surface_variant },
-                                        if failed_discovered > 0 {
-                                            Color32::from_rgba_unmultiplied(p.error.r(), p.error.g(), p.error.b(), 36)
-                                        } else {
-                                            p.surface_high
-                                        },
-                                    ))
-                                } else {
-                                    None
-                                };
-                                if render_underline_tab(ui, "Test Suite", t_badge, self.bottom_tab == BottomTab::Tests, p).clicked() {
-                                    self.bottom_tab = BottomTab::Tests;
-                                }
-                                let ref_badge_str = self.references_results.len().to_string();
-                                let ref_badge = if !self.references_results.is_empty() {
-                                    Some((ref_badge_str.as_str(), p.surface_highest, p.on_surface_variant))
-                                } else {
-                                    None
-                                };
-                                if render_underline_tab(ui, "References", ref_badge, self.bottom_tab == BottomTab::References, p).clicked() {
-                                    self.bottom_tab = BottomTab::References;
-                                }
-                                if render_underline_tab(ui, "Debugger (DAP)", None, self.bottom_tab == BottomTab::Debugger, p).clicked() {
-                                    self.bottom_tab = BottomTab::Debugger;
-                                }
-                                let exec_badge_str = self.apex_exec_tabs.len().to_string();
-                                let exec_badge = if !self.apex_exec_tabs.is_empty() {
-                                    Some((exec_badge_str.as_str(), p.surface_highest, p.accent_cyan))
-                                } else {
-                                    None
-                                };
-                                if render_underline_tab(ui, "Apex Execution", exec_badge, self.bottom_tab == BottomTab::ApexExecution, p).clicked() {
-                                    self.bottom_tab = BottomTab::ApexExecution;
-                                }
-                                let soql_badge_str = self.soql_result_tabs.len().to_string();
-                                let soql_badge = if !self.soql_result_tabs.is_empty() {
-                                    Some((soql_badge_str.as_str(), p.surface_highest, p.primary))
-                                } else {
-                                    None
-                                };
-                                if render_underline_tab(ui, "Apex SOQL", soql_badge, self.bottom_tab == BottomTab::ApexSoql, p).clicked() {
-                                    self.bottom_tab = BottomTab::ApexSoql;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let dock_r = ui.max_rect().expand2(egui::vec2(12.0, 8.0));
+                            ui.painter().line_segment(
+                                [egui::pos2(dock_r.left(), dock_r.top()), egui::pos2(dock_r.right(), dock_r.top())],
+                                Stroke::new(1.0_f32, divider),
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 24.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
                                     if ui.add(egui::Button::new(RichText::new("×").color(p.on_surface_variant)).frame(false)).on_hover_text("Hide panel (Ctrl+J)").clicked() {
                                         self.show_terminal = false;
                                     }
                                     if let Some(task) = &self.busy_task {
                                         ui.spinner();
                                         ui.monospace(RichText::new(task).color(p.secondary).size(11.0));
-                                    } else if self.bottom_tab == BottomTab::Tests {
-                                        if ui.small_button("Run Local Apex").clicked() && self.busy_task.is_none() {
-                                            self.busy_task = Some("sf apex run test".to_string());
-                                            spawn_sf_apex_tests(self.tx.clone(), self.workspace_root.clone(), self.selected_org.clone());
-                                        }
-                                    } else if self.bottom_tab == BottomTab::Terminal {
-                                        let pty_tail_opt = self
-                                            .pty_sessions
-                                            .get(self.active_pty)
-                                            .and_then(|s| s.output.lock().ok().map(|g| g.clone()));
-                                        if let Some(tail) = &pty_tail_opt {
-                                            let lower = tail.to_ascii_lowercase();
-                                            let has_err = lower.contains("error")
-                                                || lower.contains("failed")
-                                                || lower.contains("exception")
-                                                || lower.contains("exit code");
-                                            let btn_lbl = if has_err {
-                                                "Send Error to Agent"
-                                            } else {
-                                                "Send Tail to Agent"
-                                            };
-                                            let btn_col = if has_err { p.error } else { p.secondary };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(btn_lbl).color(p.surface_lowest).size(10.0).strong(),
-                                                    )
-                                                    .fill(btn_col)
-                                                    .small(),
-                                                )
-                                                .on_hover_text("Attach recent terminal output to Agent Chat")
-                                                .clicked()
-                                            {
-                                                let recent: Vec<&str> = tail.lines().rev().take(35).collect();
-                                                let snippet: String = recent.into_iter().rev().collect::<Vec<_>>().join("\n");
-                                                self.agent_prompt = format!(
-                                                    "Diagnose and fix this terminal output (@terminal):\n```\n{snippet}\n```"
-                                                );
-                                                self.show_right_panel = true;
-                                                self.right_panel_tab = RightPanelTab::Chat;
-                                            }
-                                        }
-                                        if ui.small_button("Ctrl+C").on_hover_text("Send Ctrl+C to active shell").clicked()
-                                            && let Some(s) = self.pty_sessions.get(self.active_pty) {
-                                                s.send_ctrl_c();
-                                            }
-                                        if ui.small_button("+ Shell").clicked() {
-                                            let idx = self.pty_sessions.len() + 1;
-                                            if let Ok(pty) = PtyTerminalSession::spawn(format!("pwsh-{idx}"), &self.workspace_root) {
-                                                self.pty_sessions.push(pty);
-                                                self.active_pty = self.pty_sessions.len() - 1;
-                                            }
-                                        }
+                                    } else if self.bottom_tab == BottomTab::Tests
+                                        && ui.small_button("Run Local Apex").clicked()
+                                        && self.busy_task.is_none()
+                                    {
+                                        self.busy_task = Some("sf apex run test".to_string());
+                                        spawn_sf_apex_tests(self.tx.clone(), self.workspace_root.clone(), self.selected_org.clone());
                                     }
-                                });
-                            });
-                            ui.separator();
+
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        egui::ScrollArea::horizontal()
+                                            .id_salt("bottom_dock_tabs_scroll")
+                                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                                    let probs = self.total_problem_count();
+                                                    let prob_badge_str = probs.to_string();
+                                                    let total_discovered: usize = self.test_suites.iter().map(|s| s.tests.len()).sum();
+                                                    let failed_discovered: usize = self
+                                                        .test_suites
+                                                        .iter()
+                                                        .flat_map(|s| s.tests.iter())
+                                                        .filter(|t| t.status == TestStatus::Failed)
+                                                        .count();
+                                                    let test_badge_str = if failed_discovered > 0 {
+                                                        format!("{failed_discovered}!")
+                                                    } else {
+                                                        total_discovered.to_string()
+                                                    };
+
+                                                    if render_underline_tab(ui, "PTY Terminal", None, self.bottom_tab == BottomTab::Terminal, p).clicked() {
+                                                        self.bottom_tab = BottomTab::Terminal;
+                                                    }
+                                                    let p_badge = if probs > 0 {
+                                                        Some((
+                                                            prob_badge_str.as_str(),
+                                                            Color32::from_rgba_unmultiplied(p.warning.r(), p.warning.g(), p.warning.b(), 32),
+                                                            p.warning,
+                                                        ))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if render_underline_tab(ui, "Problems", p_badge, self.bottom_tab == BottomTab::Problems, p).clicked() {
+                                                        self.bottom_tab = BottomTab::Problems;
+                                                    }
+                                                    let t_badge = if total_discovered > 0 {
+                                                        Some((
+                                                            test_badge_str.as_str(),
+                                                            if failed_discovered > 0 {
+                                                                Color32::from_rgba_unmultiplied(p.error.r(), p.error.g(), p.error.b(), 32)
+                                                            } else {
+                                                                p.surface_high
+                                                            },
+                                                            if failed_discovered > 0 { p.error } else { p.on_surface_variant },
+                                                        ))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if render_underline_tab(ui, "Test Suite", t_badge, self.bottom_tab == BottomTab::Tests, p).clicked() {
+                                                        self.bottom_tab = BottomTab::Tests;
+                                                    }
+                                                    let ref_badge_str = self.references_results.len().to_string();
+                                                    let ref_badge = if !self.references_results.is_empty() {
+                                                        Some((ref_badge_str.as_str(), p.surface_highest, p.on_surface_variant))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if render_underline_tab(ui, "References", ref_badge, self.bottom_tab == BottomTab::References, p).clicked() {
+                                                        self.bottom_tab = BottomTab::References;
+                                                    }
+                                                    if render_underline_tab(ui, "Debugger (DAP)", None, self.bottom_tab == BottomTab::Debugger, p).clicked() {
+                                                        self.bottom_tab = BottomTab::Debugger;
+                                                    }
+                                                    let exec_badge_str = self.apex_exec_tabs.len().to_string();
+                                                    let exec_badge = if !self.apex_exec_tabs.is_empty() {
+                                                        Some((exec_badge_str.as_str(), p.surface_highest, p.accent_cyan))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if render_underline_tab(ui, "Apex Execution", exec_badge, self.bottom_tab == BottomTab::ApexExecution, p).clicked() {
+                                                        self.bottom_tab = BottomTab::ApexExecution;
+                                                    }
+                                                    let soql_badge_str = self.soql_result_tabs.len().to_string();
+                                                    let soql_badge = if !self.soql_result_tabs.is_empty() {
+                                                        Some((soql_badge_str.as_str(), p.surface_highest, p.primary))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if render_underline_tab(ui, "Apex SOQL", soql_badge, self.bottom_tab == BottomTab::ApexSoql, p).clicked() {
+                                                        self.bottom_tab = BottomTab::ApexSoql;
+                                                    }
+                                                });
+                                            });
+                                    });
+                                },
+                            );
+                            ui.add_space(4.0);
 
                             match self.bottom_tab {
                                 BottomTab::Terminal => {
                                     if !self.pty_sessions.is_empty() {
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
                                             for (idx, sess) in self.pty_sessions.iter().enumerate() {
-                                                if ui.selectable_label(idx == self.active_pty, &sess.title).clicked() {
+                                                let active_sess = idx == self.active_pty;
+                                                let sess_btn = egui::Button::new(
+                                                    RichText::new(&sess.title)
+                                                        .color(if active_sess { p.on_surface } else { p.on_surface_variant })
+                                                        .size(11.0),
+                                                )
+                                                .fill(if active_sess { p.surface_high } else { Color32::TRANSPARENT })
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(5));
+                                                if ui.add(sess_btn).clicked() {
                                                     self.active_pty = idx;
                                                 }
                                             }
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let pty_tail_opt = self
+                                                    .pty_sessions
+                                                    .get(self.active_pty)
+                                                    .and_then(|s| s.output.lock().ok().map(|g| g.clone()));
+                                                if let Some(tail) = &pty_tail_opt {
+                                                    let lower = tail.to_ascii_lowercase();
+                                                    let has_err = lower.contains("error")
+                                                        || lower.contains("failed")
+                                                        || lower.contains("exception")
+                                                        || lower.contains("exit code");
+                                                    let btn_lbl = if has_err {
+                                                        "Send Error to Agent"
+                                                    } else {
+                                                        "Send Tail to Agent"
+                                                    };
+                                                    let btn_col = if has_err { p.error } else { p.secondary };
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(btn_lbl).color(btn_col).size(10.5).strong(),
+                                                            )
+                                                            .fill(Color32::from_rgba_unmultiplied(btn_col.r(), btn_col.g(), btn_col.b(), 22))
+                                                            .stroke(Stroke::NONE)
+                                                            .corner_radius(CornerRadius::same(5)),
+                                                        )
+                                                        .on_hover_text("Attach recent terminal output to Agent Chat")
+                                                        .clicked()
+                                                    {
+                                                        let recent: Vec<&str> = tail.lines().rev().take(35).collect();
+                                                        let snippet: String = recent.into_iter().rev().collect::<Vec<_>>().join("\n");
+                                                        self.agent_prompt = format!(
+                                                            "Diagnose and fix this terminal output (@terminal):\n```\n{snippet}\n```"
+                                                        );
+                                                        self.show_right_panel = true;
+                                                        self.right_panel_tab = RightPanelTab::Chat;
+                                                    }
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(RichText::new("Ctrl+C").color(p.on_surface_variant).size(10.8))
+                                                            .fill(p.surface_high)
+                                                            .stroke(Stroke::new(1.0_f32, divider))
+                                                            .min_size(egui::vec2(0.0, 22.0))
+                                                            .corner_radius(CornerRadius::same(5)),
+                                                    )
+                                                    .on_hover_text("Send Ctrl+C to active shell")
+                                                    .clicked()
+                                                    && let Some(s) = self.pty_sessions.get(self.active_pty) {
+                                                        s.send_ctrl_c();
+                                                    }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(RichText::new("+ Shell").color(p.on_surface_variant).size(10.8))
+                                                            .fill(p.surface_high)
+                                                            .stroke(Stroke::new(1.0_f32, divider))
+                                                            .min_size(egui::vec2(0.0, 22.0))
+                                                            .corner_radius(CornerRadius::same(5)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    let idx = self.pty_sessions.len() + 1;
+                                                    if let Ok(pty) = PtyTerminalSession::spawn(format!("pwsh-{idx}"), &self.workspace_root) {
+                                                        self.pty_sessions.push(pty);
+                                                        self.active_pty = self.pty_sessions.len() - 1;
+                                                    }
+                                                }
+                                            });
                                         });
                                         if let Some(sess) = self.pty_sessions.get(self.active_pty) {
                                             let text = sess.output.lock().map(|g| g.clone()).unwrap_or_default();
-                                            egui::ScrollArea::vertical().id_salt("pty_scroll").max_height(100.0).stick_to_bottom(true).show(ui, |ui| {
-                                                ui.monospace(RichText::new(text).color(p.on_surface).size(11.5));
-                                            });
-                                            ui.horizontal(|ui| {
-                                                let resp = ui.add(
-                                                    egui::TextEdit::singleline(&mut self.pty_input)
-                                                        .desired_width(ui.available_width() - 60.0)
-                                                        .hint_text("Type shell command and press Enter..."),
-                                                );
-                                                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                                if enter || ui.button("Run").clicked() {
-                                                    let cmd = self.pty_input.trim().to_string();
-                                                    if !cmd.is_empty() {
-                                                        sess.send_line(&cmd);
-                                                        self.pty_input.clear();
-                                                    }
-                                                    resp.request_focus();
+                                            egui::ScrollArea::vertical().id_salt("pty_scroll").max_height(96.0).stick_to_bottom(true).show(ui, |ui| {
+                                                if text.trim().is_empty() {
+                                                    ui.add_space(6.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.monospace(RichText::new("PS >").color(p.secondary).size(11.5).strong());
+                                                        ui.monospace(RichText::new("Shell ready — type a command below and press Enter").color(p.outline).size(11.0));
+                                                    });
+                                                } else {
+                                                    ui.monospace(RichText::new(text).color(p.on_surface).size(11.5));
                                                 }
                                             });
+                                            egui::Frame::new()
+                                                .fill(p.surface)
+                                                .stroke(Stroke::new(1.0_f32, divider))
+                                                .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_MD))
+                                                .inner_margin(Margin::symmetric(8, 3))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.monospace(RichText::new("›").color(p.secondary).strong().size(13.0));
+                                                        let resp = ui.add(
+                                                            egui::TextEdit::singleline(&mut self.pty_input)
+                                                                .frame(false)
+                                                                .desired_width((ui.available_width() - 56.0).max(120.0))
+                                                                .hint_text("Run shell command..."),
+                                                        );
+                                                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                                        if enter || crate::ui::components::ghost_button(ui, "Run", p).clicked() {
+                                                            let cmd = self.pty_input.trim().to_string();
+                                                            if !cmd.is_empty() {
+                                                                sess.send_line(&cmd);
+                                                                self.pty_input.clear();
+                                                            }
+                                                            resp.request_focus();
+                                                        }
+                                                    });
+                                                });
                                         }
                                     } else {
                                         egui::ScrollArea::vertical().id_salt("logs_scroll").stick_to_bottom(true).show(ui, |ui| {
@@ -2313,25 +2460,20 @@ impl eframe::App for SfAgentIdeApp {
                             });
                     }
 
-                // Main Editor Surface
+                // Main Editor Surface (flush tonal canvas, zero floating card borders)
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::new()
-                            .fill(p.surface_container)
-                            .outer_margin(Margin { left: 2, right: 2, top: 4, bottom: 4 })
-                            .inner_margin(Margin::same(2))
-                            .corner_radius(CornerRadius::same(ForgeDesignTokens::RADIUS_LG))
-                            .stroke(Stroke::new(1.0_f32, divider)),
+                            .fill(p.surface_lowest)
+                            .outer_margin(Margin::same(0))
+                            .inner_margin(Margin::same(0))
+                            .corner_radius(CornerRadius::ZERO)
+                            .stroke(Stroke::NONE),
                     )
                     .show_inside(ui, |ui| {
 
                 if self.left_tab == LeftTab::SfDevTools {
-                    egui::Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            self.render_sf_devtools_workspace(ui, p);
-                        });
+                    self.render_sf_devtools_workspace(ui, p);
                     return;
                 }
 
@@ -2581,7 +2723,7 @@ impl eframe::App for SfAgentIdeApp {
                             save_ide_state(&self.persisted_state);
                         }
                         WelcomeAction::SelectOrg(alias) => {
-                            self.selected_org = alias.clone();
+                            self.set_selected_org(alias.clone());
                             self.toast(ToastKind::Info, "Target Org", format!("Selected {alias}"));
                         }
                         WelcomeAction::RefreshOrgs => {
@@ -2595,7 +2737,7 @@ impl eframe::App for SfAgentIdeApp {
                     return;
                 }
 
-                // Modern 2026 Floating Pill Editor Tab Bar
+                // Modern Connected Editor Tab Bar (Zed/Cursor style)
                 let mut tab_close: Option<usize> = None;
                 let mut tab_close_others: Option<usize> = None;
                 let mut tab_close_saved = false;
@@ -2604,27 +2746,27 @@ impl eframe::App for SfAgentIdeApp {
                 let mut tab_split_target: Option<usize> = None;
                 let mut tab_copy_path: Option<String> = None;
 
-                egui::Frame::new()
-                    .fill(Color32::TRANSPARENT)
+                let tab_bar_resp = egui::Frame::new()
+                    .fill(p.surface)
                     .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(4, 2))
+                    .inner_margin(Margin::symmetric(4, 0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.set_height(32.0);
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 2.0;
                             egui::ScrollArea::horizontal().id_salt("tab_bar_scroll").max_width((ui.available_width() - 150.0).max(120.0)).show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.spacing_mut().item_spacing.x = 2.0;
                                     for (idx, buf) in self.open_buffers.iter().enumerate() {
                                         let active = idx == self.active_tab;
-                                        let bg = if active { p.surface_high } else { Color32::TRANSPARENT };
+                                        let bg = if active { p.surface_lowest } else { Color32::TRANSPARENT };
                                         let mut close_clicked = false;
                                         let mut activate_clicked = false;
                                         let mut ctx_anchor_resp: Option<egui::Response> = None;
                                         let tab_resp = egui::Frame::new()
                                             .fill(bg)
-                                            .corner_radius(CornerRadius::same(6))
-                                            .inner_margin(Margin::symmetric(12, 6))
+                                            .corner_radius(CornerRadius::ZERO)
+                                            .inner_margin(Margin::symmetric(12, 7))
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -2675,11 +2817,17 @@ impl eframe::App for SfAgentIdeApp {
                                             self.active_tab = idx;
                                         }
                                         if active {
-                                            let bot_bar = egui::Rect::from_min_size(
-                                                egui::pos2(tab_resp.rect.left() + 8.0, tab_resp.rect.bottom() - 2.0),
-                                                egui::vec2((tab_resp.rect.width() - 16.0).max(8.0), 2.0),
+                                            let top_bar = egui::Rect::from_min_size(
+                                                egui::pos2(tab_resp.rect.left(), tab_resp.rect.top()),
+                                                egui::vec2(tab_resp.rect.width(), 2.0),
                                             );
-                                            ui.painter().rect_filled(bot_bar, 1.0, p.primary);
+                                            ui.painter().rect_filled(top_bar, 0.0, p.primary);
+                                        } else {
+                                            let sep_x = tab_resp.rect.right();
+                                            ui.painter().line_segment(
+                                                [egui::pos2(sep_x, tab_resp.rect.top() + 7.0), egui::pos2(sep_x, tab_resp.rect.bottom() - 7.0)],
+                                                Stroke::new(1.0_f32, divider),
+                                            );
                                         }
                                         if let Some(title_resp) = ctx_anchor_resp {
                                             title_resp.context_menu(|ui| {
@@ -2716,7 +2864,15 @@ impl eframe::App for SfAgentIdeApp {
                                         }
                                     }
                                     ui.add_space(4.0);
-                                    if ui.add(egui::Button::new(RichText::new("+").color(p.on_surface_variant).size(13.0)).frame(false)).on_hover_text("New Scratchpad (Ctrl+N)").clicked() {
+                                    if crate::ui::components::icon_button(
+                                        ui,
+                                        crate::ui::icons::UiIcon::Plus,
+                                        false,
+                                        "New Scratchpad (Ctrl+N)",
+                                        p,
+                                    )
+                                    .clicked()
+                                    {
                                         self.open_scratchpad("scratch", "cls", "// Scratchpad\n");
                                     }
                                 });
@@ -2724,7 +2880,16 @@ impl eframe::App for SfAgentIdeApp {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add_space(6.0);
                                 let split_lbl = if self.split_tab.is_some() { "1-Pane" } else { "Split" };
-                                if ui.small_button(split_lbl).on_hover_text("Toggle split editor (Ctrl+\\)").clicked() {
+                                if crate::ui::components::icon_text_button(
+                                    ui,
+                                    crate::ui::icons::UiIcon::Split,
+                                    split_lbl,
+                                    self.split_tab.is_some(),
+                                    p,
+                                )
+                                .on_hover_text("Toggle split editor (Ctrl+\\)")
+                                .clicked()
+                                {
                                     if self.split_tab.is_some() {
                                         self.split_tab = None;
                                     } else if self.open_buffers.len() > 1 {
@@ -2733,7 +2898,12 @@ impl eframe::App for SfAgentIdeApp {
                                 }
                             });
                         });
-                    });
+                    })
+                    .response;
+                ui.painter().line_segment(
+                    [tab_bar_resp.rect.left_bottom(), tab_bar_resp.rect.right_bottom()],
+                    Stroke::new(1.0_f32, divider),
+                );
 
                 if let Some(idx) = tab_pin_toggle
                     && let Some(buf) = self.open_buffers.get_mut(idx) {
@@ -2927,6 +3097,7 @@ impl eframe::App for SfAgentIdeApp {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("FLOW PREVIEW").color(p.on_surface_variant).strong().size(10.5));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
                                         ui.monospace(RichText::new(&flow_title).color(p.secondary).size(10.5));
                                     });
                                 });
@@ -3044,6 +3215,102 @@ impl eframe::App for SfAgentIdeApp {
         self.last_frame_breakdown = format!(
             "pre:{t_pre:.1} bars:{t_bars:.1} left:{t_left:.1} right:{t_right:.1} center:{t_center:.1} modals:{t_modals:.1} ms"
         );
+
+        if let Some(out_path) = self.screenshot_out.clone() {
+            let captured = ctx.input(|i| {
+                i.events.iter().find_map(|e| {
+                    if let egui::Event::Screenshot { image, .. } = e {
+                        Some(image.clone())
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(img) = captured {
+                if let Some(parent) = out_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let bytes = encode_rgba_png(&img);
+                let _ = std::fs::write(&out_path, bytes);
+                self.screenshot_out = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.screenshot_frames += 1;
+                ctx.request_repaint();
+                if self.screenshot_frames == 20 && !self.screenshot_requested {
+                    self.screenshot_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                }
+            }
+        }
     }
+}
+
+fn encode_rgba_png(img: &egui::ColorImage) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let w = img.size[0] as u32;
+    let h = img.size[1] as u32;
+    let row_bytes = (w as usize) * 4 + 1;
+    let mut raw = Vec::with_capacity(row_bytes * (h as usize));
+    for y in 0..h as usize {
+        raw.push(0); // filter: None
+        let row = &img.pixels[y * (w as usize)..(y + 1) * (w as usize)];
+        for px in row {
+            raw.extend_from_slice(&px.to_array());
+        }
+    }
+
+    // Zlib stored-blocks wrapper (RFC 1950 + RFC 1951)
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let chunk_len = (raw.len() - pos).min(65535);
+        let is_final = pos + chunk_len == raw.len();
+        zlib.push(u8::from(is_final));
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+    }
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in &raw {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
 }
 

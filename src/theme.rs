@@ -73,7 +73,7 @@ impl ForgeDesignTokens {
     pub const RADIUS_XL: u8 = 8;
     pub const RADIUS_PILL: u8 = 99;
 
-    pub const ACTIVITY_BAR_W: f32 = 48.0;
+    pub const ACTIVITY_BAR_W: f32 = 56.0;
     pub const SIDEBAR_DEFAULT_W: f32 = 260.0;
     pub const EDITOR_TAB_H: f32 = 38.0;
     pub const STATUS_BAR_H: f32 = 24.0;
@@ -121,32 +121,32 @@ pub struct CobaltForgePalette {
 impl CobaltForgePalette {
     pub fn for_preset(preset: IdeThemePreset) -> Self {
         match preset {
-            // Modern Zed / Linear / Cursor Dark — default theme
+            // Precision Futurism / Cobalt Forge Dark (DESIGN.md)
             IdeThemePreset::ForgeDark => Self {
-                surface: Color32::from_rgb(0x0F, 0x11, 0x15),
-                surface_lowest: Color32::from_rgb(0x0B, 0x0D, 0x10),
-                surface_low: Color32::from_rgb(0x0F, 0x11, 0x15),
-                surface_container: Color32::from_rgb(0x16, 0x19, 0x20),
-                surface_high: Color32::from_rgb(0x1E, 0x22, 0x2B),
-                surface_highest: Color32::from_rgb(0x28, 0x2E, 0x3A),
-                outline: Color32::from_rgb(0x30, 0x36, 0x42),
-                outline_variant: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                primary: Color32::from_rgb(0x38, 0x8B, 0xFD),
-                primary_container: Color32::from_rgb(0x38, 0x8B, 0xFD),
+                surface: Color32::from_rgb(0x12, 0x13, 0x16),
+                surface_lowest: Color32::from_rgb(0x0D, 0x0E, 0x11),
+                surface_low: Color32::from_rgb(0x17, 0x19, 0x1E),
+                surface_container: Color32::from_rgb(0x1B, 0x1D, 0x23),
+                surface_high: Color32::from_rgb(0x23, 0x26, 0x2E),
+                surface_highest: Color32::from_rgb(0x2D, 0x31, 0x3B),
+                outline: Color32::from_rgb(0x43, 0x46, 0x55),
+                outline_variant: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                primary: Color32::from_rgb(0x5B, 0x9E, 0xFF),
+                primary_container: Color32::from_rgb(0x25, 0x63, 0xEB),
                 on_primary: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                on_primary_container: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                secondary: Color32::from_rgb(0x9B, 0x85, 0xFF),
-                secondary_container: Color32::from_rgb(0x6D, 0x56, 0xD9),
-                on_secondary_container: Color32::from_rgb(0xF5, 0xF3, 0xFF),
-                tertiary: Color32::from_rgb(0x43, 0xD5, 0xD5),
-                info: Color32::from_rgb(0x38, 0x8B, 0xFD),
-                accent_cyan: Color32::from_rgb(0x43, 0xD5, 0xD5),
-                accent_purple: Color32::from_rgb(0x9B, 0x85, 0xFF),
-                success: Color32::from_rgb(0x3F, 0xB9, 0x50),
-                warning: Color32::from_rgb(0xD2, 0x99, 0x22),
-                error: Color32::from_rgb(0xF8, 0x51, 0x49),
-                on_surface: Color32::from_rgb(0xE6, 0xED, 0xF3),
-                on_surface_variant: Color32::from_rgb(0x8B, 0x94, 0x9E),
+                on_primary_container: Color32::from_rgb(0xEE, 0xEF, 0xFF),
+                secondary: Color32::from_rgb(0x4F, 0xDB, 0xC8),
+                secondary_container: Color32::from_rgb(0x0E, 0x9F, 0x8E),
+                on_secondary_container: Color32::from_rgb(0xF0, 0xFD, 0xFA),
+                tertiary: Color32::from_rgb(0xFF, 0xB5, 0x96),
+                info: Color32::from_rgb(0x60, 0xA5, 0xFA),
+                accent_cyan: Color32::from_rgb(0x4F, 0xDB, 0xC8),
+                accent_purple: Color32::from_rgb(0xA7, 0x8B, 0xFA),
+                success: Color32::from_rgb(0x34, 0xD3, 0x99),
+                warning: Color32::from_rgb(0xFB, 0xBF, 0x24),
+                error: Color32::from_rgb(0xF8, 0x71, 0x71),
+                on_surface: Color32::from_rgb(0xE3, 0xE6, 0xEC),
+                on_surface_variant: Color32::from_rgb(0x94, 0x9B, 0xAA),
             },
             // Precision Futurism Light — secondary Bille's IDE theme
             IdeThemePreset::ForgeLight => Self {
@@ -463,9 +463,9 @@ pub fn apply_theme_visuals_with_motion(
         p.primary_container.r(),
         p.primary_container.g(),
         p.primary_container.b(),
-        if dark_mode { 85 } else { 55 },
+        if dark_mode { 56 } else { 42 },
     );
-    visuals.selection.stroke = Stroke::new(1.0_f32, p.primary);
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.primary.gamma_multiply(0.55));
     visuals.window_stroke = Stroke::new(1.0_f32, hairline);
 
     visuals.widgets.noninteractive.bg_fill = p.surface;
@@ -474,23 +474,23 @@ pub fn apply_theme_visuals_with_motion(
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.on_surface);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(ForgeDesignTokens::RADIUS_MD);
 
-    visuals.widgets.inactive.bg_fill = p.surface_high;
+    visuals.widgets.inactive.bg_fill = p.surface_highest;
     visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::TRANSPARENT);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, hairline);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.on_surface);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(ForgeDesignTokens::RADIUS_SM);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.hovered.bg_fill = p.surface_highest;
     visuals.widgets.hovered.weak_bg_fill = p.surface_high;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, hairline);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.on_surface);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(ForgeDesignTokens::RADIUS_SM);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.active.bg_fill = p.primary_container;
     visuals.widgets.active.weak_bg_fill = p.primary_container;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.primary);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.on_primary_container);
-    visuals.widgets.active.corner_radius = CornerRadius::same(ForgeDesignTokens::RADIUS_MD);
+    visuals.widgets.active.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.open.bg_fill = p.surface_highest;
     visuals.widgets.open.weak_bg_fill = p.surface_highest;
@@ -528,16 +528,16 @@ mod tests {
         assert_eq!(IdeThemePreset::from_name("nord"), IdeThemePreset::NordicAurora);
         assert_eq!(IdeThemePreset::from_name("light"), IdeThemePreset::SolarLight);
 
-        // Verify Modern Dark default exact hex tokens
+        // Verify Precision Futurism Dark default exact hex tokens
         let fd = CobaltForgePalette::for_preset(IdeThemePreset::ForgeDark);
-        assert_eq!(fd.surface_lowest, Color32::from_rgb(0x0B, 0x0D, 0x10));
-        assert_eq!(fd.surface, Color32::from_rgb(0x0F, 0x11, 0x15));
-        assert_eq!(fd.surface_container, Color32::from_rgb(0x16, 0x19, 0x20));
-        assert_eq!(fd.surface_high, Color32::from_rgb(0x1E, 0x22, 0x2B));
-        assert_eq!(fd.surface_highest, Color32::from_rgb(0x28, 0x2E, 0x3A));
-        assert_eq!(fd.primary, Color32::from_rgb(0x38, 0x8B, 0xFD));
-        assert_eq!(fd.on_surface, Color32::from_rgb(0xE6, 0xED, 0xF3));
-        assert_eq!(fd.on_surface_variant, Color32::from_rgb(0x8B, 0x94, 0x9E));
+        assert_eq!(fd.surface_lowest, Color32::from_rgb(0x0D, 0x0E, 0x11));
+        assert_eq!(fd.surface, Color32::from_rgb(0x12, 0x13, 0x16));
+        assert_eq!(fd.surface_container, Color32::from_rgb(0x1B, 0x1D, 0x23));
+        assert_eq!(fd.surface_high, Color32::from_rgb(0x23, 0x26, 0x2E));
+        assert_eq!(fd.surface_highest, Color32::from_rgb(0x2D, 0x31, 0x3B));
+        assert_eq!(fd.primary, Color32::from_rgb(0x5B, 0x9E, 0xFF));
+        assert_eq!(fd.on_surface, Color32::from_rgb(0xE3, 0xE6, 0xEC));
+        assert_eq!(fd.on_surface_variant, Color32::from_rgb(0x94, 0x9B, 0xAA));
 
         // Verify Stitch DESIGN.md Cobalt Forge dark surface tokens remain intact
         let cf = CobaltForgePalette::for_preset(IdeThemePreset::CobaltForge);

@@ -85,8 +85,14 @@ fn main() -> eframe::Result<()> {
         })
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let init_size = if std::env::var_os("BILLES_IDE_SCREENSHOT_OUT").is_some() {
+        [1600.0, 960.0]
+    } else {
+        [1480.0, 920.0]
+    };
+
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([1480.0, 920.0])
+        .with_inner_size(init_size)
         .with_min_inner_size([960.0, 620.0])
         .with_title("Bille's IDE — Precision Futurism Salesforce & Polyglot Studio");
 

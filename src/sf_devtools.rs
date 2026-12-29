@@ -1,13 +1,123 @@
 use crate::lsp_dap::DiagnosticItem;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SfOrgEntry {
     pub alias: String,
     pub username: String,
     pub org_type: String,
     pub is_dev_hub: bool,
+    #[serde(default)]
+    pub is_default_username: bool,
+    #[serde(default)]
+    pub instance_url: String,
+    #[serde(default)]
+    pub connected_status: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SfDeployVerbosity {
+    #[default]
+    Normal,
+    Concise,
+    Verbose,
+}
+
+impl SfDeployVerbosity {
+    pub const ALL: &'static [Self] = &[Self::Normal, Self::Concise, Self::Verbose];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Concise => "Concise (--concise)",
+            Self::Verbose => "Verbose (--verbose)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SfCliDeployOptions {
+    /// Enforce Production / write-protected org guard before deploying or deleting metadata.
+    pub deploy_guard_enabled: bool,
+    /// Check for org conflicts during deploy/retrieve (when false, passes `--ignore-conflicts`).
+    pub check_conflicts: bool,
+    /// Passes `--ignore-warnings` to `sf project deploy start`.
+    pub ignore_warnings: bool,
+    /// Passes `--ignore-errors` to `sf project deploy start` (don't roll back on error).
+    pub ignore_errors: bool,
+    /// Deploy output verbosity (`--concise` / `--verbose`).
+    pub verbosity: SfDeployVerbosity,
+    /// `--wait <minutes>` timeout (0 or 33 uses CLI default).
+    pub wait_minutes: u32,
+    /// Optional `--api-version <ver>` override (empty uses project/CLI default).
+    pub api_version: String,
+    /// Passes `--async` to `sf project deploy start`.
+    pub async_mode: bool,
+}
+
+impl Default for SfCliDeployOptions {
+    fn default() -> Self {
+        Self {
+            deploy_guard_enabled: true,
+            check_conflicts: true,
+            ignore_warnings: false,
+            ignore_errors: false,
+            verbosity: SfDeployVerbosity::Normal,
+            wait_minutes: 33,
+            api_version: String::new(),
+            async_mode: false,
+        }
+    }
+}
+
+impl SfCliDeployOptions {
+    /// Appends configured CLI flags for `sf project deploy start`.
+    pub fn append_deploy_flags(&self, args: &mut Vec<String>) {
+        if !self.check_conflicts {
+            args.push("--ignore-conflicts".to_string());
+        }
+        if self.ignore_warnings {
+            args.push("--ignore-warnings".to_string());
+        }
+        if self.ignore_errors {
+            args.push("--ignore-errors".to_string());
+        }
+        match self.verbosity {
+            SfDeployVerbosity::Normal => {}
+            SfDeployVerbosity::Concise => args.push("--concise".to_string()),
+            SfDeployVerbosity::Verbose => args.push("--verbose".to_string()),
+        }
+        if self.async_mode {
+            args.push("--async".to_string());
+        } else if self.wait_minutes > 0 && self.wait_minutes != 33 {
+            args.push("--wait".to_string());
+            args.push(self.wait_minutes.to_string());
+        }
+        let api = self.api_version.trim();
+        if !api.is_empty() {
+            args.push("--api-version".to_string());
+            args.push(api.to_string());
+        }
+    }
+
+    /// Appends configured CLI flags for `sf project retrieve start`.
+    pub fn append_retrieve_flags(&self, args: &mut Vec<String>) {
+        if !self.check_conflicts {
+            args.push("--ignore-conflicts".to_string());
+        }
+        if self.wait_minutes > 0 && self.wait_minutes != 33 {
+            args.push("--wait".to_string());
+            args.push(self.wait_minutes.to_string());
+        }
+        let api = self.api_version.trim();
+        if !api.is_empty() {
+            args.push("--api-version".to_string());
+            args.push(api.to_string());
+        }
+    }
 }
 
 impl SfOrgEntry {
@@ -202,12 +312,14 @@ mod tests {
                 username: "dev@example.com.sandbox".to_string(),
                 org_type: "Sandbox".to_string(),
                 is_dev_hub: false,
+                ..Default::default()
             },
             SfOrgEntry {
                 alias: "MyProd".to_string(),
                 username: "admin@example.com".to_string(),
                 org_type: "Production".to_string(),
                 is_dev_hub: true,
+                ..Default::default()
             },
         ];
         assert!(!is_production_org("DevSandbox", &orgs));
@@ -225,5 +337,46 @@ mod tests {
         let content = fs::read_to_string(dir.join(&created)).unwrap();
         assert!(content.contains("<ApexClass"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_deploy_options_append_flags_correctly() {
+        let defaults = SfCliDeployOptions::default();
+        let mut args = Vec::new();
+        defaults.append_deploy_flags(&mut args);
+        assert!(args.is_empty());
+
+        let custom = SfCliDeployOptions {
+            deploy_guard_enabled: false,
+            check_conflicts: false,
+            ignore_warnings: true,
+            ignore_errors: true,
+            verbosity: SfDeployVerbosity::Verbose,
+            wait_minutes: 15,
+            api_version: "62.0".to_string(),
+            async_mode: false,
+        };
+        let mut d_args = Vec::new();
+        custom.append_deploy_flags(&mut d_args);
+        assert_eq!(
+            d_args,
+            vec![
+                "--ignore-conflicts",
+                "--ignore-warnings",
+                "--ignore-errors",
+                "--verbose",
+                "--wait",
+                "15",
+                "--api-version",
+                "62.0"
+            ]
+        );
+
+        let mut r_args = Vec::new();
+        custom.append_retrieve_flags(&mut r_args);
+        assert_eq!(
+            r_args,
+            vec!["--ignore-conflicts", "--wait", "15", "--api-version", "62.0"]
+        );
     }
 }

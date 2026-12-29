@@ -10,12 +10,23 @@ impl SfAgentIdeApp {
                 BridgeEvent::LogLine(line) => self.logs.push(line),
                 BridgeEvent::OrgsLoaded(orgs) => {
                     let count = orgs.len();
+                    let was_manual = self.busy_task.as_deref() == Some("sf org list");
+                    let had_none = self.orgs.is_empty();
                     if self.selected_org.is_empty()
-                        && let Some(first) = orgs.first() {
-                            self.selected_org = first.display_name().to_string();
-                        }
+                        && let Some(chosen) = orgs
+                            .iter()
+                            .find(|o| o.is_default_username)
+                            .or_else(|| orgs.first())
+                    {
+                        self.selected_org = chosen.display_name().to_string();
+                        self.persisted_state.selected_org = Some(self.selected_org.clone());
+                    }
+                    self.persisted_state.cached_orgs = orgs.clone();
+                    save_ide_state(&self.persisted_state);
                     self.orgs = orgs;
-                    self.toast(ToastKind::Success, "Salesforce Orgs", format!("Discovered {count} org(s)"));
+                    if was_manual || had_none {
+                        self.toast(ToastKind::Success, "Salesforce Orgs", format!("Discovered {count} org(s)"));
+                    }
                 }
                 BridgeEvent::DeployValidated(job_id) => {
                     self.toast(ToastKind::Success, "Validate OK", format!("Job {job_id} ready for Quick Deploy"));
@@ -299,7 +310,7 @@ impl SfAgentIdeApp {
                     self.toast(
                         if failed > 0 { ToastKind::Warning } else { ToastKind::Success },
                         "Test Suite",
-                        format!("{passed} passed Â· {failed} failed"),
+                        format!("{passed} passed · {failed} failed"),
                     );
                 }
                 BridgeEvent::AgentStep(step) => {
@@ -754,7 +765,7 @@ impl SfAgentIdeApp {
                                     ToastKind::Info,
                                     "IDE Update Available",
                                     format!(
-                                        "{} is available â€” click Update in the status bar or Settings.",
+                                        "{} is available — click Update in the status bar or Settings.",
                                         outcome.latest_version
                                     ),
                                 );
