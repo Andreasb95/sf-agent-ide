@@ -363,6 +363,11 @@ impl SfAgentIdeApp {
                     usage_tokens,
                 } => {
                     self.active_agent_handle = None;
+                    if self.active_harness_gate.take().is_some() {
+                        self.logs.push(
+                            "[harness:gate] Cleared pending gate after run finished.".to_string(),
+                        );
+                    }
                     if let Some(sess) = self.agent_sessions.find_by_id_mut(&session_id) {
                         sess.total_tokens += usage_tokens;
                         let buffered = std::mem::take(&mut sess.streaming_buffer);
