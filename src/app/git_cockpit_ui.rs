@@ -37,48 +37,33 @@ impl SfAgentIdeApp {
         ];
 
         // Header Bar
-        egui::Frame::new()
+        let hdr_resp = egui::Frame::new()
             .fill(p.surface)
-            .stroke(Stroke::new(1.0_f32, divider))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 8))
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("GIT COCKPIT")
-                            .color(p.primary)
+                            .color(p.on_surface)
                             .strong()
-                            .size(13.0),
+                            .size(12.5),
                     );
                     ui.monospace(
                         RichText::new(format!("({})", self.git_summary.branch))
-                            .color(p.accent_cyan)
+                            .color(p.secondary)
                             .size(11.0),
                     );
-                    ui.separator();
-                    for (idx, lbl) in [
-                        (0usize, "Commit Graph"),
-                        (1usize, "Branch Delta -> SF"),
-                        (2usize, "Worktrees & Reflog"),
-                        (3usize, "File History"),
-                    ] {
-                        if ui
-                            .selectable_label(self.git_cockpit_tab == idx, lbl)
-                            .clicked()
-                        {
-                            self.git_cockpit_tab = idx;
-                            self.refresh_git_cockpit();
-                        }
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Close Cockpit").clicked() {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if crate::ui::components::secondary_button(ui, "Close Cockpit", p).clicked() {
                             self.show_git_cockpit = false;
                         }
-                        if ui.small_button("🔄 Refresh").clicked() {
+                        if crate::ui::components::secondary_button(ui, "↻ Refresh", p).clicked() {
                             self.refresh_git_cockpit();
                         }
-                        if ui
-                            .small_button("Undo Last Git (Reflog)")
+                        if crate::ui::components::secondary_button(ui, "Undo Last Git (Reflog)", p)
                             .on_hover_text("Soft reset to HEAD@{1}")
                             .clicked()
                             && self.busy_task.is_none()
@@ -92,7 +77,35 @@ impl SfAgentIdeApp {
                         }
                     });
                 });
-            });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(14.0, 4.0);
+                    for (idx, lbl) in [
+                        (0usize, "Commit Graph"),
+                        (1usize, "Branch Delta -> SF"),
+                        (2usize, "Worktrees & Reflog"),
+                        (3usize, "File History"),
+                    ] {
+                        if crate::ui_widgets::render_underline_tab(
+                            ui,
+                            lbl,
+                            None,
+                            self.git_cockpit_tab == idx,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            self.git_cockpit_tab = idx;
+                            self.refresh_git_cockpit();
+                        }
+                    }
+                });
+            })
+            .response;
+        ui.painter().line_segment(
+            [hdr_resp.rect.left_bottom(), hdr_resp.rect.right_bottom()],
+            Stroke::new(1.0_f32, divider),
+        );
 
         ui.add_space(6.0);
 
@@ -164,7 +177,7 @@ impl SfAgentIdeApp {
                                         Stroke::new(1.0_f32, p.surface_lowest),
                                     );
 
-                                    let mut text_x = rect.left() + 148.0;
+                                    let mut text_x = rect.left() + 56.0;
                                     // Ref pills
                                     for r in node.refs.iter().take(2) {
                                         let pill_col = if r.contains("HEAD") {
@@ -172,7 +185,12 @@ impl SfAgentIdeApp {
                                         } else {
                                             p.primary
                                         };
-                                        let pill_w = (r.len() as f32 * 6.5 + 10.0).min(120.0);
+                                        let r_disp: String = if r.chars().count() > 16 {
+                                            format!("{}…", r.chars().take(15).collect::<String>())
+                                        } else {
+                                            r.clone()
+                                        };
+                                        let pill_w = (r_disp.len() as f32 * 6.2 + 12.0).min(118.0);
                                         let pill_rect = egui::Rect::from_center_size(
                                             egui::pos2(text_x + pill_w * 0.5, cy),
                                             egui::vec2(pill_w, 16.0),
@@ -182,17 +200,23 @@ impl SfAgentIdeApp {
                                             4.0,
                                             pill_col.gamma_multiply(0.18),
                                         );
-                                        ui.painter().text(
+                                        ui.painter().with_clip_rect(pill_rect).text(
                                             pill_rect.center(),
                                             egui::Align2::CENTER_CENTER,
-                                            r,
+                                            &r_disp,
                                             egui::FontId::monospace(9.5),
                                             pill_col,
                                         );
                                         text_x += pill_w + 6.0;
                                     }
 
-                                    ui.painter().text(
+                                    let meta = format!("{} · {}", node.short_hash, node.relative_date);
+                                    let meta_reserve = (meta.len() as f32 * 6.2 + 18.0).min(170.0);
+                                    let subj_clip = egui::Rect::from_min_max(
+                                        egui::pos2(text_x, rect.top()),
+                                        egui::pos2((rect.right() - meta_reserve).max(text_x + 30.0), rect.bottom()),
+                                    );
+                                    ui.painter().with_clip_rect(subj_clip).text(
                                         egui::pos2(text_x, cy),
                                         egui::Align2::LEFT_CENTER,
                                         &node.subject,
@@ -202,7 +226,7 @@ impl SfAgentIdeApp {
                                     ui.painter().text(
                                         egui::pos2(rect.right() - 8.0, cy),
                                         egui::Align2::RIGHT_CENTER,
-                                        format!("{} · {} · {}", node.short_hash, node.author, node.relative_date),
+                                        meta,
                                         egui::FontId::monospace(10.0),
                                         p.on_surface_variant,
                                     );

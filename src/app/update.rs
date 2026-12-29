@@ -952,9 +952,9 @@ impl eframe::App for SfAgentIdeApp {
                                     for c in self.git_summary.commits.iter().take(12) {
                                         ui.horizontal(|ui| {
                                             ui.monospace(RichText::new(&c.hash).color(p.accent_cyan).size(10.2));
-                                            ui.label(RichText::new(&c.message).color(p.on_surface).size(10.8));
+                                            ui.add(egui::Label::new(RichText::new(&c.message).color(p.on_surface).size(10.8)).truncate());
                                         });
-                                        ui.monospace(RichText::new(format!("  {} · {}", c.author, c.when)).color(p.on_surface_variant).size(9.6));
+                                        ui.add(egui::Label::new(RichText::new(format!("  {} · {}", c.author, c.when)).color(p.on_surface_variant).monospace().size(9.6)).truncate());
                                     }
                                 });
                             });

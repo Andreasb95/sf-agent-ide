@@ -949,10 +949,26 @@ impl SfAgentIdeApp {
             rx,
         };
 
+        if let Ok(ws) = std::env::var("BILLES_IDE_SCREENSHOT_WORKSPACE") {
+            let pb = PathBuf::from(ws.trim());
+            if pb.exists() {
+                app.switch_workspace(pb);
+            }
+        }
         if let Ok(view) = std::env::var("BILLES_IDE_SCREENSHOT_VIEW") {
             match view.trim().to_ascii_lowercase().as_str() {
                 "devtools" => {
                     app.left_tab = LeftTab::SfDevTools;
+                }
+                "git" => {
+                    app.left_tab = LeftTab::Git;
+                    app.show_left_sidebar = true;
+                }
+                "git-cockpit" => {
+                    app.left_tab = LeftTab::Git;
+                    app.show_left_sidebar = true;
+                    app.show_git_cockpit = true;
+                    app.refresh_git_cockpit();
                 }
                 "settings" => {
                     app.settings_open = true;
