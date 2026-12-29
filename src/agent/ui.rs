@@ -156,6 +156,10 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
     let mut search_state = ui
         .ctx()
         .data_mut(|d| d.get_temp::<ChatSearchState>(search_id).unwrap_or_default());
+    let history_id = ui.id().with("agent_prompt_history_state");
+    let mut history_state = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<PromptHistoryState>(history_id).unwrap_or_default());
 
     if ui.rect_contains_pointer(ui.max_rect())
         && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
@@ -717,6 +721,28 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
 
             let composer_id = ui.make_persistent_id("ai_floating_composer_focused");
             let was_focused = ui.ctx().data(|d| d.get_temp::<bool>(composer_id).unwrap_or(false));
+            history_state.sync_with_thread_and_prompt(&state.store.active().id, state.prompt);
+            if was_focused && !popup_active {
+                let (arrow_up, arrow_down, alt_up, alt_down) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowUp) && i.modifiers.is_none(),
+                        i.key_pressed(egui::Key::ArrowDown) && i.modifiers.is_none(),
+                        i.key_pressed(egui::Key::ArrowUp) && i.modifiers.alt,
+                        i.key_pressed(egui::Key::ArrowDown) && i.modifiers.alt,
+                    )
+                });
+                let wants_up =
+                    alt_up || (arrow_up && (state.prompt.is_empty() || history_state.active_idx.is_some()));
+                let wants_down = alt_down || (arrow_down && history_state.active_idx.is_some());
+                if wants_up || wants_down {
+                    let history = collect_user_prompt_history(&state.store.active().messages);
+                    if wants_up {
+                        history_state.step_up(state.prompt, &history);
+                    } else if wants_down {
+                        history_state.step_down(state.prompt, &history);
+                    }
+                }
+            }
             let rim_col = if was_focused { p.primary } else { p.outline_variant };
             let mut composer_focused = false;
             egui::Frame::new()
@@ -729,8 +755,8 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                         "Agent is running — type a follow-up to queue (Enter to queue, Shift+Enter newline)..."
                     } else {
                         match mode {
-                            AgentMode::Ask => "Ask Agent Chat (Enter to send, Shift+Enter newline, / for commands)...",
-                            AgentMode::Agent => "Instruct Agent (Enter to send, @file, /harness)...",
+                            AgentMode::Ask => "Ask Agent Chat (Enter send, ↑ history, / commands)...",
+                            AgentMode::Agent => "Instruct Agent (Enter send, ↑ history, @file, /harness)...",
                             AgentMode::Harness => "Describe feature for Bille's Agent Harness (or pick Resume Spec)...",
                         }
                     };
@@ -741,6 +767,9 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                             .frame(false)
                             .hint_text(hint),
                     );
+                    if te.changed() {
+                        history_state.sync_with_thread_and_prompt(&state.store.active().id, state.prompt);
+                    }
                     composer_focused = te.has_focus();
                     ui.ctx().data_mut(|d| d.insert_temp(composer_id, composer_focused));
 
@@ -762,6 +791,23 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                                 state.budget.git_tokens,
                                 state.budget.history_tokens
                             ));
+
+                        if let Some(hist_idx) = history_state.active_idx {
+                            let hist_total =
+                                collect_user_prompt_history(&state.store.active().messages).len();
+                            ui.monospace(
+                                RichText::new(format!("History {}/{}", hist_idx + 1, hist_total.max(1)))
+                                    .color(p.accent_cyan)
+                                    .size(9.5),
+                            );
+                            if ui
+                                .small_button("Draft")
+                                .on_hover_text("Restore unsent draft (↓)")
+                                .clicked()
+                            {
+                                history_state.restore_draft(state.prompt);
+                            }
+                        }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if state.busy {
@@ -792,6 +838,7 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                                     .clicked()
                                 {
                                     actions.queue_prompt = Some(std::mem::take(state.prompt));
+                                    history_state.clear();
                                 }
                             } else {
                                 let btn_lbl = match mode {
@@ -809,6 +856,7 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                                     && !handle_instant_slash_command(state.prompt, state.store.active_mut(), &mut actions)
                                 {
                                     actions.dispatch = true;
+                                    history_state.clear();
                                 }
                             }
                         });
@@ -823,9 +871,11 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
                 if state.busy {
                     if !state.prompt.trim().is_empty() {
                         actions.queue_prompt = Some(std::mem::take(state.prompt));
+                        history_state.clear();
                     }
                 } else if !handle_instant_slash_command(state.prompt, state.store.active_mut(), &mut actions) {
                     actions.dispatch = true;
+                    history_state.clear();
                 }
             }
         });
@@ -859,6 +909,8 @@ pub fn render_ai_panel(ui: &mut egui::Ui, state: AiPanelViewState<'_>) -> AiPane
 
     ui.ctx()
         .data_mut(|d| d.insert_temp(search_id, search_state));
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(history_id, history_state));
 
     actions
 }
@@ -1969,6 +2021,77 @@ mod tests {
         let (matched, hits) = summarize_chat_filter(&messages, "AccountService", ChatRoleFilter::All);
         assert_eq!((matched, hits), (2, 2));
     }
+
+    #[test]
+    fn collect_user_prompt_history_skips_non_user_empty_and_consecutive_dups() {
+        let messages = vec![
+            ("User".to_string(), "first prompt".to_string()),
+            ("Agent".to_string(), "first reply".to_string()),
+            ("User".to_string(), "   ".to_string()),
+            ("User".to_string(), "second prompt".to_string()),
+            ("Agent".to_string(), "second reply".to_string()),
+            ("User".to_string(), "second prompt".to_string()),
+            ("User".to_string(), "latest prompt".to_string()),
+        ];
+        let history = collect_user_prompt_history(&messages);
+        assert_eq!(history, vec!["latest prompt", "second prompt", "first prompt"]);
+    }
+
+    #[test]
+    fn prompt_history_steps_up_and_down_and_restores_draft() {
+        let history = vec!["newest", "older", "oldest"];
+        let mut state = PromptHistoryState::default();
+        let mut prompt = "my unsent draft".to_string();
+
+        assert!(state.step_up(&mut prompt, &history));
+        assert_eq!(prompt, "newest");
+        assert_eq!(state.active_idx, Some(0));
+
+        assert!(state.step_up(&mut prompt, &history));
+        assert_eq!(prompt, "older");
+        assert_eq!(state.active_idx, Some(1));
+
+        assert!(state.step_up(&mut prompt, &history));
+        assert_eq!(prompt, "oldest");
+        assert_eq!(state.active_idx, Some(2));
+
+        // Clamped at oldest
+        assert!(!state.step_up(&mut prompt, &history));
+        assert_eq!(prompt, "oldest");
+
+        // Step down back to newest, then restore draft
+        assert!(state.step_down(&mut prompt, &history));
+        assert_eq!(prompt, "older");
+        assert!(state.step_down(&mut prompt, &history));
+        assert_eq!(prompt, "newest");
+        assert!(state.step_down(&mut prompt, &history));
+        assert_eq!(prompt, "my unsent draft");
+        assert_eq!(state.active_idx, None);
+    }
+
+    #[test]
+    fn prompt_history_exits_on_edit_or_thread_switch() {
+        let history = vec!["prev prompt"];
+        let mut state = PromptHistoryState::default();
+        state.sync_with_thread_and_prompt("thread-1", "");
+        let mut prompt = String::new();
+
+        assert!(state.step_up(&mut prompt, &history));
+        assert_eq!(prompt, "prev prompt");
+
+        // Editing recalled text exits history browsing
+        prompt.push_str(" edited");
+        state.sync_with_thread_and_prompt("thread-1", &prompt);
+        assert_eq!(state.active_idx, None);
+
+        // Switching threads clears history state
+        let mut prompt2 = "draft".to_string();
+        assert!(state.step_up(&mut prompt2, &history));
+        assert_eq!(state.active_idx, Some(0));
+        state.sync_with_thread_and_prompt("thread-2", &prompt2);
+        assert_eq!(state.active_idx, None);
+        assert_eq!(state.thread_id, "thread-2");
+    }
 }
 
 fn message_has_code_block(text: &str) -> bool {
@@ -2191,4 +2314,99 @@ fn render_chat_search_bar(
                 }
             });
         });
+}
+
+#[derive(Clone, Debug, Default)]
+struct PromptHistoryState {
+    thread_id: String,
+    active_idx: Option<usize>,
+    saved_draft: String,
+    recalled_text: String,
+}
+
+impl PromptHistoryState {
+    fn clear(&mut self) {
+        self.active_idx = None;
+        self.saved_draft.clear();
+        self.recalled_text.clear();
+    }
+
+    fn sync_with_thread_and_prompt(&mut self, thread_id: &str, current_prompt: &str) {
+        if self.thread_id != thread_id {
+            self.thread_id = thread_id.to_string();
+            self.clear();
+            return;
+        }
+        if self.active_idx.is_some() && current_prompt != self.recalled_text {
+            self.clear();
+        }
+    }
+
+    fn step_up(&mut self, current_prompt: &mut String, history: &[&str]) -> bool {
+        if history.is_empty() {
+            return false;
+        }
+        let next_idx = match self.active_idx {
+            None => {
+                self.saved_draft = current_prompt.clone();
+                0
+            }
+            Some(i) => (i + 1).min(history.len() - 1),
+        };
+        if self.active_idx == Some(next_idx) {
+            return false;
+        }
+        let recalled = history[next_idx];
+        self.active_idx = Some(next_idx);
+        self.recalled_text = recalled.to_string();
+        *current_prompt = self.recalled_text.clone();
+        true
+    }
+
+    fn step_down(&mut self, current_prompt: &mut String, history: &[&str]) -> bool {
+        let Some(i) = self.active_idx else {
+            return false;
+        };
+        if i == 0 {
+            *current_prompt = std::mem::take(&mut self.saved_draft);
+            self.active_idx = None;
+            self.recalled_text.clear();
+            return true;
+        }
+        let next_idx = i - 1;
+        if let Some(&recalled) = history.get(next_idx) {
+            self.active_idx = Some(next_idx);
+            self.recalled_text = recalled.to_string();
+            *current_prompt = self.recalled_text.clone();
+            true
+        } else {
+            self.clear();
+            false
+        }
+    }
+
+    fn restore_draft(&mut self, current_prompt: &mut String) -> bool {
+        if self.active_idx.is_some() {
+            *current_prompt = std::mem::take(&mut self.saved_draft);
+            self.active_idx = None;
+            self.recalled_text.clear();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn collect_user_prompt_history(messages: &[(String, String)]) -> Vec<&str> {
+    let mut history = Vec::new();
+    for (role, text) in messages.iter().rev() {
+        if role != "User" || text.trim().is_empty() {
+            continue;
+        }
+        if history.last().copied() == Some(text.as_str()) {
+            continue;
+        }
+        history.push(text.as_str());
+    }
+    history
 }
