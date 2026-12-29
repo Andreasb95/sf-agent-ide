@@ -23,9 +23,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::command_center::{
-    EventLevel, EventStreamPanel, HarnessCommand, HarnessEvent, HarnessStore, HumanGateStudioPanel,
-    QuarantineInspectorPanel, SelfHealingQueuePanel, SidecarConfig, SidecarManager,
-    SwarmCommandPanel, render_mission_control_hud,
+    ConfigSandboxPanel, EvalsPanel, EventLevel, EventStreamPanel, FactoryPanel, HarnessCommand,
+    HarnessEvent, HarnessStore, HumanGateStudioPanel, QuarantineInspectorPanel,
+    SelfHealingQueuePanel, SidecarConfig, SidecarManager, SwarmCommandPanel,
+    mock_harness_sequence, render_mission_control_hud,
 };
 use crate::agent::client::{AiProvider, LlmConfig};
 use crate::harness_bridge::{
@@ -97,6 +98,9 @@ pub struct BilleWorkspace {
     swarm_command: Entity<SwarmCommandPanel>,
     human_gate: Entity<HumanGateStudioPanel>,
     quarantine_inspector: Entity<QuarantineInspectorPanel>,
+    evals_panel: Entity<EvalsPanel>,
+    factory_panel: Entity<FactoryPanel>,
+    config_panel: Entity<ConfigSandboxPanel>,
     self_healing_queue: Entity<SelfHealingQueuePanel>,
     #[allow(dead_code)]
     event_stream: Entity<EventStreamPanel>,
@@ -201,6 +205,28 @@ impl BilleWorkspace {
         let human_gate = cx.new(|cx| HumanGateStudioPanel::new(harness_store.clone(), window, cx));
         let quarantine_inspector =
             cx.new(|cx| QuarantineInspectorPanel::new(harness_store.clone(), window, cx));
+        let initial_git = load_git_summary(&workspace_root);
+        let routing_summary = crate::harness_bridge::load_routing_config(&workspace_root);
+        harness_store.update(cx, |s, _| {
+            s.state.routing_summary = routing_summary;
+            if !selected_org.is_empty() {
+                s.state.config.dev_org = Some(selected_org.clone());
+            }
+            if !initial_git.branch.is_empty() {
+                s.state.config.base_branch = Some(initial_git.branch.clone());
+            }
+        });
+        let evals_panel = cx.new(|cx| EvalsPanel::new(harness_store.clone(), cx));
+        let factory_panel = cx.new(|cx| {
+            FactoryPanel::new(
+                harness_store.clone(),
+                selected_org.clone(),
+                initial_git.branch.clone(),
+                window,
+                cx,
+            )
+        });
+        let config_panel = cx.new(|cx| ConfigSandboxPanel::new(harness_store.clone(), window, cx));
         let self_healing_queue =
             cx.new(|cx| SelfHealingQueuePanel::new(harness_store.clone(), cx));
         let event_stream = cx.new(|cx| EventStreamPanel::new(harness_store.clone(), window, cx));
@@ -248,6 +274,9 @@ impl BilleWorkspace {
         center_tabs = center_tabs
             .panel_view(panel_handle(human_gate.clone()), cx)
             .panel_view(panel_handle(quarantine_inspector.clone()), cx)
+            .panel_view(panel_handle(evals_panel.clone()), cx)
+            .panel_view(panel_handle(factory_panel.clone()), cx)
+            .panel_view(panel_handle(config_panel.clone()), cx)
             .panel_view(panel_handle(sf_devtools.clone()), cx)
             .panel_view(panel_handle(git_cockpit.clone()), cx);
 
@@ -288,7 +317,6 @@ impl BilleWorkspace {
         });
 
         spawn_sf_org_list_silent(tx.clone());
-        let initial_git = load_git_summary(&workspace_root);
         source_control.update(cx, |sc, _| {
             sc.git = initial_git.clone();
         });
@@ -321,6 +349,9 @@ impl BilleWorkspace {
             swarm_command,
             human_gate,
             quarantine_inspector,
+            evals_panel,
+            factory_panel,
+            config_panel,
             self_healing_queue,
             event_stream,
             sf_devtools,
@@ -642,10 +673,12 @@ impl BilleWorkspace {
         if self.sidecar.is_none() {
             self.restart_sidecar(cx);
         }
+        let cfg = self.harness_store.read(cx).state.config.clone();
         let cmd = HarnessCommand::StartSpecRun {
             feature_request: trimmed.clone(),
             flow_mode: Some("SDD".to_string()),
             workspace_root: Some(self.workspace_root.to_string_lossy().to_string()),
+            config: cfg,
         };
         match self.harness_store.read(cx).send_command(cmd) {
             Ok(()) => {
@@ -713,6 +746,9 @@ impl BilleWorkspace {
             let ws_p2 = ws.clone();
             let ws_p3 = ws.clone();
             let ws_p4 = ws.clone();
+            let ws_p5 = ws.clone();
+            let ws_p6 = ws.clone();
+            let ws_p7 = ws.clone();
             let spec_in = spec_input.clone();
 
             let _ = window;
@@ -764,6 +800,7 @@ impl BilleWorkspace {
                                 )
                                 .child(
                                     h_flex()
+                                        .flex_wrap()
                                         .gap_2()
                                         .child(
                                             Button::new("cp-jump-swarm")
@@ -824,10 +861,56 @@ impl BilleWorkspace {
                                                     });
                                                     window.close_dialog(cx);
                                                 }),
+                                        )
+                                        .child(
+                                            Button::new("cp-jump-evals")
+                                                .small()
+                                                .ghost()
+                                                .label("Evals (Alt+5)")
+                                                .on_click(move |_, window, cx| {
+                                                    ws_p5.update(cx, |this, cx| {
+                                                        let p = this.evals_panel.clone();
+                                                        this.dock_area.update(cx, |area, cx| {
+                                                            area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                                                        });
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("cp-jump-factory")
+                                                .small()
+                                                .ghost()
+                                                .label("Software Factory (Alt+6)")
+                                                .on_click(move |_, window, cx| {
+                                                    ws_p6.update(cx, |this, cx| {
+                                                        let p = this.factory_panel.clone();
+                                                        this.dock_area.update(cx, |area, cx| {
+                                                            area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                                                        });
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("cp-jump-config")
+                                                .small()
+                                                .ghost()
+                                                .label("Config & Sandbox (Alt+7)")
+                                                .on_click(move |_, window, cx| {
+                                                    ws_p7.update(cx, |this, cx| {
+                                                        let p = this.config_panel.clone();
+                                                        this.dock_area.update(cx, |area, cx| {
+                                                            area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                                                        });
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
                                         ),
                                 )
                                 .child(
                                     h_flex()
+                                        .flex_wrap()
                                         .gap_2()
                                         .child(
                                             Button::new("cp-restart-sidecar")
@@ -1083,6 +1166,27 @@ impl Render for BilleWorkspace {
                             });
                             return;
                         }
+                        "5" => {
+                            let p = this.evals_panel.clone();
+                            this.dock_area.update(cx, |area, cx| {
+                                area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                            });
+                            return;
+                        }
+                        "6" => {
+                            let p = this.factory_panel.clone();
+                            this.dock_area.update(cx, |area, cx| {
+                                area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                            });
+                            return;
+                        }
+                        "7" => {
+                            let p = this.config_panel.clone();
+                            this.dock_area.update(cx, |area, cx| {
+                                area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                            });
+                            return;
+                        }
                         _ => {}
                     }
                 }
@@ -1090,6 +1194,13 @@ impl Render for BilleWorkspace {
                     match ev.keystroke.key.as_str() {
                         "k" => {
                             this.open_command_palette(window, cx);
+                        }
+                        "m" => {
+                            this.harness_store.update(cx, |s, cx| {
+                                for ev in mock_harness_sequence() {
+                                    s.apply_event(ev, cx);
+                                }
+                            });
                         }
                         "s" => {
                             if let Some(path) = this.active_editor_path.clone() {

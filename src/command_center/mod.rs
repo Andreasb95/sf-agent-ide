@@ -1,4 +1,7 @@
+pub mod config_panel;
+pub mod evals_panel;
 pub mod event_stream_panel;
+pub mod factory_panel;
 pub mod human_gate_panel;
 pub mod mission_control_hud;
 pub mod protocol;
@@ -8,14 +11,17 @@ pub mod sidecar;
 pub mod store;
 pub mod swarm_command_panel;
 
+pub use config_panel::ConfigSandboxPanel;
+pub use evals_panel::EvalsPanel;
 #[allow(unused_imports)]
 pub use event_stream_panel::EventStreamPanel;
+pub use factory_panel::FactoryPanel;
 pub use human_gate_panel::HumanGateStudioPanel;
 pub use mission_control_hud::render_mission_control_hud;
 #[allow(unused_imports)]
 pub use protocol::{
-    AgentStatus, EventLevel, HarnessCommand, HarnessEvent, PipelineStage, QuarantineAction,
-    QuarantineResolution,
+    AgentStatus, EventLevel, HarnessCommand, HarnessConfigProfile, HarnessEvent, PipelineStage,
+    QuarantineAction, QuarantineResolution,
 };
 pub use quarantine_panel::QuarantineInspectorPanel;
 pub use self_healing_panel::SelfHealingQueuePanel;

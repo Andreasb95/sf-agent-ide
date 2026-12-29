@@ -1,9 +1,11 @@
+use billes_harness_adapter::{FactoryJob, FactoryJobStatus, FactoryWorkerStatus};
 use async_channel::Sender;
 use gpui_kit::{Context, EventEmitter};
 
+use crate::harness_bridge::RoutingConfigSummary;
 use super::protocol::{
-    AgentStatus, EventLevel, HarnessCommand, HarnessEvent, PipelineStage, QuarantineAction,
-    QuarantineResolution,
+    AgentStatus, EvalRunStatus, EvalScenarioSummary, EventLevel, HarnessCommand,
+    HarnessConfigProfile, HarnessEvent, PipelineStage, QuarantineAction, QuarantineResolution,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +74,23 @@ pub struct HarnessStoreState {
     pub output_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    pub eval_status: EvalRunStatus,
+    pub eval_provider: Option<String>,
+    pub eval_scenarios: Vec<EvalScenarioSummary>,
+    pub eval_progress_log: Vec<String>,
+    pub eval_pass_rate: Option<f64>,
+    pub eval_passed_cases: usize,
+    pub eval_total_cases: usize,
+    pub eval_report_path: Option<String>,
+    pub eval_error: Option<String>,
+    pub factory_jobs: Vec<FactoryJob>,
+    pub factory_worker: FactoryWorkerStatus,
+    pub config: HarnessConfigProfile,
+    pub available_providers: Vec<String>,
+    pub available_models: Vec<String>,
+    pub quality_config: Option<serde_json::Value>,
+    pub role_policies: Option<serde_json::Value>,
+    pub routing_summary: Option<RoutingConfigSummary>,
     pub event_log: Vec<RecordedEvent>,
     pub replay_cursor: Option<usize>,
 }
@@ -232,6 +251,19 @@ impl HarnessStoreState {
                     });
                 }
             }
+            HarnessEvent::ImprovementsLoaded { items } => {
+                for (id, title, rationale, rule_diff) in items {
+                    if !self.self_healing.iter().any(|s| s.id == *id) {
+                        self.self_healing.push(SelfHealingItem {
+                            id: id.clone(),
+                            title: title.clone(),
+                            rationale: rationale.clone(),
+                            rule_diff: rule_diff.clone(),
+                            resolved: None,
+                        });
+                    }
+                }
+            }
             HarnessEvent::SelfHealingResolved { id, applied } => {
                 if let Some(item) = self.self_healing.iter_mut().find(|s| s.id == *id) {
                     item.resolved = Some(*applied);
@@ -274,6 +306,69 @@ impl HarnessStoreState {
                     self.status_message = error
                         .clone()
                         .unwrap_or_else(|| "Run failed".to_string());
+                }
+            }
+            HarnessEvent::EvalScenariosLoaded { scenarios } => {
+                self.eval_scenarios = scenarios.clone();
+            }
+            HarnessEvent::EvalStarted {
+                scenario_ids,
+                provider,
+            } => {
+                self.eval_status = EvalRunStatus::Running;
+                self.eval_provider = Some(provider.clone());
+                self.eval_progress_log.clear();
+                self.eval_error = None;
+                self.eval_total_cases = scenario_ids.len();
+                self.eval_passed_cases = 0;
+            }
+            HarnessEvent::EvalProgress { message } => {
+                self.eval_progress_log.push(message.clone());
+            }
+            HarnessEvent::EvalFinished {
+                success,
+                pass_rate,
+                total_cases,
+                passed_cases,
+                markdown_path,
+                error,
+            } => {
+                self.eval_status = if *success {
+                    EvalRunStatus::Passed
+                } else {
+                    EvalRunStatus::Failed
+                };
+                self.eval_pass_rate = *pass_rate;
+                self.eval_total_cases = *total_cases;
+                self.eval_passed_cases = *passed_cases;
+                self.eval_report_path = markdown_path.clone();
+                self.eval_error = error.clone();
+            }
+            HarnessEvent::FactoryUpdated { jobs, worker } => {
+                self.factory_jobs = jobs.clone();
+                self.factory_worker = worker.clone();
+            }
+            HarnessEvent::ConfigLoaded {
+                available_providers,
+                available_models,
+                model_override,
+                quality_config,
+                role_policies,
+            } => {
+                if !available_providers.is_empty() {
+                    self.available_providers = available_providers.clone();
+                }
+                if !available_models.is_empty() {
+                    self.available_models = available_models.clone();
+                }
+                if let Some(m) = model_override {
+                    self.config.model_override = Some(m.clone());
+                }
+                if quality_config.is_some() {
+                    self.quality_config = quality_config.clone();
+                }
+                if role_policies.is_some() {
+                    self.role_policies = role_policies.clone();
                 }
             }
         }
@@ -327,6 +422,11 @@ impl HarnessStore {
 
     pub fn set_command_sender(&mut self, cmd_tx: Sender<HarnessCommand>) {
         self.cmd_tx = Some(cmd_tx);
+    }
+
+    pub fn update_config(&mut self, f: impl FnOnce(&mut HarnessConfigProfile), cx: &mut Context<Self>) {
+        f(&mut self.state.config);
+        cx.notify();
     }
 
     /// Applies an incoming `HarnessEvent`, emits it to subscribers, and notifies observers.
@@ -467,11 +567,129 @@ pub fn mock_harness_sequence() -> Vec<HarnessEvent> {
             rationale: "Swarm developer queried inside loop; adding explicit rule to CYCLE_RULES.md prevents recurrence.".to_string(),
             rule_diff: "+ Always collect parent IDs into a Set<Id> before querying related SObjects.".to_string(),
         },
+        HarnessEvent::SelfHealingProposal {
+            id: "imp-2".to_string(),
+            title: "Require LWC Jest wire-mock assertion in Tester prompt".to_string(),
+            rationale: "Eval `eval-lwc-jest` scored 68% due to missing wire error-state assertion.".to_string(),
+            rule_diff: "+ Every LWC Jest test suite must assert both @wire data and error states.".to_string(),
+        },
         HarnessEvent::UsageUpdated {
             input_tokens: 14200,
             output_tokens: 4220,
             total_tokens: 18420,
             cost_usd: 0.0412,
+        },
+        HarnessEvent::EvalScenariosLoaded {
+            scenarios: vec![
+                EvalScenarioSummary {
+                    id: "eval-apex-bulk".to_string(),
+                    title: "Bulkified Trigger Handler".to_string(),
+                    domain: "Apex".to_string(),
+                    feature_request: "Verify zero SOQL/DML inside loops".to_string(),
+                    last_passed: Some(true),
+                    last_score: Some(0.96),
+                },
+                EvalScenarioSummary {
+                    id: "eval-fls-crud".to_string(),
+                    title: "FLS & CRUD Enforcement".to_string(),
+                    domain: "Security".to_string(),
+                    feature_request: "Verify WITH USER_MODE / Security.stripInaccessible".to_string(),
+                    last_passed: Some(true),
+                    last_score: Some(0.92),
+                },
+                EvalScenarioSummary {
+                    id: "eval-lwc-jest".to_string(),
+                    title: "LWC Wire & Jest Coverage".to_string(),
+                    domain: "LWC".to_string(),
+                    feature_request: "Verify reactive @wire adapter and unit tests".to_string(),
+                    last_passed: Some(false),
+                    last_score: Some(0.68),
+                },
+            ],
+        },
+        HarnessEvent::EvalStarted {
+            scenario_ids: vec![
+                "eval-apex-bulk".to_string(),
+                "eval-fls-crud".to_string(),
+                "eval-lwc-jest".to_string(),
+            ],
+            provider: "gemini".to_string(),
+        },
+        HarnessEvent::EvalProgress {
+            message: "Running 3 SDD evaluation scenarios (provider=gemini)...".to_string(),
+        },
+        HarnessEvent::EvalFinished {
+            success: true,
+            pass_rate: Some(0.853),
+            total_cases: 3,
+            passed_cases: 2,
+            markdown_path: Some(".harness/evals/latest-report.md".to_string()),
+            error: None,
+        },
+        HarnessEvent::FactoryUpdated {
+            worker: FactoryWorkerStatus {
+                running: true,
+                worker_pool_id: "pool-main".to_string(),
+                concurrency: 2,
+                default_dev_org: Some("Dev".to_string()),
+                active_job_ids: vec!["job-101".to_string()],
+                processed_count: 4,
+                started_at: Some("2026-12-29T21:55:00Z".to_string()),
+            },
+            jobs: vec![
+                FactoryJob {
+                    id: "job-101".to_string(),
+                    title: "Account Deduplication Trigger".to_string(),
+                    feature_request: "Prevent duplicate Account names on insert/update".to_string(),
+                    spec_path: None,
+                    attached_files: None,
+                    base_branch: Some("main".to_string()),
+                    dev_org: Some("Dev".to_string()),
+                    provider: Some("gemini".to_string()),
+                    model: Some("gemini-2.5-pro".to_string()),
+                    auto_approve_spec: true,
+                    status: FactoryJobStatus::Running,
+                    priority: 1,
+                    created_at: "2026-12-29T21:55:00Z".to_string(),
+                    updated_at: "2026-12-29T21:58:00Z".to_string(),
+                    started_at: Some("2026-12-29T21:55:10Z".to_string()),
+                    finished_at: None,
+                    worker_id: Some("worker-1".to_string()),
+                    lease_expires_at: None,
+                    spec_id: Some("spec-101".to_string()),
+                    pr_url: None,
+                    branch_name: Some("feat/account-dedup".to_string()),
+                    cost_usd: Some(0.18),
+                    error: None,
+                    logs_path: None,
+                },
+                FactoryJob {
+                    id: "job-100".to_string(),
+                    title: "Opportunity Stage Guard".to_string(),
+                    feature_request: "Enforce Closed Won validation rules".to_string(),
+                    spec_path: None,
+                    attached_files: None,
+                    base_branch: Some("main".to_string()),
+                    dev_org: Some("Dev".to_string()),
+                    provider: Some("gemini".to_string()),
+                    model: Some("gemini-2.5-flash".to_string()),
+                    auto_approve_spec: true,
+                    status: FactoryJobStatus::PrOpened,
+                    priority: 2,
+                    created_at: "2026-12-29T21:40:00Z".to_string(),
+                    updated_at: "2026-12-29T21:52:00Z".to_string(),
+                    started_at: Some("2026-12-29T21:40:05Z".to_string()),
+                    finished_at: Some("2026-12-29T21:52:00Z".to_string()),
+                    worker_id: Some("worker-2".to_string()),
+                    lease_expires_at: None,
+                    spec_id: Some("spec-100".to_string()),
+                    pr_url: Some("https://github.com/org/repo/pull/42".to_string()),
+                    branch_name: Some("feat/opp-stage-guard".to_string()),
+                    cost_usd: Some(0.24),
+                    error: None,
+                    logs_path: None,
+                },
+            ],
         },
     ]
 }
@@ -493,9 +711,14 @@ mod tests {
         assert!(state.active_gate.is_none());
         assert_eq!(state.agents.len(), 2);
         assert_eq!(state.unresolved_quarantine_count(), 1);
-        assert_eq!(state.pending_self_healing_count(), 1);
+        assert_eq!(state.pending_self_healing_count(), 2);
         assert_eq!(state.total_tokens, 18420);
-        assert_eq!(state.event_log.len(), 12);
+        assert_eq!(state.eval_scenarios.len(), 3);
+        assert_eq!(state.eval_status, EvalRunStatus::Passed);
+        assert_eq!(state.eval_passed_cases, 2);
+        assert!(state.factory_worker.running);
+        assert_eq!(state.factory_jobs.len(), 2);
+        assert_eq!(state.event_log.len(), 18);
     }
 
     #[test]

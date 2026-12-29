@@ -14,8 +14,8 @@ use super::protocol::HarnessCommand;
 use super::store::HarnessStore;
 use crate::gpui_app::theme::{success_col, teal, warning_col};
 
-/// Right Dock panel displaying post-run Self-Healing rule/constraint proposals
-/// with 1-click Apply Rule / Dismiss actions.
+/// Right Dock panel displaying post-run Improvements & Self-Healing rule/constraint proposals
+/// with KPI counts and 1-click Apply / Dismiss actions.
 pub struct SelfHealingQueuePanel {
     store: Entity<HarnessStore>,
     focus_handle: FocusHandle,
@@ -56,9 +56,9 @@ impl Panel for SelfHealingQueuePanel {
             .state_at_replay()
             .pending_self_healing_count();
         if pending > 0 {
-            SharedString::from(format!("Self-Healing ({pending})"))
+            SharedString::from(format!("Improvements ({pending})"))
         } else {
-            SharedString::from("Self-Healing")
+            SharedString::from("Improvements")
         }
     }
 }
@@ -69,27 +69,86 @@ impl Render for SelfHealingQueuePanel {
         let active_state = self.store.read(cx).state.state_at_replay();
         let proposals = active_state.self_healing;
 
+        let pending_count = proposals.iter().filter(|p| p.resolved.is_none()).count();
+        let applied_count = proposals.iter().filter(|p| p.resolved == Some(true)).count();
+        let dismissed_count = proposals.iter().filter(|p| p.resolved == Some(false)).count();
+
         v_flex()
             .size_full()
             .bg(theme.sidebar)
             .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .justify_between()
-                    .items_center()
+                v_flex()
+                    .p_2p5()
+                    .gap_2()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
-                        Label::new("Self-Healing Queue")
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.foreground),
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                Label::new("IMPROVEMENTS & SELF-HEALING")
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(teal()),
+                            )
+                            .child(
+                                Label::new(format!("{} total", proposals.len()))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                            ),
                     )
                     .child(
-                        Label::new(format!("{} proposals", proposals.len()))
-                            .text_xs()
-                            .text_color(teal()),
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_1p5()
+                                    .rounded_sm()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(Label::new("PENDING").text_xs().text_color(theme.muted_foreground))
+                                    .child(
+                                        Label::new(format!("{pending_count}"))
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(warning_col()),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_1p5()
+                                    .rounded_sm()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(Label::new("APPLIED").text_xs().text_color(theme.muted_foreground))
+                                    .child(
+                                        Label::new(format!("{applied_count}"))
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(success_col()),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_1p5()
+                                    .rounded_sm()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(Label::new("DISMISSED").text_xs().text_color(theme.muted_foreground))
+                                    .child(
+                                        Label::new(format!("{dismissed_count}"))
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(theme.muted_foreground),
+                                    ),
+                            ),
                     ),
             )
             .child(
@@ -100,9 +159,24 @@ impl Render for SelfHealingQueuePanel {
                     .overflow_y_scrollbar()
                     .when(proposals.is_empty(), |el| {
                         el.child(
-                            Label::new("No post-run rule proposals yet.")
-                                .text_xs()
-                                .text_color(theme.muted_foreground),
+                            v_flex()
+                                .p_3()
+                                .gap_1()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .child(
+                                    Label::new("No Improvements Queued")
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.foreground),
+                                )
+                                .child(
+                                    Label::new("Post-run rule proposals and harness improvements will appear here.")
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground),
+                                ),
                         )
                     })
                     .children(proposals.into_iter().map(|item| {
@@ -111,8 +185,8 @@ impl Render for SelfHealingQueuePanel {
                         let id_apply = item.id.clone();
                         let id_dismiss = item.id.clone();
                         let status_badge = match item.resolved {
-                            Some(true) => Some(("Applied", success_col())),
-                            Some(false) => Some(("Dismissed", theme.muted_foreground)),
+                            Some(true) => Some(("APPLIED", success_col())),
+                            Some(false) => Some(("DISMISSED", theme.muted_foreground)),
                             None => None,
                         };
 
@@ -156,12 +230,19 @@ impl Render for SelfHealingQueuePanel {
                                         .border_1()
                                         .border_color(theme.border)
                                         .children(item.rule_diff.lines().map(|line| {
-                                            let col = if line.starts_with('+') {
-                                                success_col()
+                                            let (col, row_bg) = if line.starts_with('+') {
+                                                (success_col(), hsla(145.0 / 360.0, 0.45, 0.12, 1.0))
+                                            } else if line.starts_with('-') {
+                                                (warning_col(), hsla(0.0, 0.5, 0.12, 1.0))
                                             } else {
-                                                theme.foreground
+                                                (theme.foreground, theme.sidebar)
                                             };
-                                            Label::new(line.to_string()).text_xs().text_color(col)
+                                            div()
+                                                .w_full()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .bg(row_bg)
+                                                .child(Label::new(line.to_string()).text_xs().text_color(col))
                                         })),
                                 )
                             })
@@ -188,7 +269,7 @@ impl Render for SelfHealingQueuePanel {
                                             Button::new(SharedString::from(format!("sh-apply-{}", item.id)))
                                                 .xsmall()
                                                 .primary()
-                                                .label("Apply Rule")
+                                                .label("Apply Improvement")
                                                 .on_click(move |_, _, cx| {
                                                     let _ = store_apply.read(cx).send_command(
                                                         HarnessCommand::ResolveSelfHealing {

@@ -286,26 +286,39 @@ impl Render for EventStreamPanel {
                         )
                     })
                     .children(filtered.into_iter().map(|entry| {
-                        let color = match entry.level {
-                            EventLevel::Info => theme.foreground,
-                            EventLevel::Warn => warning_col(),
-                            EventLevel::Error => danger_col(),
-                            EventLevel::Quarantine => danger_col(),
-                            EventLevel::Agent => teal(),
+                        let (color, pill_bg) = match entry.level {
+                            EventLevel::Info => (theme.foreground, theme.background),
+                            EventLevel::Warn => (warning_col(), hsla(38.0 / 360.0, 0.7, 0.14, 1.0)),
+                            EventLevel::Error | EventLevel::Quarantine => {
+                                (danger_col(), hsla(0.0, 0.7, 0.15, 1.0))
+                            }
+                            EventLevel::Agent => (teal(), hsla(175.0 / 360.0, 0.5, 0.13, 1.0)),
                         };
                         h_flex()
+                            .px_2()
+                            .py_0p5()
                             .gap_2()
                             .items_center()
+                            .rounded_sm()
+                            .bg(theme.background)
                             .child(
                                 Label::new(format!("#{:03}", entry.seq + 1))
                                     .text_xs()
                                     .text_color(theme.muted_foreground),
                             )
                             .child(
-                                Label::new(format!("[{}]", entry.level.label().to_uppercase()))
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(color),
+                                div()
+                                    .px_1p5()
+                                    .rounded_sm()
+                                    .bg(pill_bg)
+                                    .border_1()
+                                    .border_color(color)
+                                    .child(
+                                        Label::new(entry.level.label().to_uppercase())
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(color),
+                                    ),
                             )
                             .child(Label::new(entry.summary.clone()).text_xs().text_color(color))
                     })),

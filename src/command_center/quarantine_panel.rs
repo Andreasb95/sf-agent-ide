@@ -269,16 +269,21 @@ impl Render for QuarantineInspectorPanel {
                                                 .text_color(teal()),
                                         )
                                         .children(item.diff.lines().map(|line| {
-                                            let col = if line.starts_with('+') && !line.starts_with("+++") {
-                                                success_col()
+                                            let (col, row_bg) = if line.starts_with('+') && !line.starts_with("+++") {
+                                                (success_col(), hsla(145.0 / 360.0, 0.5, 0.12, 1.0))
                                             } else if line.starts_with('-') && !line.starts_with("---") {
-                                                danger_col()
+                                                (danger_col(), hsla(0.0, 0.6, 0.13, 1.0))
                                             } else if line.starts_with("@@") {
-                                                teal()
+                                                (teal(), hsla(180.0 / 360.0, 0.4, 0.11, 1.0))
                                             } else {
-                                                theme.foreground
+                                                (theme.foreground, theme.sidebar)
                                             };
-                                            Label::new(line.to_string()).text_xs().text_color(col)
+                                            div()
+                                                .w_full()
+                                                .px_2()
+                                                .py_0p5()
+                                                .bg(row_bg)
+                                                .child(Label::new(line.to_string()).text_xs().text_color(col))
                                         })),
                                 )
                                 .child(

@@ -14,8 +14,7 @@ use super::protocol::{AgentStatus, HarnessCommand};
 use super::store::HarnessStore;
 use crate::gpui_app::theme::{danger_col, success_col, teal, warning_col};
 
-/// Left Dock panel showing all Swarm agents, their routed model, status, tokens, duration,
-/// and 1-click Pause / Abort controls on the selected agent.
+/// Left Dock panel showing Swarm KPI tiles, agent telemetry cards, and 1-click Pause/Abort.
 pub struct SwarmCommandPanel {
     store: Entity<HarnessStore>,
     selected_agent_id: Option<String>,
@@ -75,6 +74,11 @@ impl Render for SwarmCommandPanel {
             .iter()
             .filter(|a| a.status == AgentStatus::Running)
             .count();
+        let passed_count = agents
+            .iter()
+            .filter(|a| a.status == AgentStatus::Passed)
+            .count();
+        let agent_tokens: u64 = agents.iter().map(|a| a.tokens).sum();
 
         let selected = self
             .selected_agent_id
@@ -88,41 +92,109 @@ impl Render for SwarmCommandPanel {
         v_flex()
             .size_full()
             .bg(theme.sidebar)
+            // Header + 3 Tactical KPI Tiles
             .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .justify_between()
-                    .items_center()
+                v_flex()
+                    .p_2p5()
+                    .gap_2()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
-                        Label::new("Swarm Command")
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.foreground),
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                Label::new("SWARM TELEMETRY")
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(teal()),
+                            )
+                            .child(
+                                Label::new(format!("{} units", agents.len()))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                            ),
                     )
                     .child(
-                        Label::new(format!("{running_count}/{} active", agents.len()))
-                            .text_xs()
-                            .text_color(if running_count > 0 {
-                                teal()
-                            } else {
-                                theme.muted_foreground
-                            }),
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_1p5()
+                                    .rounded_sm()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(Label::new("ACTIVE").text_xs().text_color(theme.muted_foreground))
+                                    .child(
+                                        Label::new(format!("{running_count}"))
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(if running_count > 0 { teal() } else { theme.foreground }),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_1p5()
+                                    .rounded_sm()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(Label::new("PASSED").text_xs().text_color(theme.muted_foreground))
+                                    .child(
+                                        Label::new(format!("{passed_count}"))
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(success_col()),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_1p5()
+                                    .rounded_sm()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(Label::new("TOKENS").text_xs().text_color(theme.muted_foreground))
+                                    .child(
+                                        Label::new(format!("{agent_tokens}"))
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(theme.foreground),
+                                    ),
+                            ),
                     ),
             )
+            // Agent list
             .child(
                 v_flex()
                     .flex_1()
                     .p_2()
-                    .gap_1p5()
+                    .gap_2()
                     .overflow_y_scrollbar()
                     .when(agents.is_empty(), |el| {
                         el.child(
-                            Label::new("No swarm agents active. Start a run or click 'Mock Run' in Event Stream.")
-                                .text_xs()
-                                .text_color(theme.muted_foreground),
+                            v_flex()
+                                .p_3()
+                                .gap_1p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .child(
+                                    Label::new("Swarm Idle")
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.foreground),
+                                )
+                                .child(
+                                    Label::new("Agents appear here once Architect spec is approved or during a Demo/Mock Run.")
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground),
+                                ),
                         )
                     })
                     .children(agents.iter().map(|agent| {
@@ -130,24 +202,23 @@ impl Render for SwarmCommandPanel {
                         let badge_col = status_color(agent.status, theme.muted_foreground);
                         let agent_id = agent.agent_id.clone();
                         let model_label = if agent.model.is_empty() {
-                            agent.role.clone()
+                            "default-model".to_string()
                         } else {
                             agent.model.clone()
                         };
                         let dur_label = if agent.duration_ms > 0 {
                             format!("{:.1}s", agent.duration_ms as f64 / 1000.0)
                         } else {
-                            "-".to_string()
+                            "0.0s".to_string()
                         };
 
                         div()
                             .id(SharedString::from(format!("swarm-row-{}", agent.agent_id)))
-                            .p_2()
                             .rounded_sm()
                             .border_1()
                             .border_color(if is_selected { teal() } else { theme.border })
                             .bg(if is_selected {
-                                hsla(175.0 / 360.0, 0.4, 0.14, 1.0)
+                                hsla(175.0 / 360.0, 0.35, 0.13, 1.0)
                             } else {
                                 theme.background
                             })
@@ -157,42 +228,58 @@ impl Render for SwarmCommandPanel {
                                 cx.notify();
                             }))
                             .child(
-                                v_flex()
-                                    .gap_1()
+                                h_flex()
+                                    .items_stretch()
+                                    // Left accent bar
+                                    .child(div().w(px(3.0)).bg(badge_col))
                                     .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
+                                        v_flex()
+                                            .flex_1()
+                                            .p_2()
+                                            .gap_1()
                                             .child(
-                                                Label::new(format!("{} ({})", agent.agent_id, agent.role))
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(theme.foreground),
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(
+                                                        Label::new(format!("{} · {}", agent.agent_id, agent.role))
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(theme.foreground),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .border_1()
+                                                            .border_color(badge_col)
+                                                            .child(
+                                                                Label::new(agent.status.label())
+                                                                    .text_xs()
+                                                                    .font_semibold()
+                                                                    .text_color(badge_col),
+                                                            ),
+                                                    ),
                                             )
                                             .child(
-                                                Label::new(agent.status.label())
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(badge_col),
-                                            ),
-                                    )
-                                    .child(
-                                        Label::new(agent.task.clone())
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .child(
-                                                Label::new(model_label)
-                                                    .text_xs()
-                                                    .text_color(teal()),
-                                            )
-                                            .child(
-                                                Label::new(format!("{} tok · {dur_label}", agent.tokens))
+                                                Label::new(agent.task.clone())
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .child(
+                                                        Label::new(model_label)
+                                                            .text_xs()
+                                                            .text_color(teal()),
+                                                    )
+                                                    .child(
+                                                        Label::new(format!("{} tok · {dur_label}", agent.tokens))
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground),
+                                                    ),
                                             ),
                                     ),
                             )
@@ -206,10 +293,10 @@ impl Render for SwarmCommandPanel {
                         .p_2p5()
                         .gap_1p5()
                         .border_t_1()
-                        .border_color(theme.border)
+                        .border_color(teal())
                         .bg(theme.background)
                         .child(
-                            Label::new(format!("Selected: {} — {}", agent.agent_id, agent.role))
+                            Label::new(format!("UNIT CONTROL: {} ({})", agent.agent_id, agent.role))
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(teal()),

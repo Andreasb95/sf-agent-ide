@@ -1,7 +1,52 @@
-use billes_harness_adapter::{BridgeCommand, BridgeEvent, GateKind, GateResponse, PackageStatus};
+use billes_harness_adapter::{
+    BridgeCommand, BridgeEvent, FactoryJob, FactoryJobAction, FactoryWorkerStatus, GateKind,
+    GateResponse, PackageStatus,
+};
 use serde::{Deserialize, Serialize};
 
 /// Deterministic pipeline stages shown in Mission Control HUD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessConfigProfile {
+    #[serde(default)]
+    pub provider_override: Option<String>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default)]
+    pub routing_profile: Option<String>,
+    #[serde(default)]
+    pub dev_org: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default = "default_true")]
+    pub use_worktrees: bool,
+    #[serde(default)]
+    pub auto_approve_spec: bool,
+    #[serde(default)]
+    pub skip_tests: bool,
+    #[serde(default)]
+    pub force_spec_to_pr: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for HarnessConfigProfile {
+    fn default() -> Self {
+        Self {
+            provider_override: None,
+            model_override: None,
+            routing_profile: None,
+            dev_org: None,
+            base_branch: None,
+            use_worktrees: true,
+            auto_approve_spec: false,
+            skip_tests: false,
+            force_spec_to_pr: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PipelineStage {
@@ -64,6 +109,41 @@ impl AgentStatus {
             Self::Aborted => "Aborted",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalRunStatus {
+    #[default]
+    Idle,
+    Running,
+    Passed,
+    Failed,
+}
+
+impl EvalRunStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Running => "Running",
+            Self::Passed => "Passed",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalScenarioSummary {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub feature_request: String,
+    #[serde(default)]
+    pub last_passed: Option<bool>,
+    #[serde(default)]
+    pub last_score: Option<f64>,
 }
 
 /// Filterable log level for Event Stream & Replay.
@@ -175,6 +255,9 @@ pub enum HarnessEvent {
         #[serde(default)]
         rule_diff: String,
     },
+    ImprovementsLoaded {
+        items: Vec<(String, String, String, String)>,
+    },
     SelfHealingResolved {
         id: String,
         applied: bool,
@@ -204,6 +287,46 @@ pub enum HarnessEvent {
         #[serde(default)]
         error: Option<String>,
     },
+    EvalScenariosLoaded {
+        scenarios: Vec<EvalScenarioSummary>,
+    },
+    EvalStarted {
+        scenario_ids: Vec<String>,
+        #[serde(default)]
+        provider: String,
+    },
+    EvalProgress {
+        message: String,
+    },
+    EvalFinished {
+        success: bool,
+        #[serde(default)]
+        pass_rate: Option<f64>,
+        #[serde(default)]
+        total_cases: usize,
+        #[serde(default)]
+        passed_cases: usize,
+        #[serde(default)]
+        markdown_path: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    FactoryUpdated {
+        jobs: Vec<FactoryJob>,
+        worker: FactoryWorkerStatus,
+    },
+    ConfigLoaded {
+        #[serde(default)]
+        available_providers: Vec<String>,
+        #[serde(default)]
+        available_models: Vec<String>,
+        #[serde(default)]
+        model_override: Option<String>,
+        #[serde(default)]
+        quality_config: Option<serde_json::Value>,
+        #[serde(default)]
+        role_policies: Option<serde_json::Value>,
+    },
 }
 
 impl HarnessEvent {
@@ -215,6 +338,9 @@ impl HarnessEvent {
             Self::AgentUpdated { .. } => EventLevel::Agent,
             Self::HumanGateRequired { .. } => EventLevel::Warn,
             Self::RunFinished {
+                success: false, ..
+            }
+            | Self::EvalFinished {
                 success: false, ..
             } => EventLevel::Error,
             Self::LogEvent { level, .. } => *level,
@@ -267,6 +393,9 @@ impl HarnessEvent {
             Self::SelfHealingProposal { id, title, .. } => {
                 format!("Self-Healing proposal [{id}]: {title}")
             }
+            Self::ImprovementsLoaded { items } => {
+                format!("Loaded {} improvement proposals", items.len())
+            }
             Self::SelfHealingResolved { id, applied } => {
                 let verb = if *applied { "applied" } else { "dismissed" };
                 format!("Self-Healing {id} {verb}")
@@ -298,6 +427,44 @@ impl HarnessEvent {
                     format!("Run failed: {}", error.as_deref().unwrap_or("unknown error"))
                 }
             }
+            Self::EvalScenariosLoaded { scenarios } => {
+                format!("Loaded {} eval scenarios", scenarios.len())
+            }
+            Self::EvalStarted {
+                scenario_ids,
+                provider,
+            } => format!("Eval started ({} scenarios via {provider})", scenario_ids.len()),
+            Self::EvalProgress { message } => format!("[eval] {message}"),
+            Self::EvalFinished {
+                success,
+                passed_cases,
+                total_cases,
+                error,
+                ..
+            } => {
+                if *success {
+                    format!("Eval finished: {passed_cases}/{total_cases} passed")
+                } else {
+                    format!(
+                        "Eval failed ({passed_cases}/{total_cases}): {}",
+                        error.as_deref().unwrap_or("see report")
+                    )
+                }
+            }
+            Self::FactoryUpdated { jobs, worker } => format!(
+                "Factory updated: {} jobs (worker {})",
+                jobs.len(),
+                if worker.running { "running" } else { "stopped" }
+            ),
+            Self::ConfigLoaded {
+                available_providers,
+                available_models,
+                ..
+            } => format!(
+                "Config loaded: {} providers, {} models",
+                available_providers.len(),
+                available_models.len()
+            ),
         }
     }
 }
@@ -312,6 +479,8 @@ pub enum HarnessCommand {
         flow_mode: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         workspace_root: Option<String>,
+        #[serde(flatten, default)]
+        config: HarnessConfigProfile,
     },
     ApproveGate {
         gate_id: String,
@@ -340,6 +509,37 @@ pub enum HarnessCommand {
         id: String,
         apply: bool,
     },
+    RunEvals {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scenario_ids: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
+    FactoryRefresh,
+    FactoryStartWorker {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        concurrency: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dev_org: Option<String>,
+    },
+    FactoryStopWorker,
+    FactoryEnqueue {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        feature_request: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dev_org: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        base_branch: Option<String>,
+        #[serde(default)]
+        auto_approve_spec: bool,
+    },
+    FactoryIngestInbox,
+    FactoryJobAction {
+        job_id: String,
+        action: FactoryJobAction,
+    },
+    FetchConfig,
     AbortAll,
     RestartSidecar,
 }
@@ -352,12 +552,22 @@ impl HarnessCommand {
                 feature_request,
                 flow_mode,
                 workspace_root,
+                config,
             } => Some(BridgeCommand::StartRun {
                 request_id: None,
                 params: billes_harness_adapter::StartRunParams {
                     feature_request: Some(feature_request.clone()),
                     flow_mode: flow_mode.clone(),
                     workspace_root: workspace_root.clone(),
+                    provider_override: config.provider_override.clone(),
+                    model_override: config.model_override.clone(),
+                    routing_profile: config.routing_profile.clone(),
+                    dev_org: config.dev_org.clone(),
+                    base_branch: config.base_branch.clone(),
+                    use_worktrees: Some(config.use_worktrees),
+                    auto_approve_spec: Some(config.auto_approve_spec),
+                    skip_tests: Some(config.skip_tests),
+                    force_spec_to_pr: Some(config.force_spec_to_pr),
                     ..Default::default()
                 },
             }),
@@ -380,6 +590,70 @@ impl HarnessCommand {
                 value: GateResponse::review_revise(feedback.clone()),
             }),
             Self::AbortAll => Some(BridgeCommand::CancelRun { request_id: None }),
+            Self::FactoryRefresh => Some(BridgeCommand::ApiRequest {
+                request_id: "factory-refresh".to_string(),
+                method: "GET".to_string(),
+                endpoint: "/api/factory/jobs".to_string(),
+                body: None,
+            }),
+            Self::FactoryStartWorker {
+                concurrency,
+                dev_org,
+            } => Some(BridgeCommand::ApiRequest {
+                request_id: "factory-worker-start".to_string(),
+                method: "POST".to_string(),
+                endpoint: "/api/factory/worker".to_string(),
+                body: Some(serde_json::json!({
+                    "action": "start",
+                    "concurrency": concurrency,
+                    "devOrg": dev_org,
+                })),
+            }),
+            Self::FactoryStopWorker => Some(BridgeCommand::ApiRequest {
+                request_id: "factory-worker-stop".to_string(),
+                method: "POST".to_string(),
+                endpoint: "/api/factory/worker".to_string(),
+                body: Some(serde_json::json!({ "action": "stop" })),
+            }),
+            Self::FactoryEnqueue {
+                title,
+                feature_request,
+                dev_org,
+                base_branch,
+                auto_approve_spec,
+            } => Some(BridgeCommand::ApiRequest {
+                request_id: "factory-enqueue".to_string(),
+                method: "POST".to_string(),
+                endpoint: "/api/factory/jobs".to_string(),
+                body: Some(serde_json::json!({
+                    "title": title,
+                    "featureRequest": feature_request,
+                    "devOrg": dev_org,
+                    "baseBranch": base_branch,
+                    "autoApproveSpec": auto_approve_spec,
+                })),
+            }),
+            Self::FactoryIngestInbox => Some(BridgeCommand::ApiRequest {
+                request_id: "factory-ingest".to_string(),
+                method: "POST".to_string(),
+                endpoint: "/api/factory/jobs/ingest".to_string(),
+                body: Some(serde_json::json!({})),
+            }),
+            Self::FactoryJobAction { job_id, action } => Some(BridgeCommand::ApiRequest {
+                request_id: format!("factory-action-{job_id}"),
+                method: "POST".to_string(),
+                endpoint: "/api/factory/jobs/action".to_string(),
+                body: Some(serde_json::json!({
+                    "jobId": job_id,
+                    "action": action.as_str(),
+                })),
+            }),
+            Self::FetchConfig => Some(BridgeCommand::ApiRequest {
+                request_id: "fetch-config".to_string(),
+                method: "GET".to_string(),
+                endpoint: "/api/config".to_string(),
+                body: None,
+            }),
             _ => None,
         }
     }
@@ -478,14 +752,132 @@ pub fn from_bridge_event(ev: BridgeEvent) -> Option<HarnessEvent> {
             aborted: aborted.unwrap_or(false),
             error,
         }),
-        BridgeEvent::EvalProgress { message } => Some(HarnessEvent::LogEvent {
-            level: EventLevel::Info,
-            source: "eval".to_string(),
-            message,
-            timestamp: String::new(),
+        BridgeEvent::ImprovementsUpdated { proposals } => {
+            let mut items = Vec::new();
+            if let Some(arr) = proposals.as_array() {
+                for (idx, p) in arr.iter().enumerate() {
+                    let id = p
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("imp-{idx}"));
+                    let title = p
+                        .get("title")
+                        .or_else(|| p.get("summary"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Improvement proposal")
+                        .to_string();
+                    let rationale = p
+                        .get("rationale")
+                        .or_else(|| p.get("reason"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let rule_diff = p
+                        .get("ruleDiff")
+                        .or_else(|| p.get("diff"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    items.push((id, title, rationale, rule_diff));
+                }
+            }
+            Some(HarnessEvent::ImprovementsLoaded { items })
+        }
+        BridgeEvent::EvalStarted {
+            scenario_ids,
+            provider,
+        } => Some(HarnessEvent::EvalStarted {
+            scenario_ids,
+            provider,
         }),
+        BridgeEvent::EvalProgress { message } => Some(HarnessEvent::EvalProgress { message }),
+        BridgeEvent::EvalFinished {
+            success,
+            report,
+            markdown_path,
+            error,
+            ..
+        } => {
+            let pass_rate = report
+                .as_ref()
+                .and_then(|r| r.get("passRate").or_else(|| r.get("pass_rate")))
+                .and_then(|v| v.as_f64());
+            let total_cases = report
+                .as_ref()
+                .and_then(|r| r.get("totalCases").or_else(|| r.get("total")))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let passed_cases = report
+                .as_ref()
+                .and_then(|r| r.get("passedCases").or_else(|| r.get("passed")))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            Some(HarnessEvent::EvalFinished {
+                success,
+                pass_rate,
+                total_cases,
+                passed_cases,
+                markdown_path,
+                error,
+            })
+        }
+        BridgeEvent::FactoryUpdated { jobs, worker } => {
+            Some(HarnessEvent::FactoryUpdated { jobs, worker })
+        }
+        BridgeEvent::Context {
+            available_providers,
+            available_models,
+            model_override,
+            quality_config,
+            role_policies,
+            ..
+        } => Some(HarnessEvent::ConfigLoaded {
+            available_providers: extract_string_list(available_providers.as_ref()),
+            available_models: extract_string_list(available_models.as_ref()),
+            model_override,
+            quality_config,
+            role_policies,
+        }),
+        BridgeEvent::ApiResponse { body, .. } => {
+            if let (Some(jobs_val), Some(worker_val)) = (body.get("jobs"), body.get("worker"))
+                && let (Ok(jobs), Ok(worker)) = (
+                    serde_json::from_value::<Vec<FactoryJob>>(jobs_val.clone()),
+                    serde_json::from_value::<FactoryWorkerStatus>(worker_val.clone()),
+                )
+            {
+                return Some(HarnessEvent::FactoryUpdated { jobs, worker });
+            }
+            if body.get("qualityConfig").is_some() || body.get("modelOverride").is_some() {
+                return Some(HarnessEvent::ConfigLoaded {
+                    available_providers: extract_string_list(body.get("availableProviders")),
+                    available_models: extract_string_list(body.get("availableModels")),
+                    model_override: body
+                        .get("modelOverride")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    quality_config: body.get("qualityConfig").cloned(),
+                    role_policies: body.get("rolePolicies").cloned(),
+                });
+            }
+            None
+        }
         _ => None,
     }
+}
+
+fn extract_string_list(val: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .or_else(|| item.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                .or_else(|| item.get("name").and_then(|v| v.as_str()).map(str::to_string))
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -12,10 +12,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::protocol::HarnessEvent;
-use super::store::HarnessStore;
-use crate::gpui_app::theme::{success_col, teal, warning_col};
+use super::store::{HarnessStore, mock_harness_sequence};
+use crate::gpui_app::theme::{danger_col, success_col, teal, warning_col};
 
-/// Center Dock panel for reviewing, editing, approving, or rejecting Architect Human Gates.
+/// Center Dock panel for reviewing, editing, approving, or rejecting Architect Human Gates,
+/// plus a Command Center Readiness Cockpit when no gate is pending.
 pub struct HumanGateStudioPanel {
     store: Entity<HarnessStore>,
     spec_editor: Entity<EditorState>,
@@ -135,31 +136,167 @@ impl Render for HumanGateStudioPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let active_state = self.store.read(cx).state.state_at_replay();
-        let gate = active_state.active_gate;
+        let gate = active_state.active_gate.clone();
+        let agent_count = active_state.agents.len();
+        let q_count = active_state.unresolved_quarantine_count();
+        let sh_count = active_state.pending_self_healing_count();
+        let eval_passed = active_state.eval_passed_cases;
+        let eval_total = active_state.eval_total_cases;
+        let store_for_demo = self.store.clone();
+        let store_for_gate_demo = self.store.clone();
 
         v_flex()
             .size_full()
             .bg(theme.background)
             .when_none(&gate, |el| {
-                el.p_6().gap_2().child(
+                el.child(
                     v_flex()
-                        .p_4()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.sidebar)
-                        .gap_1p5()
+                        .flex_1()
+                        .p_5()
+                        .gap_4()
+                        .overflow_y_scrollbar()
                         .child(
-                            Label::new("No Active Human Gate")
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(theme.foreground),
-                        )
-                        .child(
-                            Label::new("When the Architect agent hits an approval gate, this studio automatically activates with spec preview, inline editor, planned files, and Approve/Reject controls (Ctrl+Shift+Enter).")
-                                .text_xs()
-                                .text_color(theme.muted_foreground),
-                        ),
+                        // Command Center Readiness Hero
+                        v_flex()
+                            .p_4()
+                            .gap_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(teal())
+                            .bg(hsla(185.0 / 360.0, 0.35, 0.10, 1.0))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        Label::new("AI COMMAND CENTER · OPERATIONS COCKPIT")
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(teal()),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("hg-demo-gate")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Preview Active Gate")
+                                                    .on_click(move |_, _, cx| {
+                                                        store_for_gate_demo.update(cx, |s, cx| {
+                                                            for ev in mock_harness_sequence().into_iter().take(4) {
+                                                                s.apply_event(ev, cx);
+                                                            }
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("hg-demo-full")
+                                                    .xsmall()
+                                                    .primary()
+                                                    .label("Simulate Full SDD Run")
+                                                    .on_click(move |_, _, cx| {
+                                                        store_for_demo.update(cx, |s, cx| {
+                                                            for ev in mock_harness_sequence() {
+                                                                s.apply_event(ev, cx);
+                                                            }
+                                                        });
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Label::new("Deterministic control plane over TypeScript agent-harness via NDJSON RPC. Press Ctrl+K to start a live Spec Run, or simulate an SDD run above.")
+                                    .text_xs()
+                                    .text_color(theme.foreground),
+                            ),
+                    )
+                    .child(
+                        // 3 Live Readiness Cards
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_3()
+                                    .gap_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.sidebar)
+                                    .child(Label::new("SWARM UNITS").text_xs().text_color(theme.muted_foreground))
+                                    .child(Label::new(format!("{agent_count} active")).text_sm().font_semibold().text_color(teal()))
+                                    .child(Label::new("Alt+1 to inspect").text_xs().text_color(theme.muted_foreground)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_3()
+                                    .gap_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(if q_count > 0 { danger_col() } else { theme.border })
+                                    .bg(theme.sidebar)
+                                    .child(Label::new("QUARANTINE GUARDS").text_xs().text_color(theme.muted_foreground))
+                                    .child(
+                                        Label::new(format!("{q_count} blocked"))
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(if q_count > 0 { danger_col() } else { success_col() }),
+                                    )
+                                    .child(Label::new("Alt+3 to inspect").text_xs().text_color(theme.muted_foreground)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_3()
+                                    .gap_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.sidebar)
+                                    .child(Label::new("IMPROVEMENTS").text_xs().text_color(theme.muted_foreground))
+                                    .child(Label::new(format!("{sh_count} proposals")).text_sm().font_semibold().text_color(warning_col()))
+                                    .child(Label::new("Alt+4 to review").text_xs().text_color(theme.muted_foreground)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_3()
+                                    .gap_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.sidebar)
+                                    .child(Label::new("EVAL SUITE").text_xs().text_color(theme.muted_foreground))
+                                    .child(Label::new(format!("{eval_passed}/{eval_total} passed")).text_sm().font_semibold().text_color(teal()))
+                                    .child(Label::new("Alt+5 to inspect").text_xs().text_color(theme.muted_foreground)),
+                            ),
+                    )
+                    .child(
+                        // Keyboard Shortcuts Matrix
+                        v_flex()
+                            .p_3()
+                            .gap_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.sidebar)
+                            .child(
+                                Label::new("KEYBOARD TRIAGE SHORTCUTS")
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_4()
+                                    .child(Label::new("Ctrl+K  Command Palette & Start Spec Run").text_xs().text_color(teal()))
+                                    .child(Label::new("Ctrl+Shift+Enter  Approve Active Gate").text_xs().text_color(success_col()))
+                                    .child(Label::new("Ctrl+Shift+Backspace  Global Abort").text_xs().text_color(danger_col()))
+                                    .child(Label::new("Alt+1..5  Jump Panels").text_xs().text_color(theme.muted_foreground)),
+                            ),
+                    ),
                 )
             })
             .when_some(gate, |el, gate| {
@@ -169,7 +306,7 @@ impl Render for HumanGateStudioPanel {
                 el.child(
                     h_flex()
                         .px_4()
-                        .py_2()
+                        .py_2p5()
                         .justify_between()
                         .items_center()
                         .bg(hsla(38.0 / 360.0, 0.85, 0.14, 1.0))
@@ -191,9 +328,18 @@ impl Render for HumanGateStudioPanel {
                                 ),
                         )
                         .child(
-                            Label::new(format!("Gate ID: {}", gate.gate_id))
-                                .text_xs()
-                                .text_color(theme.muted_foreground),
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(warning_col())
+                                .child(
+                                    Label::new(format!("GATE: {}", gate.gate_id))
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(warning_col()),
+                                ),
                         ),
                 )
                 .child(
@@ -203,7 +349,6 @@ impl Render for HumanGateStudioPanel {
                         .gap_3()
                         .p_3()
                         .child(
-                            // Left pane: Markdown Preview + Planned Files
                             v_flex()
                                 .flex_1()
                                 .h_full()
@@ -215,7 +360,7 @@ impl Render for HumanGateStudioPanel {
                                 .bg(theme.sidebar)
                                 .overflow_y_scrollbar()
                                 .child(
-                                    Label::new("Spec Preview")
+                                    Label::new("SPECIFICATION PREVIEW")
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(teal()),
@@ -233,10 +378,10 @@ impl Render for HumanGateStudioPanel {
                                         .pt_2()
                                         .border_t_1()
                                         .border_color(theme.border)
-                                        .gap_1()
+                                        .gap_1p5()
                                         .child(
                                             Label::new(format!(
-                                                "Planned Files ({})",
+                                                "PLANNED FILES ({})",
                                                 planned_files.len()
                                             ))
                                             .text_xs()
@@ -251,20 +396,28 @@ impl Render for HumanGateStudioPanel {
                                             )
                                         })
                                         .children(planned_files.into_iter().map(|path| {
-                                            Label::new(format!("• {path}"))
-                                                .text_xs()
-                                                .text_color(theme.foreground)
+                                            div()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_sm()
+                                                .bg(theme.background)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .child(
+                                                    Label::new(path)
+                                                        .text_xs()
+                                                        .text_color(theme.foreground),
+                                                )
                                         })),
                                 ),
                         )
                         .child(
-                            // Right pane: Inline Spec Editor
                             v_flex()
                                 .flex_1()
                                 .h_full()
                                 .gap_1p5()
                                 .child(
-                                    Label::new("Inline Spec Editor (editable before launch)")
+                                    Label::new("INLINE SPEC EDITOR (editable before Swarm launch)")
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(teal()),
