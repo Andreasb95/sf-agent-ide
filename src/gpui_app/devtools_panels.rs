@@ -15,7 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::git_cockpit::{CommitGraphNode, parse_commit_graph_output};
+use crate::git_cockpit::{CommitGraphNode, load_commit_graph};
 use crate::harness_bridge::{
     BridgeEvent, SoqlResultData, spawn_git_command, spawn_sf_describe_sobject,
     spawn_sf_soql_query_with_api,
@@ -601,20 +601,8 @@ impl GitCockpitPanel {
     }
 
     pub fn refresh(&mut self) {
-        if let Ok(out) = std::process::Command::new("git")
-            .args([
-                "log",
-                "-n",
-                "40",
-                "--date=relative",
-                "--pretty=format:%H%x1f%h%x1f%P%x1f%an%x1f%ad%x1f%D%x1f%s",
-            ])
-            .current_dir(&self.workspace_root)
-            .output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            self.graph = parse_commit_graph_output(&text);
+        if let Ok(nodes) = load_commit_graph(&self.workspace_root, 60) {
+            self.graph = nodes;
         }
     }
 }
@@ -674,7 +662,15 @@ impl Render for GitCockpitPanel {
                             ),
                     ),
             )
-            .child(
+            .child({
+                let graph_rows = build_graph_visual_rows(&self.graph);
+                let max_lanes = graph_rows
+                    .iter()
+                    .map(|r| r.lane_count)
+                    .max()
+                    .unwrap_or(1)
+                    .clamp(1, 6);
+
                 v_flex()
                     .flex_1()
                     .min_h_0()
@@ -682,37 +678,222 @@ impl Render for GitCockpitPanel {
                     .border_1()
                     .border_color(theme.border)
                     .rounded_md()
-                    .children(self.graph.iter().map(|node| {
-                        let pad = px(12.0 + (node.lane.min(5) as f32) * 14.0);
+                    .children(self.graph.iter().zip(graph_rows.into_iter()).map(|(node, vis)| {
+                        let lane_w = 16.0_f32;
+                        let row_h = 28.0_f32;
+                        let graph_w = px((max_lanes as f32) * lane_w + 6.0);
+                        let bg_col = theme.background;
+
                         h_flex()
                             .w_full()
+                            .h(px(row_h))
                             .px_3()
-                            .py_1()
                             .justify_between()
+                            .items_center()
                             .border_b_1()
                             .border_color(theme.border)
                             .child(
                                 h_flex()
-                                    .pl(pad)
                                     .gap_2()
                                     .items_center()
-                                    .child(div().size(px(8.0)).rounded_full().bg(if node.lane == 0 { cobalt() } else { teal() }))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .w(graph_w)
+                                            .h(px(row_h))
+                                            .flex_shrink_0()
+                                            .children((0..max_lanes).map(|l| {
+                                                let has_top = vis.top_lanes.get(l).copied().flatten();
+                                                let has_bot = vis.bot_lanes.get(l).copied().flatten();
+                                                let is_node = l == node.lane;
+                                                let node_col = lane_color(node.color_idx);
+                                                let bridge_col = vis.bridge_to.and_then(|(to_l, c_idx)| {
+                                                    let lo = node.lane.min(to_l);
+                                                    let hi = node.lane.max(to_l);
+                                                    if l >= lo && l <= hi && lo != hi {
+                                                        Some((lo, hi, lane_color(c_idx)))
+                                                    } else {
+                                                        None
+                                                    }
+                                                });
+
+                                                div()
+                                                    .relative()
+                                                    .w(px(lane_w))
+                                                    .h(px(row_h))
+                                                    .when_some(has_top, |cell, c_idx| {
+                                                        cell.child(
+                                                            div()
+                                                                .absolute()
+                                                                .left(px(lane_w / 2.0 - 1.0))
+                                                                .top_0()
+                                                                .w(px(2.0))
+                                                                .h(px(row_h / 2.0))
+                                                                .bg(lane_color(c_idx)),
+                                                        )
+                                                    })
+                                                    .when_some(has_bot, |cell, c_idx| {
+                                                        cell.child(
+                                                            div()
+                                                                .absolute()
+                                                                .left(px(lane_w / 2.0 - 1.0))
+                                                                .top(px(row_h / 2.0))
+                                                                .w(px(2.0))
+                                                                .h(px(row_h / 2.0))
+                                                                .bg(lane_color(c_idx)),
+                                                        )
+                                                    })
+                                                    .when_some(bridge_col, |cell, (lo, hi, bcol)| {
+                                                        let (left_px, width_px) = if l == lo {
+                                                            (lane_w / 2.0, lane_w / 2.0)
+                                                        } else if l == hi {
+                                                            (0.0, lane_w / 2.0)
+                                                        } else {
+                                                            (0.0, lane_w)
+                                                        };
+                                                        cell.child(
+                                                            div()
+                                                                .absolute()
+                                                                .left(px(left_px))
+                                                                .top(px(row_h / 2.0 - 1.0))
+                                                                .w(px(width_px))
+                                                                .h(px(2.0))
+                                                                .bg(bcol),
+                                                        )
+                                                    })
+                                                    .when(is_node, |cell| {
+                                                        cell.child(
+                                                            div()
+                                                                .absolute()
+                                                                .left(px(lane_w / 2.0 - 4.5))
+                                                                .top(px(row_h / 2.0 - 4.5))
+                                                                .size(px(9.0))
+                                                                .rounded_full()
+                                                                .border_1()
+                                                                .border_color(bg_col)
+                                                                .bg(node_col),
+                                                        )
+                                                    })
+                                            })),
+                                    )
                                     .children(node.refs.iter().take(2).map(|r| {
+                                        let is_head = r.contains("HEAD");
                                         div()
-                                            .px_2()
+                                            .px_1p5()
                                             .py_0p5()
                                             .rounded_sm()
-                                            .bg(theme.muted)
-                                            .child(Label::new(r.clone()).text_xs().text_color(teal()))
+                                            .bg(if is_head { cobalt() } else { theme.muted })
+                                            .child(
+                                                Label::new(r.clone())
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(if is_head { gpui_kit::white() } else { teal() }),
+                                            )
                                     }))
-                                    .child(Label::new(node.subject.clone()).text_xs()),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(Label::new(node.subject.clone()).text_xs()),
+                                    ),
                             )
                             .child(
-                                Label::new(format!("{} · {}", node.short_hash, node.relative_date))
+                                div().flex_shrink_0().pl_2().child(
+                                    Label::new(format!(
+                                        "{} · {} · {}",
+                                        node.short_hash, node.author, node.relative_date
+                                    ))
                                     .text_xs()
                                     .text_color(theme.muted_foreground),
+                                ),
                             )
-                    })),
-            )
+                    }))
+            })
     }
+}
+
+struct GraphRowVisual {
+    top_lanes: Vec<Option<usize>>,
+    bot_lanes: Vec<Option<usize>>,
+    bridge_to: Option<(usize, usize)>,
+    lane_count: usize,
+}
+
+fn lane_color(idx: usize) -> Hsla {
+    match idx % 5 {
+        0 => cobalt(),
+        1 => teal(),
+        2 => warning_col(),
+        3 => success_col(),
+        _ => hsla(0.78, 0.68, 0.62, 1.0),
+    }
+}
+
+fn build_graph_visual_rows(nodes: &[CommitGraphNode]) -> Vec<GraphRowVisual> {
+    let mut rows = Vec::with_capacity(nodes.len());
+    // Track (expected_hash, color_idx) per lane
+    let mut active: Vec<Option<(String, usize)>> = Vec::new();
+
+    for node in nodes {
+        let mut top_lanes: Vec<Option<usize>> = active.iter().map(|s| s.as_ref().map(|(_, c)| *c)).collect();
+        while top_lanes.len() <= node.lane {
+            top_lanes.push(None);
+        }
+
+        // Advance active lanes for this commit
+        while active.len() <= node.lane {
+            active.push(None);
+        }
+        if let Some(first_p) = node.parents.first() {
+            active[node.lane] = Some((first_p.clone(), node.color_idx));
+        } else {
+            active[node.lane] = None;
+        }
+
+        let mut bridge_to = None;
+        if let Some(second_p) = node.parents.get(1) {
+            if let Some(existing_l) = active
+                .iter()
+                .position(|s| s.as_ref().is_some_and(|(h, _)| h == second_p))
+            {
+                let c = active[existing_l].as_ref().map(|(_, c)| *c).unwrap_or(node.color_idx + 1);
+                bridge_to = Some((existing_l, c));
+            } else if let Some(empty_l) = active.iter().position(Option::is_none) {
+                let c = node.color_idx.wrapping_add(1);
+                active[empty_l] = Some((second_p.clone(), c));
+                bridge_to = Some((empty_l, c));
+            } else {
+                let c = node.color_idx.wrapping_add(1);
+                let new_l = active.len();
+                active.push(Some((second_p.clone(), c)));
+                bridge_to = Some((new_l, c));
+            }
+        }
+
+        // Collapse duplicate lanes pointing to the same parent hash
+        for l in 0..active.len() {
+            if let Some((h, _)) = active[l].clone() {
+                for other in (l + 1)..active.len() {
+                    if active[other].as_ref().is_some_and(|(oh, _)| oh == &h) {
+                        if other == node.lane {
+                            // Keep node.lane, clear duplicate
+                        }
+                        active[other] = None;
+                    }
+                }
+            }
+        }
+
+        let bot_lanes: Vec<Option<usize>> = active.iter().map(|s| s.as_ref().map(|(_, c)| *c)).collect();
+        let lane_count = top_lanes.len().max(bot_lanes.len()).max(node.lane + 1);
+        rows.push(GraphRowVisual {
+            top_lanes,
+            bot_lanes,
+            bridge_to,
+            lane_count,
+        });
+    }
+    rows
 }
