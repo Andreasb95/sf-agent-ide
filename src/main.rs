@@ -35,6 +35,7 @@ mod sf_schema_cache;
 mod sf_semantic_diff;
 mod terminal;
 mod test_suite;
+mod tool_installer;
 mod updater;
 mod workspace;
 
@@ -71,6 +72,7 @@ fn install_panic_hook() {
 
 fn main() {
     install_panic_hook();
+    tool_installer::inject_private_tools_into_path();
     let args: Vec<String> = std::env::args().collect();
     let demo_factory = args.iter().any(|a| a == "--demo-factory");
     let open_addons = args.iter().any(|a| a == "--open-addons");

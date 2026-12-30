@@ -22,7 +22,7 @@ portable-pty = "0.9"
 imara-diff = "0.1"
 ureq = { version = "2", features = ["json"] }
 aes-gcm = "0.10"
-billes-harness-adapter = { path = "../SF agent harness/crates/billes-harness-adapter" }
+billes-harness-adapter = { git = "https://github.com/Andreasb95/billes-agent-harness.git", branch = "main" }
 async-process = "2.6"
 async-channel = "2.5"
 futures-lite = "2.7"

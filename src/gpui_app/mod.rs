@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use gpui_kit::component::{
-    ActiveTheme, IconName, Sizable, StyledExt, TitleBar, WindowExt as _,
+    ActiveTheme, Disableable, IconName, Sizable, StyledExt, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     dock::{
@@ -386,6 +386,10 @@ pub struct BilleWorkspace {
     open_editors: HashMap<PathBuf, WeakEntity<EditorPanel>>,
     active_editor_path: Option<PathBuf>,
     logo: std::sync::Arc<gpui_kit::Image>,
+    tool_statuses: Vec<crate::tool_installer::ToolStatus>,
+    tool_installing: Option<crate::tool_installer::ToolKind>,
+    setup_status_message: Option<String>,
+    setup_error_message: Option<String>,
     _bridge_pump: Task<()>,
 }
 
@@ -877,6 +881,15 @@ impl BilleWorkspace {
 
         let bridge_pump = Self::spawn_bridge_pump(rx, window, cx);
 
+        {
+            let tx_tools = tx.clone();
+            let ws_tools = workspace_root.clone();
+            std::thread::spawn(move || {
+                let statuses = crate::tool_installer::check_essential_tools(&ws_tools);
+                let _ = tx_tools.send(BridgeEvent::ToolsChecked(statuses));
+            });
+        }
+
         #[cfg(windows)]
         cx.defer_in(window, |_, _, _| {
             set_windows_taskbar_icon();
@@ -929,6 +942,10 @@ impl BilleWorkspace {
                 gpui_kit::ImageFormat::Png,
                 include_bytes!("../../assets/billes-ide-256.png").to_vec(),
             )),
+            tool_statuses: Vec::new(),
+            tool_installing: None,
+            setup_status_message: None,
+            setup_error_message: None,
             _bridge_pump: bridge_pump,
         }
     }
@@ -1167,6 +1184,39 @@ impl BilleWorkspace {
                     ts.status_note = "Org test sync updated".to_string();
                     cx.notify();
                 });
+            }
+            BridgeEvent::ToolsChecked(statuses) => {
+                let missing_required =
+                    crate::tool_installer::has_missing_required_tools(&statuses);
+                self.tool_statuses = statuses;
+                if !self.persisted.setup_wizard_completed && missing_required {
+                    self.persisted.setup_wizard_completed = true;
+                    save_ide_state(&self.persisted);
+                    self.open_setup_wizard_dialog(window, cx);
+                }
+            }
+            BridgeEvent::ToolInstallFinished {
+                tool,
+                result,
+                statuses,
+            } => {
+                self.tool_installing = None;
+                self.tool_statuses = statuses;
+                match result {
+                    Ok(msg) => {
+                        self.setup_error_message = None;
+                        self.setup_status_message = Some(msg.clone());
+                        self.status_note = msg;
+                        if tool == crate::tool_installer::ToolKind::SalesforceCli {
+                            spawn_sf_org_list_silent(self.tx.clone());
+                        }
+                    }
+                    Err(err) => {
+                        self.setup_status_message = None;
+                        self.setup_error_message = Some(err.clone());
+                        self.status_note = err;
+                    }
+                }
             }
             _ => {}
         }
@@ -2454,6 +2504,186 @@ impl BilleWorkspace {
         });
     }
 
+    fn spawn_refresh_tools(&mut self, cx: &mut Context<Self>) {
+        let tx = self.tx.clone();
+        let ws = self.workspace_root.clone();
+        self.setup_status_message = Some("Checking installed tools...".to_string());
+        self.setup_error_message = None;
+        cx.notify();
+        std::thread::spawn(move || {
+            crate::tool_installer::refresh_process_path_from_system();
+            let statuses = crate::tool_installer::check_essential_tools(&ws);
+            let _ = tx.send(BridgeEvent::ToolsChecked(statuses));
+        });
+    }
+
+    fn spawn_install_tool(&mut self, kind: crate::tool_installer::ToolKind, cx: &mut Context<Self>) {
+        if self.tool_installing.is_some() {
+            return;
+        }
+        self.tool_installing = Some(kind);
+        self.setup_error_message = None;
+        self.setup_status_message = Some(format!("Installing {} in background...", kind.label()));
+        cx.notify();
+        let tx = self.tx.clone();
+        let ws = self.workspace_root.clone();
+        std::thread::spawn(move || {
+            let result = crate::tool_installer::install_tool_non_interactive(kind);
+            let statuses = crate::tool_installer::check_essential_tools(&ws);
+            let _ = tx.send(BridgeEvent::ToolInstallFinished {
+                tool: kind,
+                result,
+                statuses,
+            });
+        });
+    }
+
+    fn open_setup_wizard_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tool_statuses.is_empty() {
+            self.spawn_refresh_tools(cx);
+        }
+        let weak = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let Some(ws) = weak.upgrade() else {
+                return dialog;
+            };
+            let state = ws.read(cx);
+            let statuses = state.tool_statuses.clone();
+            let installing = state.tool_installing;
+            let status_msg = state.setup_status_message.clone();
+            let err_msg = state.setup_error_message.clone();
+            let missing_req = crate::tool_installer::has_missing_required_tools(&statuses);
+            let ws_recheck = ws.clone();
+            let ws_login = ws.clone();
+            let theme_green = cx.theme().green;
+            let theme_yellow = cx.theme().yellow;
+            let theme_red = cx.theme().red;
+            let theme_muted = cx.theme().muted_foreground;
+            let theme_border = cx.theme().border;
+
+            dialog
+                .title("Bille's IDE — Setup & Tools (No Terminal Needed)")
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .py_2()
+                        .child(
+                            Label::new(if missing_req {
+                                "Install missing tools with 1 click. Everything runs silently in the background."
+                            } else {
+                                "All required tools are installed and ready."
+                            })
+                            .text_sm()
+                            .text_color(theme_muted),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .children(statuses.into_iter().map(move |item| {
+                                    let kind = item.kind;
+                                    let is_installing_this = installing == Some(kind);
+                                    let any_installing = installing.is_some();
+                                    let ws_inst = ws.clone();
+                                    let badge_color = if item.installed {
+                                        theme_green
+                                    } else if kind.required() {
+                                        theme_yellow
+                                    } else {
+                                        theme_muted
+                                    };
+                                    let badge_text = if item.installed {
+                                        "READY"
+                                    } else if kind.required() {
+                                        "MISSING"
+                                    } else {
+                                        "OPTIONAL"
+                                    };
+
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .p_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme_border)
+                                        .child(
+                                            v_flex()
+                                                .gap_0p5()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .child(Label::new(badge_text).text_xs().font_semibold().text_color(badge_color))
+                                                        .child(Label::new(kind.label()).font_semibold()),
+                                                )
+                                                .child(Label::new(kind.description()).text_xs().text_color(theme_muted))
+                                                .child(Label::new(item.detail).text_xs().text_color(theme_muted)),
+                                        )
+                                        .when(!item.installed, |row| {
+                                            row.child(
+                                                Button::new(SharedString::from(format!("install-tool-{}", kind.id())))
+                                                    .small()
+                                                    .primary()
+                                                    .disabled(any_installing)
+                                                    .label(if is_installing_this { "Installing..." } else { "Install" })
+                                                    .on_click(move |_, _, cx| {
+                                                        ws_inst.update(cx, |this, cx| {
+                                                            this.spawn_install_tool(kind, cx);
+                                                        });
+                                                    }),
+                                            )
+                                        })
+                                })),
+                        )
+                        .when_some(status_msg, |col, msg| {
+                            col.child(Label::new(msg).text_xs().text_color(theme_green))
+                        })
+                        .when_some(err_msg, |col, err| {
+                            col.child(Label::new(err).text_xs().text_color(theme_red))
+                        })
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .pt_1()
+                                .justify_between()
+                                .child(
+                                    Button::new("setup-recheck-tools")
+                                        .small()
+                                        .disabled(installing.is_some())
+                                        .label("Re-check Tools")
+                                        .on_click(move |_, _, cx| {
+                                            ws_recheck.update(cx, |this, cx| {
+                                                this.spawn_refresh_tools(cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("setup-connect-sf-org")
+                                        .small()
+                                        .primary()
+                                        .label("Connect Salesforce Org (Browser)")
+                                        .on_click(move |_, _, cx| {
+                                            ws_login.update(cx, |this, cx| {
+                                                this.busy_task = Some("sf org login web".to_string());
+                                                this.status_note = "Opening browser for Salesforce login...".to_string();
+                                                crate::harness_bridge::spawn_sf_org_login(
+                                                    this.tx.clone(),
+                                                    this.workspace_root.clone(),
+                                                    String::new(),
+                                                    String::new(),
+                                                );
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .width(px(620.0))
+                .close_button(true)
+        });
+    }
+
     fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -2474,6 +2704,8 @@ impl BilleWorkspace {
             let ws_c4 = ws.clone();
             let ws_c5 = ws.clone();
             let ws_c6 = ws.clone();
+            let ws_c7 = ws.clone();
+            let ws_c8 = ws.clone();
 
             dialog
                 .title("Bille's IDE Settings — Salesforce & CLI")
@@ -2488,16 +2720,49 @@ impl BilleWorkspace {
                                 .justify_between()
                                 .child(Label::new(format!("Active Target Org: {}", if sel_org.is_empty() { "None" } else { &sel_org })).font_semibold())
                                 .child(
-                                    Button::new("dlg-refresh-orgs")
-                                        .small()
-                                        .label("Refresh SF Orgs")
-                                        .on_click(move |_, _, cx| {
-                                            ws_c1.update(cx, |this, cx| {
-                                                this.busy_task = Some("sf org list".to_string());
-                                                spawn_sf_org_list(this.tx.clone());
-                                                cx.notify();
-                                            });
-                                        }),
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("dlg-connect-org")
+                                                .small()
+                                                .primary()
+                                                .label("Connect Org (Browser)")
+                                                .on_click(move |_, _, cx| {
+                                                    ws_c7.update(cx, |this, cx| {
+                                                        this.busy_task = Some("sf org login web".to_string());
+                                                        this.status_note = "Opening browser for Salesforce login...".to_string();
+                                                        crate::harness_bridge::spawn_sf_org_login(
+                                                            this.tx.clone(),
+                                                            this.workspace_root.clone(),
+                                                            String::new(),
+                                                            String::new(),
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("dlg-setup-tools")
+                                                .small()
+                                                .label("Setup & Tools")
+                                                .on_click(move |_, window, cx| {
+                                                    ws_c8.update(cx, |this, cx| {
+                                                        this.open_setup_wizard_dialog(window, cx);
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("dlg-refresh-orgs")
+                                                .small()
+                                                .label("Refresh SF Orgs")
+                                                .on_click(move |_, _, cx| {
+                                                    ws_c1.update(cx, |this, cx| {
+                                                        this.busy_task = Some("sf org list".to_string());
+                                                        spawn_sf_org_list(this.tx.clone());
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
                                 ),
                         )
                         .child(

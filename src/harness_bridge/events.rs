@@ -294,6 +294,12 @@ pub enum BridgeEvent {
         total: Option<u64>,
     },
     UpdateDownloadFinished(Result<crate::updater::StagedUpdate, String>),
+    ToolsChecked(Vec<crate::tool_installer::ToolStatus>),
+    ToolInstallFinished {
+        tool: crate::tool_installer::ToolKind,
+        result: Result<String, String>,
+        statuses: Vec<crate::tool_installer::ToolStatus>,
+    },
     CommandFinished,
 }
 

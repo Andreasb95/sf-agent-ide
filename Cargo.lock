@@ -733,6 +733,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 [[package]]
 name = "billes-harness-adapter"
 version = "0.1.10"
+source = "git+https://github.com/Andreasb95/billes-agent-harness.git?branch=main#b57893ef204c95074fac17ce2bff0d5ce7539211"
 dependencies = [
  "serde",
  "serde_json",

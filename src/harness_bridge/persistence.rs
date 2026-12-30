@@ -74,6 +74,8 @@ pub struct IdePersistedState {
     pub jira_project_key: Option<String>,
     #[serde(default)]
     pub jira_jql_filter: Option<String>,
+    #[serde(default)]
+    pub setup_wizard_completed: bool,
 }
 
 
