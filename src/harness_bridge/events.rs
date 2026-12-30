@@ -115,6 +115,12 @@ pub enum BridgeEvent {
         results: Vec<TestCaseNode>,
         coverage: Vec<CoverageEntry>,
     },
+    TestRunProgress {
+        phase: String,
+        target: String,
+        active: bool,
+    },
+    OrgTestSyncChecked(std::collections::HashMap<String, crate::test_suite::OrgSyncStatus>),
     DeployValidated(String),
     DeployWorkflowFinished(DeploymentRecord),
     DebugLogsLoaded(Vec<SfDebugLogEntry>),

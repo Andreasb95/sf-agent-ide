@@ -73,7 +73,7 @@ fn spawn_pick_folder_inner(
 ) {
     thread::spawn(move || {
         let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '{}'; $d.SelectedPath = '{}'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.SelectedPath }}",
+            "Add-Type -AssemblyName System.Windows.Forms; $top = New-Object System.Windows.Forms.Form; $top.TopMost = $true; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '{}'; $d.UseDescriptionForTitle = $true; $d.SelectedPath = '{}'; if ($d.ShowDialog($top) -eq 'OK') {{ Write-Output $d.SelectedPath }}",
             description.replace('\'', "''"),
             initial_dir.to_string_lossy().replace('\'', "''")
         );

@@ -12,7 +12,10 @@ use gpui_kit::component::{
     ActiveTheme, IconName, Sizable, StyledExt, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    dock::{DockArea, DockLayout, DockPlacement, DockSkin, panel_handle},
+    dock::{
+        DockArea, DockAreaRenderer, DockContext, DockLayout, DockPlacement, DockSkin,
+        DropIndicator, NodeId, PanelState, TabGroupContext, TabGroupRenderer, panel_handle,
+    },
     h_flex,
     input::{Input, InputState},
     label::Label,
@@ -48,8 +51,250 @@ use crate::addons::{
 use devtools_panels::{GitCockpitPanel, SfDevToolsPanel, SourceControlPanel};
 use theme::{apply_billes_dark_theme, danger_col, success_col, warning_col};
 use workspace_panels::{
-    AgentChatPanel, EditorPanel, ExplorerPanel, ProblemsPanel, TerminalPanel, TestSuitePanel,
+    AgentChatPanel, EditorDeployOrg, EditorPanel, EditorRetrieveOrg, EditorRunTestClass,
+    EditorRunTestDebug, EditorRunTestMethod, EditorToggleBreakpoint, EditorValidateOrg,
+    ExplorerPanel, ProblemsPanel, TerminalPanel, TestSuitePanel,
 };
+
+struct BilleDockSkin {
+    inner: Rc<DockSkin>,
+}
+
+impl DockAreaRenderer for BilleDockSkin {
+    fn frame(&self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+        self.inner.frame(window, cx)
+    }
+
+    fn split_frame(
+        &self,
+        node: NodeId,
+        axis: Axis,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
+        self.inner.split_frame(node, axis, window, cx)
+    }
+
+    fn center_frame(&self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+        self.inner.center_frame(window, cx)
+    }
+
+    fn render_split_handle(
+        &self,
+        handle: &gpui_kit::base::ResizeHandleContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.inner.render_split_handle(handle, window, cx)
+    }
+
+    fn closed_dock_extent(&self, placement: DockPlacement) -> Pixels {
+        self.inner.closed_dock_extent(placement)
+    }
+
+    fn render_dock(
+        &self,
+        dock: &DockContext,
+        content: AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.inner.render_dock(dock, content, window, cx)
+    }
+
+    fn build_placeholder(
+        &self,
+        state: &PanelState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<std::sync::Arc<dyn gpui_kit::component::dock::BasePanelView>> {
+        self.inner.build_placeholder(state, window, cx)
+    }
+
+    fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
+        Rc::new(BilleTabGroupSkin {
+            inner: self.inner.tab_group_renderer(),
+        })
+    }
+}
+
+struct BilleTabGroupSkin {
+    inner: Rc<dyn TabGroupRenderer>,
+}
+
+impl TabGroupRenderer for BilleTabGroupSkin {
+    fn frame(&self, group: &TabGroupContext, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+        self.inner.frame(group, window, cx)
+    }
+
+    fn content_frame(
+        &self,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
+        self.inner.content_frame(group, window, cx)
+    }
+
+    fn render_tab_bar(
+        &self,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        // Hide the redundant tab bar in the left sidebar — navigation happens via the Activity Bar.
+        let is_left_sidebar = !group.panels().is_empty()
+            && group.panels().iter().all(|p| {
+                matches!(
+                    p.panel_name(cx),
+                    "SwarmCommandPanel" | "ExplorerPanel" | "SourceControlPanel"
+                )
+            });
+        if is_left_sidebar {
+            return gpui::Empty.into_any_element();
+        }
+        self.inner.render_tab_bar(group, window, cx)
+    }
+
+    fn render_active_panel(
+        &self,
+        panel: AnyView,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.inner.render_active_panel(panel, group, window, cx)
+    }
+
+    fn render_drop_indicator(
+        &self,
+        indicator: DropIndicator,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.inner.render_drop_indicator(indicator, window, cx)
+    }
+
+    fn render_empty(
+        &self,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.inner.render_empty(group, window, cx)
+    }
+}
+
+#[cfg(windows)]
+fn set_windows_taskbar_icon() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    const IMAGE_ICON: u32 = 1;
+    const LR_LOADFROMFILE: u32 = 0x0010;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LoadImageW(
+            hinst: isize,
+            name: *const u16,
+            ty: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> isize;
+        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    static ICO_BYTES: &[u8] = include_bytes!("../../assets/billes-ide.ico");
+    let ico_path = std::env::temp_dir().join("billes-ide-taskbar.ico");
+    if std::fs::write(&ico_path, ICO_BYTES).is_err() {
+        return;
+    }
+    let wide: Vec<u16> = OsStr::new(&ico_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    struct Icons {
+        pid: u32,
+        big: isize,
+        small: isize,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
+        let icons = unsafe { &*(lparam as *const Icons) };
+        let mut win_pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == icons.pid {
+                if icons.big != 0 {
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG, icons.big);
+                }
+                if icons.small != 0 {
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icons.small);
+                }
+            }
+        }
+        1
+    }
+
+    unsafe {
+        let big = LoadImageW(0, wide.as_ptr(), IMAGE_ICON, 48, 48, LR_LOADFROMFILE);
+        let small = LoadImageW(0, wide.as_ptr(), IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+        if big != 0 || small != 0 {
+            let icons = Icons {
+                pid: GetCurrentProcessId(),
+                big,
+                small,
+            };
+            EnumWindows(enum_cb, (&icons as *const Icons) as isize);
+        }
+    }
+}
+
+fn focus_or_open_panel(
+    area: &mut DockArea,
+    panel: std::sync::Arc<dyn gpui_kit::component::dock::BasePanelView>,
+    default_placement: DockPlacement,
+    window: &mut Window,
+    cx: &mut Context<DockArea>,
+) {
+    let id = panel.panel_id(cx);
+    let current_placement = [
+        DockPlacement::Left,
+        DockPlacement::Bottom,
+        DockPlacement::Right,
+        DockPlacement::Center,
+    ]
+    .into_iter()
+    .find(|&p| area.layout(p).is_some_and(|tree| tree.find_panel_node(id).is_some()));
+
+    if let Some(current) = current_placement {
+        if current != DockPlacement::Center && !area.is_dock_open(current) {
+            area.toggle_dock(current, window, cx);
+        }
+        area.select_panel(id, window, cx);
+    } else {
+        if default_placement != DockPlacement::Center && !area.is_dock_open(default_placement) {
+            area.toggle_dock(default_placement, window, cx);
+        }
+        area.add_panel_view(panel, default_placement, None, window, cx);
+    }
+}
 
 pub fn run(workspace_root: PathBuf) {
     run_with_startup_options(workspace_root, false, false, false);
@@ -79,14 +324,16 @@ pub fn run_with_startup_options(
             ))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Bille's IDE".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(9.0), px(9.0))),
+                ..TitleBar::title_bar_options()
             }),
-            ..Default::default()
+            ..TitleBar::window_options()
         };
 
         gpui_kit::open_window(window_options, cx, move |window, cx| {
-            cx.new(|cx| BilleWorkspace::new(workspace_root, demo_factory, open_addons, open_jira, window, cx))
+            let view = cx.new(|cx| {
+                BilleWorkspace::new(workspace_root, demo_factory, open_addons, open_jira, window, cx)
+            });
+            cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
         })
         .detach_and_log_err(cx);
     });
@@ -103,6 +350,12 @@ pub struct BilleWorkspace {
     git: GitSummary,
     busy_task: Option<String>,
     status_note: String,
+    sf_op_visible: bool,
+    sf_op_running: bool,
+    sf_op_progress_tick: usize,
+    sf_op_title: String,
+    sf_op_logs: Vec<String>,
+    sf_op_error: Option<String>,
     tx: Sender<BridgeEvent>,
     dock_area: Entity<DockArea>,
     _skin: Rc<DockSkin>,
@@ -146,7 +399,13 @@ impl BilleWorkspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut persisted = load_ide_state();
-        persisted.last_workspace = Some(workspace_root.to_string_lossy().to_string());
+        let ws_str = workspace_root.to_string_lossy().to_string();
+        persisted.last_workspace = Some(ws_str.clone());
+        persisted.recent_workspaces.retain(|w| w != &ws_str);
+        persisted.recent_workspaces.insert(0, ws_str);
+        if persisted.recent_workspaces.len() > 12 {
+            persisted.recent_workspaces.truncate(12);
+        }
         save_ide_state(&persisted);
 
         let orgs = persisted.cached_orgs.clone();
@@ -179,11 +438,20 @@ impl BilleWorkspace {
         let (tx, rx) = mpsc::channel::<BridgeEvent>();
         let files = scan_workspace_files(&workspace_root, 1200);
 
-        let (dock_area, skin) = DockSkin::dock_area("billes-ide-dock", Some(1), window, cx);
+        let mut skin_holder: Option<Rc<DockSkin>> = None;
+        let dock_area = cx.new(|cx| {
+            let skin = DockSkin::new(cx);
+            skin_holder = Some(skin.clone());
+            DockArea::new("billes-ide-dock", Some(1), window, cx)
+                .with_renderer(Rc::new(BilleDockSkin { inner: skin }))
+        });
+        let skin = skin_holder.expect("DockSkin initialized");
+        skin.set_close_button_visible(true, cx);
 
         let weak_self = cx.weak_entity();
+        let weak_proj = cx.weak_entity();
         let explorer = cx.new(|cx| {
-            ExplorerPanel::new(
+            let mut panel = ExplorerPanel::new(
                 workspace_root.clone(),
                 files.clone(),
                 move |wf, window, cx| {
@@ -193,7 +461,13 @@ impl BilleWorkspace {
                 },
                 window,
                 cx,
-            )
+            );
+            panel.on_open_project = Some(Rc::new(move |window, cx| {
+                let _ = weak_proj.update(cx, |ws, cx| {
+                    ws.open_project_switcher_dialog(window, cx);
+                });
+            }));
+            panel
         });
 
         let source_control = cx.new(|cx| {
@@ -201,14 +475,34 @@ impl BilleWorkspace {
         });
         let terminal = cx.new(|cx| TerminalPanel::new(workspace_root.clone(), window, cx));
         let problems = cx.new(ProblemsPanel::new);
+        let weak_ts_run = cx.weak_entity();
+        let weak_ts_log = cx.weak_entity();
+        let weak_ts_jump = cx.weak_entity();
         let test_suite = cx.new(|cx| {
-            TestSuitePanel::new(
+            let mut ts = TestSuitePanel::new(
                 workspace_root.clone(),
                 selected_org.clone(),
                 tx.clone(),
                 &files,
+                window,
                 cx,
-            )
+            );
+            ts.on_run_target = Some(Rc::new(move |target, with_debug, window, cx| {
+                let _ = weak_ts_run.update(cx, |ws, cx| {
+                    ws.trigger_run_apex_test_target(target, with_debug, window, cx);
+                });
+            }));
+            ts.on_open_debug_log = Some(Rc::new(move |wf, window, cx| {
+                let _ = weak_ts_log.update(cx, |ws, cx| {
+                    ws.open_file(wf, window, cx);
+                });
+            }));
+            ts.on_jump_to_location = Some(Rc::new(move |target, line, window, cx| {
+                let _ = weak_ts_jump.update(cx, |ws, cx| {
+                    ws.open_file_and_jump(target, line, window, cx);
+                });
+            }));
+            ts
         });
         let agent_chat = cx.new(|cx| {
             AgentChatPanel::new(
@@ -506,8 +800,8 @@ impl BilleWorkspace {
                 DockPlacement::Left,
                 DockLayout::tabs()
                     .panel_view(panel_handle(swarm_command.clone()), cx)
-                    .panel_view(panel_handle(explorer.clone()), cx)
-                    .panel_view(panel_handle(source_control.clone()), cx),
+                    .panel_view(panel_handle(source_control.clone()), cx)
+                    .panel_view(panel_handle(explorer.clone()), cx),
                 window,
                 cx,
             );
@@ -583,6 +877,11 @@ impl BilleWorkspace {
 
         let bridge_pump = Self::spawn_bridge_pump(rx, window, cx);
 
+        #[cfg(windows)]
+        cx.defer_in(window, |_, _, _| {
+            set_windows_taskbar_icon();
+        });
+
         Self {
             workspace_root,
             persisted,
@@ -594,6 +893,12 @@ impl BilleWorkspace {
             git: initial_git,
             busy_task: None,
             status_note: "Ready".to_string(),
+            sf_op_visible: false,
+            sf_op_running: false,
+            sf_op_progress_tick: 0,
+            sf_op_title: String::new(),
+            sf_op_logs: Vec::new(),
+            sf_op_error: None,
             tx,
             dock_area,
             _skin: skin,
@@ -643,14 +948,17 @@ impl BilleWorkspace {
                 while let Ok(ev) = rx.try_recv() {
                     events.push(ev);
                 }
-                if events.is_empty() {
-                    continue;
-                }
                 let updated = weak_this.update_in(window, |this, window, cx| {
+                    let has_events = !events.is_empty();
                     for ev in events {
                         this.handle_bridge_event(ev, window, cx);
                     }
-                    cx.notify();
+                    if this.sf_op_running {
+                        this.sf_op_progress_tick = this.sf_op_progress_tick.wrapping_add(1);
+                    }
+                    if has_events || this.sf_op_running {
+                        cx.notify();
+                    }
                 });
                 if updated.is_err() {
                     break;
@@ -708,7 +1016,7 @@ impl BilleWorkspace {
                 for weak_ed in self.open_editors.values() {
                     if let Some(ed) = weak_ed.upgrade() {
                         ed.update(cx, |panel, cx| {
-                            panel.schema_cache = std::sync::Arc::clone(&updated_cache);
+                            panel.set_schema_cache(std::sync::Arc::clone(&updated_cache));
                             cx.notify();
                         });
                     }
@@ -736,8 +1044,48 @@ impl BilleWorkspace {
                     cx.notify();
                 });
             }
+            BridgeEvent::LogLine(line) => {
+                if self.sf_op_running || line.starts_with("[sf]") {
+                    self.sf_op_logs.push(line.clone());
+                    if self.sf_op_logs.len() > 200 {
+                        let excess = self.sf_op_logs.len() - 200;
+                        self.sf_op_logs.drain(0..excess);
+                    }
+                    self.status_note = line;
+                }
+            }
+            BridgeEvent::DeployValidated(msg) => {
+                self.sf_op_logs.push(msg.clone());
+                self.status_note = msg;
+            }
+            BridgeEvent::SfError { title, message } => {
+                self.sf_op_running = false;
+                self.sf_op_error = Some(format!("{title}: {message}"));
+                self.sf_op_logs.push(format!("[error] {title}: {message}"));
+                self.status_note = format!("{title}: {message}");
+            }
             BridgeEvent::CommandFinished => {
                 self.busy_task = None;
+                if self.sf_op_running {
+                    self.sf_op_running = false;
+                    if self.sf_op_error.is_none() {
+                        self.sf_op_logs.push("Operation finished.".to_string());
+                        // Auto-hide a few seconds after clean completion unless user closes earlier.
+                        cx.spawn_in(window, async move |weak_this, window| {
+                            window
+                                .background_executor()
+                                .timer(Duration::from_secs(4))
+                                .await;
+                            let _ = weak_this.update(window, |this, cx| {
+                                if !this.sf_op_running && this.sf_op_error.is_none() {
+                                    this.sf_op_visible = false;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
                 self.agent_chat.update(cx, |chat, cx| {
                     chat.busy = false;
                     chat.sessions.save_for_workspace(&chat.workspace_root);
@@ -746,19 +1094,77 @@ impl BilleWorkspace {
                 self.status_note = "Ready".to_string();
                 self.refresh_git_async(window, cx);
             }
-            BridgeEvent::TestSuiteUpdated { framework, results, .. } => {
+            BridgeEvent::TestSuiteUpdated { results, coverage, .. } => {
                 self.busy_task = None;
-                self.status_note = format!("Tests updated ({})", framework.label());
+                self.sf_op_running = false;
+                let failed_cnt = results
+                    .iter()
+                    .filter(|t| t.status == crate::test_suite::TestStatus::Failed)
+                    .count();
+                let passed_cnt = results
+                    .iter()
+                    .filter(|t| t.status == crate::test_suite::TestStatus::Passed)
+                    .count();
+                if failed_cnt > 0 {
+                    let msg = format!("{failed_cnt} test(s) failed ({passed_cnt} passed)");
+                    self.sf_op_error = Some(msg.clone());
+                    self.sf_op_logs.push(format!("[failed] {msg}"));
+                    for t in results.iter().filter(|t| t.status == crate::test_suite::TestStatus::Failed).take(5) {
+                        self.sf_op_logs.push(format!("  ✕ {}.{}: {}", t.suite_name, t.name, t.message));
+                    }
+                    self.status_note = msg;
+                } else {
+                    self.sf_op_error = None;
+                    let msg = format!("{passed_cnt} test(s) passed");
+                    self.sf_op_logs.push(format!("[ok] {msg}"));
+                    self.status_note = msg;
+                }
                 self.test_suite.update(cx, |ts, cx| {
-                    for suite in &mut ts.suites {
-                        if suite.framework == framework {
-                            for res in &results {
-                                if let Some(t) = suite.tests.iter_mut().find(|t| t.name == res.name) {
-                                    t.status = res.status;
-                                }
-                            }
+                    ts.apply_test_results(&results, &coverage, cx);
+                });
+            }
+            BridgeEvent::TestRunProgress { phase, target, active } => {
+                self.sf_op_running = active;
+                if !active {
+                    self.busy_task = None;
+                }
+                self.test_suite.update(cx, |ts, cx| {
+                    ts.run_phase = phase;
+                    if !active {
+                        ts.running_target = None;
+                    } else if ts.running_target.is_none() {
+                        ts.running_target = Some(target);
+                    }
+                    cx.notify();
+                });
+            }
+            BridgeEvent::ApexLineCoverageLoaded(map) => {
+                self.test_suite.update(cx, |ts, cx| {
+                    ts.line_coverage = map.clone();
+                    cx.notify();
+                });
+                for weak_ed in self.open_editors.values() {
+                    if let Some(ed) = weak_ed.upgrade() {
+                        let stem = ed
+                            .read(cx)
+                            .file
+                            .abs_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(cov) = map.get(&stem).cloned() {
+                            ed.update(cx, |panel, cx| {
+                                panel.apply_line_coverage(Some(cov), cx);
+                            });
                         }
                     }
+                }
+            }
+            BridgeEvent::OrgTestSyncChecked(map) => {
+                self.test_suite.update(cx, |ts, cx| {
+                    ts.org_sync = map;
+                    ts.status_note = "Org test sync updated".to_string();
                     cx.notify();
                 });
             }
@@ -766,9 +1172,15 @@ impl BilleWorkspace {
         }
     }
 
-    fn switch_workspace(&mut self, root: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
+    fn switch_workspace(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace_root = root.clone();
-        self.persisted.last_workspace = Some(root.to_string_lossy().to_string());
+        let ws_str = root.to_string_lossy().to_string();
+        self.persisted.last_workspace = Some(ws_str.clone());
+        self.persisted.recent_workspaces.retain(|w| w != &ws_str);
+        self.persisted.recent_workspaces.insert(0, ws_str);
+        if self.persisted.recent_workspaces.len() > 12 {
+            self.persisted.recent_workspaces.truncate(12);
+        }
         save_ide_state(&self.persisted);
         self.files = scan_workspace_files(&root, 1200);
         let files_clone = self.files.clone();
@@ -776,7 +1188,33 @@ impl BilleWorkspace {
             exp.workspace_root = root.clone();
             exp.set_files(files_clone, cx);
         });
-        let _ = self.tx.send(BridgeEvent::GitRefreshed);
+        self.source_control.update(cx, |sc, cx| {
+            sc.workspace_root = root.clone();
+            cx.notify();
+        });
+        self.sf_devtools.update(cx, |sf, cx| {
+            sf.workspace_root = root.clone();
+            cx.notify();
+        });
+        self.git_cockpit.update(cx, |gc, cx| {
+            gc.workspace_root = root.clone();
+            cx.notify();
+        });
+        self.agent_chat.update(cx, |chat, cx| {
+            chat.workspace_root = root.clone();
+            cx.notify();
+        });
+        self.test_suite.update(cx, |ts, cx| {
+            ts.workspace_root = root.clone();
+            cx.notify();
+        });
+        let name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace");
+        self.status_note = format!("Project: {name}");
+        self.refresh_git_async(window, cx);
+        cx.notify();
     }
 
     fn set_selected_org(&mut self, org: String, cx: &mut Context<Self>) {
@@ -852,6 +1290,36 @@ impl BilleWorkspace {
         .detach();
     }
 
+    fn open_file_and_jump(
+        &mut self,
+        target: String,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lower_t = target.to_ascii_lowercase();
+        let found = self
+            .files
+            .iter()
+            .find(|f| {
+                f.rel_path.to_ascii_lowercase() == lower_t
+                    || f.abs_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&target))
+            })
+            .cloned();
+        if let Some(wf) = found {
+            let abs = wf.abs_path.clone();
+            self.open_file(wf, window, cx);
+            if let Some(ed) = self.open_editors.get(&abs).and_then(|w| w.upgrade()) {
+                ed.update(cx, |panel, cx| {
+                    panel.jump_to_line(line, window, cx);
+                });
+            }
+        }
+    }
+
     fn open_file(&mut self, wf: WorkspaceFile, window: &mut Window, cx: &mut Context<Self>) {
         self.active_editor_path = Some(wf.abs_path.clone());
         self.open_editors.retain(|_, w| w.upgrade().is_some());
@@ -862,9 +1330,54 @@ impl BilleWorkspace {
             return;
         }
         let cache = std::sync::Arc::new(self.sf_devtools.read(cx).schema_cache.clone());
+        let stem = wf
+            .abs_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let cached_cov = self.test_suite.read(cx).line_coverage.get(&stem).cloned();
+        let weak_ed_run = cx.weak_entity();
+        let weak_ed_cov = cx.weak_entity();
+        let weak_ed_watch = cx.weak_entity();
         let ed = cx.new(|cx| EditorPanel::new(&self.workspace_root, wf.clone(), window, cx));
-        ed.update(cx, |panel, _| {
-            panel.schema_cache = cache;
+        ed.update(cx, |panel, cx| {
+            panel.set_schema_cache(cache);
+            if let Some(cov) = cached_cov {
+                panel.apply_line_coverage(Some(cov), cx);
+            }
+            panel.on_run_test = Some(Rc::new(move |target, with_debug, window, cx| {
+                let _ = weak_ed_run.update(cx, |ws, cx| {
+                    ws.trigger_run_apex_test_target(target, with_debug, window, cx);
+                });
+            }));
+            panel.on_run_test_coverage = Some(Rc::new(move |target, window, cx| {
+                let _ = weak_ed_cov.update(cx, |ws, cx| {
+                    ws.test_suite.update(cx, |ts, _| {
+                        ts.code_coverage_enabled = true;
+                    });
+                    ws.trigger_run_apex_test_target(target, false, window, cx);
+                });
+            }));
+            panel.on_save_watch = Some(Rc::new(move |rel_path, window, cx| {
+                let _ = weak_ed_watch.update(cx, |ws, cx| {
+                    if ws.test_suite.read(cx).watch_mode && rel_path.to_ascii_lowercase().ends_with(".cls") {
+                        let cls = std::path::Path::new(&rel_path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !cls.is_empty() {
+                            let target = if cls.to_ascii_lowercase().ends_with("test") {
+                                cls
+                            } else {
+                                format!("{cls}Test")
+                            };
+                            ws.trigger_run_apex_test_target(target, false, window, cx);
+                        }
+                    }
+                });
+            }));
         });
         let diags = ed.read(cx).diagnostics.clone();
         self.problems.update(cx, |p, cx| {
@@ -877,56 +1390,423 @@ impl BilleWorkspace {
         });
     }
 
-    fn active_rel_path(&self) -> Option<String> {
+    fn active_editor_entity(&self, window: &Window, cx: &App) -> Option<Entity<EditorPanel>> {
+        for weak_ed in self.open_editors.values() {
+            if let Some(ed) = weak_ed.upgrade()
+                && ed.read(cx).editor.read(cx).focus_handle(cx).is_focused(window)
+            {
+                return Some(ed);
+            }
+        }
+        for weak_ed in self.open_editors.values() {
+            if let Some(ed) = weak_ed.upgrade()
+                && ed.read(cx).is_active_tab
+            {
+                return Some(ed);
+            }
+        }
+        let abs = self.active_editor_path.as_ref()?;
+        self.open_editors
+            .get(abs)
+            .and_then(|w| w.upgrade())
+    }
+
+    fn active_rel_path(&self, window: &Window, cx: &App) -> Option<String> {
+        if let Some(ed) = self.active_editor_entity(window, cx) {
+            return Some(ed.read(cx).file.rel_path.clone());
+        }
         let abs = self.active_editor_path.as_ref()?;
         self.files.iter().find(|f| &f.abs_path == abs).map(|f| f.rel_path.clone())
     }
 
-    fn trigger_sf_deploy(&mut self, validate_only: bool, cx: &mut Context<Self>) {
-        if !validate_only && self.is_deploy_guarded() {
-            self.status_note = "BLOCKED: Deploy Guard active on Production/protected org".to_string();
+    fn trigger_run_apex_test(
+        &mut self,
+        single_method: bool,
+        with_debug: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ed) = self.active_editor_entity(window, cx) else {
+            self.sf_op_visible = true;
+            self.sf_op_running = false;
+            self.sf_op_title = "Run Apex Test — No Editor".to_string();
+            self.sf_op_logs = vec!["Open an Apex test class (.cls) first.".to_string()];
+            self.sf_op_error = Some("No active Apex editor found.".to_string());
+            cx.notify();
+            return;
+        };
+        let Some((class_name, method_opt)) = ed.read(cx).apex_test_context(cx) else {
+            self.sf_op_visible = true;
+            self.sf_op_running = false;
+            self.sf_op_title = "Not an Apex Test Class".to_string();
+            self.sf_op_logs = vec![format!("File {} has no @IsTest / testMethod.", ed.read(cx).file.name)];
+            self.sf_op_error = Some("Current file is not an Apex test class.".to_string());
+            cx.notify();
+            return;
+        };
+        let target = if single_method {
+            if let Some(m) = method_opt {
+                format!("{class_name}.{m}")
+            } else {
+                class_name
+            }
+        } else {
+            class_name
+        };
+        self.trigger_run_apex_test_target(target, with_debug, window, cx);
+    }
+
+    fn trigger_run_apex_test_target(
+        &mut self,
+        target: String,
+        with_debug: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_org.trim().is_empty() || self.selected_org == "No Org" {
+            self.sf_op_visible = true;
+            self.sf_op_running = false;
+            self.sf_op_title = "Run Apex Test — No Org".to_string();
+            self.sf_op_logs = vec!["Select a target org in Settings first.".to_string()];
+            self.sf_op_error = Some("No target org selected.".to_string());
             cx.notify();
             return;
         }
-        let Some(rel) = self.active_rel_path() else {
-            self.status_note = "Open a file to deploy/validate".to_string();
-            return;
-        };
-        if let Ok(valid) = validate_sf_file_target(&self.workspace_root, &rel) {
-            self.busy_task = Some(if validate_only {
-                format!("Validate {valid}")
-            } else {
-                format!("Deploy {valid}")
-            });
-            spawn_sf_deploy(
+
+        // Open Test Suite so user sees running tests immediately
+        let ts_panel = self.test_suite.clone();
+        self.dock_area.update(cx, |area, cx| {
+            focus_or_open_panel(area, panel_handle(ts_panel), DockPlacement::Bottom, window, cx);
+        });
+        self.test_suite.update(cx, |ts, cx| {
+            ts.mark_running(&target, cx);
+        });
+
+        let mode_label = if with_debug { "Debug Test" } else { "Run Test" };
+        self.busy_task = Some(format!("{mode_label} {target}"));
+        self.sf_op_visible = true;
+        self.sf_op_running = true;
+        self.sf_op_title = format!("{mode_label} — {target}");
+        self.sf_op_error = None;
+        self.sf_op_logs = vec![
+            format!("Target org: {}", self.selected_org),
+            format!("Running {target}..."),
+        ];
+        self.status_note = format!("{mode_label} {target}...");
+
+        if !with_debug {
+            let opts = self.test_suite.read(cx).current_run_options();
+            crate::harness_bridge::spawn_run_unit_tests_with_options(
                 self.tx.clone(),
                 self.workspace_root.clone(),
                 self.selected_org.clone(),
-                valid,
-                self.deploy_test_level.clone(),
-                validate_only,
-                self.cli_options.clone(),
+                crate::test_suite::TestFramework::Apex,
+                Some(target),
+                opts,
             );
             cx.notify();
+            return;
+        }
+
+        // Run test + parse results + fetch latest Apex Debug Log and open it
+        let root = self.workspace_root.clone();
+        let org = self.selected_org.clone();
+        let tx = self.tx.clone();
+        let target_for_log = target.clone();
+        cx.spawn_in(window, async move |weak_this, window| {
+            let outcome = window
+                .background_executor()
+                .spawn(async move {
+                    let _ = tx.send(BridgeEvent::LogLine(format!(
+                        "[sf] sf apex run test --tests {target_for_log} --code-coverage --result-format json --target-org {org}"
+                    )));
+                    let out = crate::harness_bridge::sf_command()
+                        .args([
+                            "apex",
+                            "run",
+                            "test",
+                            "--tests",
+                            &target_for_log,
+                            "--code-coverage",
+                            "--result-format",
+                            "json",
+                            "--target-org",
+                            &org,
+                        ])
+                        .current_dir(&root)
+                        .output();
+
+                    let mut parsed_results = Vec::new();
+                    if let Ok(res) = out {
+                        let stdout = String::from_utf8_lossy(&res.stdout);
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&stdout)
+                            && let Some(tests) = json.pointer("/result/tests").and_then(|v| v.as_array())
+                        {
+                            for t in tests {
+                                let full_name = t
+                                    .get("FullName")
+                                    .or_else(|| t.get("fullName"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(&target_for_log);
+                                let (suite_name, method_name) = full_name
+                                    .rsplit_once('.')
+                                    .map(|(c, m)| (c.rsplit('.').next().unwrap_or(c).to_string(), m.to_string()))
+                                    .unwrap_or_else(|| (target_for_log.clone(), full_name.to_string()));
+                                let outcome = t
+                                    .get("Outcome")
+                                    .or_else(|| t.get("outcome"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Fail");
+                                let msg = t
+                                    .get("Message")
+                                    .or_else(|| t.get("message"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let stack_trace = t
+                                    .get("StackTrace")
+                                    .or_else(|| t.get("stackTrace"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let duration_ms = t
+                                    .get("RunTime")
+                                    .or_else(|| t.get("runTime"))
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                let _ = tx.send(BridgeEvent::LogLine(format!("[test] {full_name}: {outcome}")));
+                                parsed_results.push(crate::test_suite::TestCaseNode {
+                                    id: full_name.to_string(),
+                                    name: method_name,
+                                    suite_name,
+                                    rel_path: String::new(),
+                                    line: 1,
+                                    framework: crate::test_suite::TestFramework::Apex,
+                                    status: if outcome.eq_ignore_ascii_case("Pass")
+                                        || outcome.eq_ignore_ascii_case("Passed")
+                                    {
+                                        crate::test_suite::TestStatus::Passed
+                                    } else if outcome.eq_ignore_ascii_case("Skip")
+                                        || outcome.eq_ignore_ascii_case("Skipped")
+                                    {
+                                        crate::test_suite::TestStatus::Skipped
+                                    } else {
+                                        crate::test_suite::TestStatus::Failed
+                                    },
+                                    duration_ms,
+                                    message: msg,
+                                    stack_trace,
+                                });
+                            }
+                        }
+                    }
+
+                    let _ = tx.send(BridgeEvent::LogLine("[sf] Fetching latest Apex Debug Log...".to_string()));
+                    let api = crate::sf_api::sf_api();
+                    let logs_json = api.rest_json(
+                        &org,
+                        "GET",
+                        "tooling/query/?q=SELECT+Id,Operation,Status,LogLength+FROM+ApexLog+ORDER+BY+StartTime+DESC+LIMIT+1",
+                        None,
+                    )?;
+                    let log_id = logs_json
+                        .pointer("/records/0/Id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "No ApexLog found on org after test run.".to_string())?;
+                    let body = api.rest_text(&org, &format!("tooling/sobjects/ApexLog/{log_id}/Body"))?;
+                    let log_dir = root.join(".billes-ide").join("logs");
+                    let _ = std::fs::create_dir_all(&log_dir);
+                    let safe_name = target_for_log.replace('.', "_");
+                    let abs_path = log_dir.join(format!("{safe_name}.apex.log"));
+                    std::fs::write(&abs_path, &body).map_err(|e| e.to_string())?;
+                    let rel_path = format!(".billes-ide/logs/{safe_name}.apex.log");
+                    let wf = WorkspaceFile {
+                        name: format!("{safe_name}.apex.log"),
+                        rel_path,
+                        abs_path,
+                        kind: SfFileKind::Other,
+                    };
+                    Ok::<(Vec<crate::test_suite::TestCaseNode>, WorkspaceFile), String>((parsed_results, wf))
+                })
+                .await;
+
+            let _ = weak_this.update_in(window, |this, window, cx| {
+                this.busy_task = None;
+                this.sf_op_running = false;
+                match outcome {
+                    Ok((results, wf)) => {
+                        let failed_cnt = results
+                            .iter()
+                            .filter(|t| t.status == crate::test_suite::TestStatus::Failed)
+                            .count();
+                        let passed_cnt = results
+                            .iter()
+                            .filter(|t| t.status == crate::test_suite::TestStatus::Passed)
+                            .count();
+                        this.test_suite.update(cx, |ts, cx| {
+                            ts.apply_test_results(&results, &[], cx);
+                            ts.last_debug_log = Some(wf.clone());
+                            cx.notify();
+                        });
+                        this.sf_op_logs.push(format!("Opened debug log: {}", wf.rel_path));
+                        if failed_cnt > 0 {
+                            let msg = format!("{failed_cnt} test(s) failed ({passed_cnt} passed)");
+                            this.sf_op_error = Some(msg.clone());
+                            this.status_note = msg;
+                        } else {
+                            this.sf_op_error = None;
+                            this.status_note = format!("Opened {}", wf.name);
+                        }
+                        this.open_file(wf, window, cx);
+                    }
+                    Err(err) => {
+                        this.test_suite.update(cx, |ts, cx| {
+                            ts.running_target = None;
+                            cx.notify();
+                        });
+                        this.sf_op_error = Some(err.clone());
+                        this.sf_op_logs.push(format!("[error] {err}"));
+                        this.status_note = format!("Debug log error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn trigger_sf_deploy(&mut self, validate_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let action_label = if validate_only { "Validate" } else { "Deploy" };
+        if !validate_only && self.is_deploy_guarded() {
+            let msg = "BLOCKED: Deploy Guard active on Production/protected org".to_string();
+            self.status_note = msg.clone();
+            self.sf_op_running = false;
+            self.sf_op_title = format!("{action_label} Blocked");
+            self.sf_op_logs = vec![msg.clone()];
+            self.sf_op_error = Some(msg);
+            self.open_sf_progress_dialog(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.selected_org.trim().is_empty() || self.selected_org == "No Org" {
+            let msg = "No target org selected. Select an org in Settings first.".to_string();
+            self.status_note = msg.clone();
+            self.sf_op_running = false;
+            self.sf_op_title = format!("{action_label} — No Org");
+            self.sf_op_logs = vec![msg.clone()];
+            self.sf_op_error = Some(msg);
+            self.open_sf_progress_dialog(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(rel) = self.active_rel_path(window, cx) else {
+            let msg = format!("Open a Salesforce file in the editor to {action_label}.");
+            self.status_note = msg.clone();
+            self.sf_op_running = false;
+            self.sf_op_title = format!("{action_label} — No File");
+            self.sf_op_logs = vec![msg.clone()];
+            self.sf_op_error = Some(msg);
+            self.open_sf_progress_dialog(window, cx);
+            cx.notify();
+            return;
+        };
+        match validate_sf_file_target(&self.workspace_root, &rel) {
+            Ok(valid) => {
+                self.busy_task = Some(format!("{action_label} {valid}"));
+                self.sf_op_running = true;
+                self.sf_op_title = format!("{action_label} — {valid}");
+                self.sf_op_error = None;
+                self.sf_op_logs = vec![
+                    format!("Target org: {}", self.selected_org),
+                    format!("Target file: {valid}"),
+                    format!("Starting {action_label}..."),
+                ];
+                self.status_note = format!("{action_label} {valid}...");
+                spawn_sf_deploy(
+                    self.tx.clone(),
+                    self.workspace_root.clone(),
+                    self.selected_org.clone(),
+                    valid,
+                    self.deploy_test_level.clone(),
+                    validate_only,
+                    self.cli_options.clone(),
+                );
+                self.open_sf_progress_dialog(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_note = err.clone();
+                self.sf_op_running = false;
+                self.sf_op_title = format!("{action_label} Blocked");
+                self.sf_op_logs = vec![err.clone()];
+                self.sf_op_error = Some(err);
+                self.open_sf_progress_dialog(window, cx);
+                cx.notify();
+            }
         }
     }
 
-    fn trigger_sf_retrieve(&mut self, cx: &mut Context<Self>) {
-        let Some(rel) = self.active_rel_path() else {
-            self.status_note = "Open a file to retrieve".to_string();
+    fn trigger_sf_retrieve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_org.trim().is_empty() || self.selected_org == "No Org" {
+            let msg = "No target org selected. Select an org in Settings first.".to_string();
+            self.status_note = msg.clone();
+            self.sf_op_running = false;
+            self.sf_op_title = "Retrieve — No Org".to_string();
+            self.sf_op_logs = vec![msg.clone()];
+            self.sf_op_error = Some(msg);
+            self.open_sf_progress_dialog(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(rel) = self.active_rel_path(window, cx) else {
+            let msg = "Open a Salesforce file in the editor to Retrieve.".to_string();
+            self.status_note = msg.clone();
+            self.sf_op_running = false;
+            self.sf_op_title = "Retrieve — No File".to_string();
+            self.sf_op_logs = vec![msg.clone()];
+            self.sf_op_error = Some(msg);
+            self.open_sf_progress_dialog(window, cx);
+            cx.notify();
             return;
         };
-        if let Ok(valid) = validate_sf_file_target(&self.workspace_root, &rel) {
-            self.busy_task = Some(format!("Retrieve {valid}"));
-            spawn_sf_retrieve(
-                self.tx.clone(),
-                self.workspace_root.clone(),
-                self.selected_org.clone(),
-                valid,
-                self.cli_options.clone(),
-            );
-            cx.notify();
+        match validate_sf_file_target(&self.workspace_root, &rel) {
+            Ok(valid) => {
+                self.busy_task = Some(format!("Retrieve {valid}"));
+                self.sf_op_running = true;
+                self.sf_op_title = format!("Retrieve — {valid}");
+                self.sf_op_error = None;
+                self.sf_op_logs = vec![
+                    format!("Target org: {}", self.selected_org),
+                    format!("Target file: {valid}"),
+                    "Starting Retrieve...".to_string(),
+                ];
+                self.status_note = format!("Retrieve {valid}...");
+                spawn_sf_retrieve(
+                    self.tx.clone(),
+                    self.workspace_root.clone(),
+                    self.selected_org.clone(),
+                    valid,
+                    self.cli_options.clone(),
+                );
+                self.open_sf_progress_dialog(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_note = err.clone();
+                self.sf_op_running = false;
+                self.sf_op_title = "Retrieve Blocked".to_string();
+                self.sf_op_logs = vec![err.clone()];
+                self.sf_op_error = Some(err);
+                self.open_sf_progress_dialog(window, cx);
+                cx.notify();
+            }
         }
+    }
+
+    fn open_sf_progress_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.sf_op_visible = true;
+        cx.notify();
     }
 
     fn restart_sidecar(&mut self, cx: &mut Context<Self>) {
@@ -1482,6 +2362,98 @@ impl BilleWorkspace {
         });
     }
 
+    fn open_project_switcher_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let Some(ws) = weak.upgrade() else {
+                return dialog;
+            };
+            let state = ws.read(cx);
+            let current_root = state.workspace_root.clone();
+            let current_str = current_root.to_string_lossy().to_string();
+            let recent = state.persisted.recent_workspaces.clone();
+            let tx = state.tx.clone();
+            let theme = cx.theme().clone();
+
+            dialog
+                .title("Switch Project / Open Workspace Folder")
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .py_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(Label::new("Current Project").text_xs().text_color(theme.muted_foreground))
+                                        .child(Label::new(current_str.clone()).text_xs().font_semibold()),
+                                )
+                                .child(
+                                    Button::new("proj-browse-btn")
+                                        .small()
+                                        .primary()
+                                        .icon(IconName::FolderOpen)
+                                        .label("Open Folder...")
+                                        .on_click(move |_, window, cx| {
+                                            spawn_pick_workspace_folder(tx.clone(), current_root.clone());
+                                            window.close_dialog(cx);
+                                        }),
+                                ),
+                        )
+                        .child(
+                            Label::new("Recent Projects")
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .when(recent.is_empty(), |col| {
+                                    col.child(
+                                        Label::new("No recent projects yet.")
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground),
+                                    )
+                                })
+                                .children(recent.into_iter().enumerate().map(|(ix, path_str)| {
+                                    let is_current = path_str == current_str;
+                                    let path = PathBuf::from(&path_str);
+                                    let folder_name = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(&path_str)
+                                        .to_string();
+                                    let ws_pick = ws.clone();
+                                    let path_for_click = path.clone();
+                                    Button::new(("recent-proj", ix))
+                                        .small()
+                                        .when(is_current, |b| b.primary())
+                                        .when(!is_current, |b| b.ghost())
+                                        .icon(IconName::Folder)
+                                        .label(if is_current {
+                                            format!("{folder_name} (active) — {path_str}")
+                                        } else {
+                                            format!("{folder_name} — {path_str}")
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            if path_for_click.exists() {
+                                                ws_pick.update(cx, |this, cx| {
+                                                    this.switch_workspace(path_for_click.clone(), window, cx);
+                                                });
+                                            }
+                                            window.close_dialog(cx);
+                                        })
+                                })),
+                        ),
+                )
+        });
+    }
+
     fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -1647,6 +2619,31 @@ impl Render for BilleWorkspace {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .on_action(cx.listener(|this, _: &EditorRetrieveOrg, window, cx| {
+                this.trigger_sf_retrieve(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorValidateOrg, window, cx| {
+                this.trigger_sf_deploy(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorDeployOrg, window, cx| {
+                this.trigger_sf_deploy(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorRunTestClass, window, cx| {
+                this.trigger_run_apex_test(false, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorRunTestMethod, window, cx| {
+                this.trigger_run_apex_test(true, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorRunTestDebug, window, cx| {
+                this.trigger_run_apex_test(true, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorToggleBreakpoint, window, cx| {
+                if let Some(ed) = this.active_editor_entity(window, cx) {
+                    ed.update(cx, |panel, cx| {
+                        panel.toggle_breakpoint_at_cursor(cx);
+                    });
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let mods = ev.keystroke.modifiers;
                 if mods.control && mods.shift && !mods.alt {
@@ -1767,14 +2764,17 @@ impl Render for BilleWorkspace {
                             h_flex()
                                 .gap_2()
                                 .items_center()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(img(self.logo.clone()).size(px(22.0)).rounded_sm())
                                 .child(
                                     Button::new("open-ws")
                                         .xsmall()
-                                        .ghost()
-                                        .label(ws_name)
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            spawn_pick_workspace_folder(this.tx.clone(), this.workspace_root.clone());
+                                        .outline()
+                                        .icon(IconName::FolderOpen)
+                                        .label(format!("{ws_name} ▾"))
+                                        .tooltip("Switch Project / Open Folder")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_project_switcher_dialog(window, cx);
                                         })),
                                 )
                                 .child(
@@ -1787,6 +2787,7 @@ impl Render for BilleWorkspace {
                             h_flex()
                                 .gap_2()
                                 .items_center()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(
                                     Button::new("top-org-btn")
                                         .xsmall()
@@ -1800,8 +2801,8 @@ impl Render for BilleWorkspace {
                                     Button::new("top-validate")
                                         .xsmall()
                                         .label("Validate")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_sf_deploy(true, cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.trigger_sf_deploy(true, window, cx);
                                         })),
                                 )
                                 .child(
@@ -1809,16 +2810,16 @@ impl Render for BilleWorkspace {
                                         .xsmall()
                                         .primary()
                                         .label("Deploy")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_sf_deploy(false, cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.trigger_sf_deploy(false, window, cx);
                                         })),
                                 )
                                 .child(
                                     Button::new("top-retrieve")
                                         .xsmall()
                                         .label("Retrieve")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_sf_retrieve(cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.trigger_sf_retrieve(window, cx);
                                         })),
                                 )
                                 .child(
@@ -1863,7 +2864,7 @@ impl Render for BilleWorkspace {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let p = this.explorer.clone();
                                                 this.dock_area.update(cx, |area, cx| {
-                                                    area.add_panel_view(panel_handle(p), DockPlacement::Left, None, window, cx);
+                                                    focus_or_open_panel(area, panel_handle(p), DockPlacement::Left, window, cx);
                                                 });
                                             })),
                                     )
@@ -1875,7 +2876,31 @@ impl Render for BilleWorkspace {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let p = this.source_control.clone();
                                                 this.dock_area.update(cx, |area, cx| {
-                                                    area.add_panel_view(panel_handle(p), DockPlacement::Left, None, window, cx);
+                                                    focus_or_open_panel(area, panel_handle(p), DockPlacement::Left, window, cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ab-swarm")
+                                            .ghost()
+                                            .icon(gpui_kit::assets::IconName::Bot)
+                                            .tooltip("Swarm & Harness")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let p = this.swarm_command.clone();
+                                                this.dock_area.update(cx, |area, cx| {
+                                                    focus_or_open_panel(area, panel_handle(p), DockPlacement::Left, window, cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ab-factory")
+                                            .ghost()
+                                            .icon(gpui_kit::assets::IconName::Cpu)
+                                            .tooltip("Software Factory / Harness")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let p = this.factory_panel.clone();
+                                                this.dock_area.update(cx, |area, cx| {
+                                                    focus_or_open_panel(area, panel_handle(p), DockPlacement::Center, window, cx);
                                                 });
                                             })),
                                     )
@@ -1887,7 +2912,7 @@ impl Render for BilleWorkspace {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let p = this.sf_devtools.clone();
                                                 this.dock_area.update(cx, |area, cx| {
-                                                    area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                                                    focus_or_open_panel(area, panel_handle(p), DockPlacement::Center, window, cx);
                                                 });
                                             })),
                                     )
@@ -1899,7 +2924,7 @@ impl Render for BilleWorkspace {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let p = this.git_cockpit.clone();
                                                 this.dock_area.update(cx, |area, cx| {
-                                                    area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                                                    focus_or_open_panel(area, panel_handle(p), DockPlacement::Center, window, cx);
                                                 });
                                             })),
                                     )
@@ -1911,7 +2936,7 @@ impl Render for BilleWorkspace {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let p = this.addons_panel.clone();
                                                 this.dock_area.update(cx, |area, cx| {
-                                                    area.add_panel_view(panel_handle(p), DockPlacement::Center, None, window, cx);
+                                                    focus_or_open_panel(area, panel_handle(p), DockPlacement::Center, window, cx);
                                                 });
                                             })),
                                     )
@@ -1930,10 +2955,10 @@ impl Render for BilleWorkspace {
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         let p = this.jira_stories_panel.clone();
                                                         this.dock_area.update(cx, |area, cx| {
-                                                            area.add_panel_view(
+                                                            focus_or_open_panel(
+                                                                area,
                                                                 panel_handle(p),
                                                                 DockPlacement::Center,
-                                                                None,
                                                                 window,
                                                                 cx,
                                                             );
@@ -1955,7 +2980,7 @@ impl Render for BilleWorkspace {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let p = this.terminal.clone();
                                                 this.dock_area.update(cx, |area, cx| {
-                                                    area.add_panel_view(panel_handle(p), DockPlacement::Bottom, None, window, cx);
+                                                    focus_or_open_panel(area, panel_handle(p), DockPlacement::Bottom, window, cx);
                                                 });
                                             })),
                                     )
@@ -1967,7 +2992,7 @@ impl Render for BilleWorkspace {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let p = this.problems.clone();
                                                 this.dock_area.update(cx, |area, cx| {
-                                                    area.add_panel_view(panel_handle(p), DockPlacement::Bottom, None, window, cx);
+                                                    focus_or_open_panel(area, panel_handle(p), DockPlacement::Bottom, window, cx);
                                                 });
                                             })),
                                     )
@@ -1979,7 +3004,7 @@ impl Render for BilleWorkspace {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let p = this.test_suite.clone();
                                                 this.dock_area.update(cx, |area, cx| {
-                                                    area.add_panel_view(panel_handle(p), DockPlacement::Bottom, None, window, cx);
+                                                    focus_or_open_panel(area, panel_handle(p), DockPlacement::Bottom, window, cx);
                                                 });
                                             })),
                                     )
@@ -1991,7 +3016,7 @@ impl Render for BilleWorkspace {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let p = this.agent_chat.clone();
                                                 this.dock_area.update(cx, |area, cx| {
-                                                    area.add_panel_view(panel_handle(p), DockPlacement::Right, None, window, cx);
+                                                    focus_or_open_panel(area, panel_handle(p), DockPlacement::Right, window, cx);
                                                 });
                                             })),
                                     )
@@ -2045,5 +3070,160 @@ impl Render for BilleWorkspace {
                             })),
                     ),
             )
+            .when(self.sf_op_visible, |root| {
+                let (badge_txt, badge_col) = if self.sf_op_running {
+                    ("Running...", theme.accent)
+                } else if self.sf_op_error.is_some() {
+                    ("Failed / Blocked", danger_col())
+                } else {
+                    ("Completed", success_col())
+                };
+                let recent_logs: Vec<String> = self
+                    .sf_op_logs
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let title = if self.sf_op_title.is_empty() {
+                    "Salesforce Operation".to_string()
+                } else {
+                    self.sf_op_title.clone()
+                };
+
+                root.child(
+                    v_flex()
+                        .id("sf-op-toast")
+                        .absolute()
+                        .bottom(px(36.0))
+                        .right(px(16.0))
+                        .w(px(400.0))
+                        .gap_2()
+                        .p_3()
+                        .rounded_md()
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(if self.sf_op_error.is_some() {
+                            danger_col()
+                        } else {
+                            theme.border
+                        })
+                        .shadow_lg()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(
+                                            Label::new(badge_txt)
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(badge_col),
+                                        )
+                                        .child(Label::new(title).text_xs().font_semibold()),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .when(self.sf_op_running, |row| {
+                                            row.child(
+                                                Button::new("sf-toast-cancel")
+                                                    .xsmall()
+                                                    .danger()
+                                                    .label("Cancel")
+                                                    .on_click(|_, _, _| {
+                                                        crate::sf_api::global_sf_cancel().cancel_active();
+                                                    }),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("sf-toast-close")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .tooltip("Close")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sf_op_visible = false;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child({
+                            let track_w: f32 = 374.0;
+                            let bar_col = if self.sf_op_running {
+                                theme.accent
+                            } else if self.sf_op_error.is_some() {
+                                danger_col()
+                            } else {
+                                success_col()
+                            };
+                            let (bar_left, bar_w) = if self.sf_op_running {
+                                let phase = (self.sf_op_progress_tick * 12) % ((track_w as usize) + 110);
+                                let raw_left = phase as f32 - 110.0;
+                                let clamped_left = raw_left.max(0.0);
+                                let right = (raw_left + 110.0).min(track_w);
+                                (clamped_left, (right - clamped_left).max(0.0))
+                            } else {
+                                (0.0, track_w)
+                            };
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(theme.border)
+                                .overflow_hidden()
+                                .relative()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(px(bar_left))
+                                        .w(px(bar_w))
+                                        .rounded_full()
+                                        .bg(bar_col),
+                                )
+                        })
+                        .when_some(self.sf_op_error.clone(), |col, err| {
+                            col.child(
+                                div()
+                                    .p_2()
+                                    .rounded_sm()
+                                    .bg(hsla(0.0, 0.5, 0.2, 0.28))
+                                    .border_1()
+                                    .border_color(danger_col())
+                                    .child(Label::new(err).text_xs().text_color(danger_col())),
+                            )
+                        })
+                        .when(!recent_logs.is_empty(), |col| {
+                            col.child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .p_2()
+                                    .rounded_sm()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .children(recent_logs.into_iter().map(|line| {
+                                        Label::new(line)
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                    })),
+                            )
+                        }),
+                )
+            })
     }
 }

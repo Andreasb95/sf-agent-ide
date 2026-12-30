@@ -46,6 +46,7 @@ pub enum SfToolTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestEndpointTab {
     Standard,
+    Tooling,
     Custom,
 }
 
@@ -63,6 +64,8 @@ pub struct SfDevToolsPanel {
     pub status_msg: String,
     pub rest_tab: RestEndpointTab,
     pub rest_sort_by_object: bool,
+    pub rest_tooling: bool,
+    pub rest_sobject_input: Entity<InputState>,
     pub rest_search_input: Entity<InputState>,
     pub rest_method: String,
     pub rest_path_input: Entity<InputState>,
@@ -108,6 +111,18 @@ impl SfDevToolsPanel {
                 .placeholder("SObject API name (e.g. Account)")
                 .default_value("Account")
         });
+        let rest_sobject_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("SObject (e.g. Account, Contact, ApexClass)")
+                .default_value("Account")
+        });
+        let rest_sobj_sub = cx.subscribe_in(&rest_sobject_input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let sobj = this.rest_sobject_input.read(cx).value().trim().to_string();
+                this.rebuild_rest_endpoints(&sobj);
+                cx.notify();
+            }
+        });
         let rest_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search API (name, path, object)...")
         });
@@ -133,10 +148,7 @@ impl SfDevToolsPanel {
                 .line_number(true)
                 .default_value("{\n}")
         });
-        let mut rest_endpoints: Vec<ApiEndpointItem> = build_standard_endpoints("v61.0", "Account", &[], &[])
-            .into_iter()
-            .flat_map(|(_, items)| items)
-            .collect();
+        let mut rest_endpoints = build_rest_endpoints_for_sobject("Account");
         rest_endpoints.extend(discover_custom_rest_endpoints_full(&workspace_root, ""));
         let pe_events = discover_platform_events_full(&workspace_root, "");
         let pe_selected = pe_events.first().map(|e| e.name.clone()).unwrap_or_default();
@@ -159,6 +171,8 @@ impl SfDevToolsPanel {
             status_msg: String::new(),
             rest_tab: RestEndpointTab::Standard,
             rest_sort_by_object: true,
+            rest_tooling: false,
+            rest_sobject_input,
             rest_search_input,
             rest_method: "GET".to_string(),
             rest_path_input,
@@ -171,8 +185,20 @@ impl SfDevToolsPanel {
             pe_payload_editor,
             pe_output: String::new(),
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![rest_search_sub, soql_sub],
+            _subscriptions: vec![rest_sobj_sub, rest_search_sub, soql_sub],
         }
+    }
+
+    pub fn rebuild_rest_endpoints(&mut self, sobject: &str) {
+        let custom: Vec<ApiEndpointItem> = self
+            .rest_endpoints
+            .iter()
+            .filter(|e| e.is_custom)
+            .cloned()
+            .collect();
+        let mut rebuilt = build_rest_endpoints_for_sobject(sobject);
+        rebuilt.extend(custom);
+        self.rest_endpoints = rebuilt;
     }
 
     pub fn set_org(&mut self, org: String, cx: &mut Context<Self>) {
@@ -601,16 +627,32 @@ impl SfDevToolsPanel {
     ) -> impl IntoElement {
         let method = self.rest_method.clone();
         let query = self.rest_search_input.read(cx).value().trim().to_ascii_lowercase();
-        let want_custom = self.rest_tab == RestEndpointTab::Custom;
+        let active_tab = self.rest_tab;
+        let want_custom = active_tab == RestEndpointTab::Custom;
+        let want_tooling = active_tab == RestEndpointTab::Tooling;
         let sort_by_obj = self.rest_sort_by_object;
+        let current_sobj = self.rest_sobject_input.read(cx).value().trim().to_string();
 
-        let std_count = self.rest_endpoints.iter().filter(|e| !e.is_custom).count();
+        let std_count = self
+            .rest_endpoints
+            .iter()
+            .filter(|e| !e.is_custom && e.category != "tooling")
+            .count();
+        let tooling_count = self
+            .rest_endpoints
+            .iter()
+            .filter(|e| !e.is_custom && e.category == "tooling")
+            .count();
         let custom_count = self.rest_endpoints.iter().filter(|e| e.is_custom).count();
 
         let mut endpoints: Vec<ApiEndpointItem> = self
             .rest_endpoints
             .iter()
-            .filter(|ep| ep.is_custom == want_custom)
+            .filter(|ep| match active_tab {
+                RestEndpointTab::Standard => !ep.is_custom && ep.category != "tooling",
+                RestEndpointTab::Tooling => !ep.is_custom && ep.category == "tooling",
+                RestEndpointTab::Custom => ep.is_custom,
+            })
             .filter(|ep| {
                 if query.is_empty() {
                     return true;
@@ -652,7 +694,7 @@ impl SfDevToolsPanel {
             .p_4()
             .child(
                 v_flex()
-                    .w(px(300.0))
+                    .w(px(320.0))
                     .h_full()
                     .gap_2()
                     .border_1()
@@ -669,11 +711,26 @@ impl SfDevToolsPanel {
                                     .child(
                                         Button::new("rest-tab-std")
                                             .xsmall()
-                                            .when(!want_custom, |b| b.primary())
-                                            .when(want_custom, |b| b.ghost())
-                                            .label(format!("Standard ({std_count})"))
+                                            .when(active_tab == RestEndpointTab::Standard, |b| b.primary())
+                                            .when(active_tab != RestEndpointTab::Standard, |b| b.ghost())
+                                            .label(format!("Std ({std_count})"))
+                                            .tooltip("Standard REST APIs")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.rest_tab = RestEndpointTab::Standard;
+                                                this.rest_tooling = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("rest-tab-tooling")
+                                            .xsmall()
+                                            .when(want_tooling, |b| b.primary())
+                                            .when(!want_tooling, |b| b.ghost())
+                                            .label(format!("Tooling ({tooling_count})"))
+                                            .tooltip("Salesforce Tooling APIs")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.rest_tab = RestEndpointTab::Tooling;
+                                                this.rest_tooling = true;
                                                 cx.notify();
                                             })),
                                     )
@@ -699,7 +756,7 @@ impl SfDevToolsPanel {
                                                 .when(sort_by_obj, |b| b.primary())
                                                 .when(!sort_by_obj, |b| b.ghost())
                                                 .label("Obj")
-                                                .tooltip("Sort Standard APIs by SObject")
+                                                .tooltip("Sort APIs by SObject")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.rest_sort_by_object = !this.rest_sort_by_object;
                                                     cx.notify();
@@ -713,15 +770,12 @@ impl SfDevToolsPanel {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let ws = this.workspace_root.clone();
                                                 let org = this.selected_org.clone();
+                                                let sobj = this.rest_sobject_input.read(cx).value().trim().to_string();
                                                 cx.spawn(async move |this, cx| {
                                                     let eps = cx
                                                         .background_executor()
                                                         .spawn(async move {
-                                                            let mut all: Vec<ApiEndpointItem> =
-                                                                build_standard_endpoints("v61.0", "Account", &[], &[])
-                                                                    .into_iter()
-                                                                    .flat_map(|(_, items)| items)
-                                                                    .collect();
+                                                            let mut all = build_rest_endpoints_for_sobject(&sobj);
                                                             all.extend(discover_custom_rest_endpoints_full(&ws, &org));
                                                             all
                                                         })
@@ -736,6 +790,37 @@ impl SfDevToolsPanel {
                                     ),
                             ),
                     )
+                    .when(!want_custom, |panel| {
+                        panel
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(Label::new("Object:").text_xs().text_color(theme.muted_foreground))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.rest_sobject_input))),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .children(["Account", "Contact", "Opportunity", "Case", "ApexClass"].into_iter().map(|obj| {
+                                        let active = current_sobj.eq_ignore_ascii_case(obj);
+                                        let obj_owned = obj.to_string();
+                                        Button::new(SharedString::from(format!("rest-obj-{obj}")))
+                                            .xsmall()
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.ghost())
+                                            .label(obj)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.rest_sobject_input.update(cx, |st, cx| {
+                                                    st.set_value(obj_owned.clone(), window, cx);
+                                                });
+                                                this.rebuild_rest_endpoints(&obj_owned);
+                                                cx.notify();
+                                            }))
+                                    })),
+                            )
+                    })
                     .child(Input::new(&self.rest_search_input))
                     .child(
                         v_flex()
@@ -747,6 +832,8 @@ impl SfDevToolsPanel {
                                 box_.p_2().child(
                                     Label::new(if want_custom {
                                         "No custom @RestResource endpoints match."
+                                    } else if want_tooling {
+                                        "No Tooling API endpoints match."
                                     } else {
                                         "No standard endpoints match."
                                     })
@@ -757,6 +844,7 @@ impl SfDevToolsPanel {
                             .children(endpoints.into_iter().enumerate().map(|(ix, ep)| {
                                 let m = ep.method.clone();
                                 let p = ep.path.clone();
+                                let is_tooling_ep = ep.category == "tooling";
                                 let m_col = match m.as_str() {
                                     "GET" => success_col(),
                                     "POST" => cobalt(),
@@ -770,6 +858,7 @@ impl SfDevToolsPanel {
                                     .xsmall()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.rest_method = m.clone();
+                                        this.rest_tooling = is_tooling_ep;
                                         this.rest_path_input.update(cx, |st, cx| {
                                             st.set_value(p.clone(), window, cx);
                                         });
@@ -823,6 +912,15 @@ impl SfDevToolsPanel {
                             }))
                             .child(div().flex_1().min_w_0().child(Input::new(&self.rest_path_input)))
                             .child(
+                                Checkbox::new("rest-tooling")
+                                    .label("Tooling API")
+                                    .checked(self.rest_tooling)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.rest_tooling = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
                                 Button::new("rest-send")
                                     .primary()
                                     .small()
@@ -830,14 +928,15 @@ impl SfDevToolsPanel {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let org = this.selected_org.clone();
                                         let m = this.rest_method.clone();
-                                        let path = this.rest_path_input.read(cx).value().trim().to_string();
+                                        let raw_path = this.rest_path_input.read(cx).value().trim().to_string();
+                                        let path = apply_tooling_prefix(&raw_path, this.rest_tooling);
                                         let body_str = this.rest_body_editor.read(cx).value().to_string();
                                         if org.is_empty() || path.is_empty() {
                                             this.rest_response = "Select an org and enter a REST path.".to_string();
                                             cx.notify();
                                             return;
                                         }
-                                        this.rest_response = "Sending request...".to_string();
+                                        this.rest_response = format!("Sending {} {}...", m, path);
                                         cx.notify();
                                         cx.spawn(async move |this, cx| {
                                             let res = cx
@@ -1853,4 +1952,96 @@ fn build_graph_visual_rows(nodes: &[CommitGraphNode]) -> Vec<GraphRowVisual> {
         });
     }
     rows
+}
+
+fn build_rest_endpoints_for_sobject(sobject: &str) -> Vec<ApiEndpointItem> {
+    let sobj = if sobject.trim().is_empty() {
+        "Account"
+    } else {
+        sobject.trim()
+    };
+    let mut eps: Vec<ApiEndpointItem> = build_standard_endpoints("v61.0", sobj, &[], &[])
+        .into_iter()
+        .flat_map(|(_, items)| items)
+        .collect();
+
+    // Add SObject-parameterized Tooling API endpoints alongside the generic Tooling ones.
+    let tooling_extras = [
+        (
+            "t-sobj-1",
+            "GET",
+            format!("/services/data/v61.0/tooling/sobjects/{sobj}/describe"),
+            format!("Tooling Describe {sobj}"),
+            format!("Describe Tooling metadata for {sobj}"),
+        ),
+        (
+            "t-sobj-2",
+            "GET",
+            format!("/services/data/v61.0/tooling/sobjects/{sobj}"),
+            format!("Tooling Metadata {sobj}"),
+            format!("Get Tooling recent items & URLs for {sobj}"),
+        ),
+        (
+            "t-sobj-3",
+            "GET",
+            format!("/services/data/v61.0/tooling/query/?q=SELECT+Id,Name+FROM+{sobj}+LIMIT+20"),
+            format!("Tooling Query {sobj}"),
+            format!("Execute Tooling SOQL query on {sobj}"),
+        ),
+        (
+            "t-sobj-4",
+            "GET",
+            "/services/data/v61.0/tooling/sobjects/ApexLog".to_string(),
+            "Tooling ApexLog List".to_string(),
+            "List recent Apex debug logs via Tooling API".to_string(),
+        ),
+        (
+            "t-sobj-5",
+            "POST",
+            "/services/data/v61.0/tooling/runTestsAsynchronous/".to_string(),
+            "Run Tests Async (Tooling)".to_string(),
+            "Run Apex unit tests asynchronously via Tooling API".to_string(),
+        ),
+        (
+            "t-sobj-6",
+            "GET",
+            "/services/data/v61.0/tooling/completions?type=apex".to_string(),
+            "Apex Completions (Tooling)".to_string(),
+            "Fetch Apex symbol completions from Tooling API".to_string(),
+        ),
+    ];
+
+    for (id, method, path, name, description) in tooling_extras {
+        eps.push(ApiEndpointItem {
+            id: id.to_string(),
+            is_custom: false,
+            category: "tooling".to_string(),
+            name,
+            method: method.to_string(),
+            path,
+            description,
+            sobject_name: Some(sobj.to_string()),
+            class_name: None,
+            file_path: None,
+            line_number: None,
+        });
+    }
+
+    eps
+}
+
+fn apply_tooling_prefix(raw_path: &str, use_tooling: bool) -> String {
+    let trimmed = raw_path.trim();
+    if !use_tooling || trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if trimmed.contains("/tooling/") || trimmed.starts_with("tooling/") {
+        return trimmed.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("/services/data/")
+        && let Some((ver, tail)) = rest.split_once('/')
+    {
+        return format!("/services/data/{ver}/tooling/{}", tail.trim_start_matches('/'));
+    }
+    format!("tooling/{}", trimmed.trim_start_matches('/'))
 }

@@ -4,11 +4,21 @@ An agent-first, native **Salesforce & Polyglot IDE** built in Rust with GPU-acce
 
 ## Key Features
 
-- **GPU-Accelerated Code Editor:** Rope-backed (`ropey`) multi-language editor with `syntect` syntax highlighting, Sticky Scroll, `Ctrl+D` multi-occurrence selection, `Alt+Up` structural selection expansion, `Alt+Left`/`Alt+Right` Jump List, Git & Apex Coverage gutters, `Ctrl+K` Inline AI, and word-by-word ghost accept.
-- **Salesforce DevTools Cockpit:** SOQL/SOSL Workbench with AI Query Builder, Org-Schema Cache (`@SObject:`, `@Field:`), Bulk API 2.0 Studio, Anonymous Apex Scratchpad with Prod Guard & Execution Tree Replay, Async Jobs Monitor, Org Compare, 2D Field & PermSet Matrix, Apex/LWC Generators, Platform Events, and 4-step Deploy Wizard.
+- **GPU-Accelerated Code Editor:** Rope-backed (`ropey`) multi-language editor with `syntect` syntax highlighting, Sticky Scroll, `Ctrl+D` multi-occurrence selection, `Alt+Up` structural selection expansion, `Alt+Left`/`Alt+Right` Jump List, Git & Apex Coverage gutters, `Ctrl+K` Inline AI / Command Palette, and word-by-word ghost accept.
+- **Salesforce DevTools Cockpit:** SOQL/SOSL Workbench with AI Query Builder, live `OrgSchemaCache` (`@SObject:`, `@Field:`), Bulk API 2.0 Studio, Anonymous Apex Scratchpad with Prod Guard & Execution Tree Replay, Async Jobs Monitor, Org Compare & Semantic Diff, 2D Field & PermSet Matrix, Apex/LWC Generators, Platform Events, and 4-step Deploy Wizard.
 - **Git Cockpit:** Commit graph, Branch Delta → Salesforce Deploy, Worktrees & Reflog Time Machine, File History, AI Commit Messages, and 3-way Merge Conflict Resolver.
-- **Agent Chat & Command Center:** Ask / Agent / Harness workflows, Activity Rail, Swarm Command, Human Gate Studio, Quarantine Inspector, Self-Healing Queue, and integrated PTY terminal (`portable-pty`).
-- **Environment Doctor & Addons:** Built-in Environment Doctor (`Settings → Run Environment Doctor`) and extensible Addons (e.g., Jira CLI integration).
+- **AI Agent & Command Center:** Ask / Agent / Harness workflows, Mission Control HUD, animated Multi-Lane Software Factory, Swarm Command (`Alt+1`), Human Gate Studio (`Alt+2`), Quarantine Inspector (`Alt+3`), Self-Healing Queue (`Alt+4`), Evals (`Alt+5`), Factory (`Alt+6`), Config & Sandbox (`Alt+7`), integrated PTY terminal (`portable-pty`), and 1-click `billes-agent-harness` updater.
+- **Security, Secrets & Enterprise Policy:** User-scoped enterprise policy (`~/.billes-ide/policy.json`), Workspace Trust enforcement, 1Password CLI (`op://`) & `.env`/`.env.local` secret bindings (`secrets.json`), automatic secret redaction, and `audit.jsonl` logging.
+- **Environment Doctor & Modular Addons:** Built-in Environment Doctor (`Settings → Run Environment Doctor`), built-in Jira CLI user story integration (`--open-jira`), and folder-dropped `addon.json` manifest addons (`~/.billes-ide/addons/` or `<workspace>/addons/`).
+
+## Documentation
+
+- **[Architecture & Module Reference](docs/architecture.md)** — High-level architecture, `src/` module map, and crash reporting (`~/.billes-ide/crashes/`).
+- **[Design System (`DESIGN.md`)](DESIGN.md)** — Precision Futurism (`ForgeDark` / `ForgeLight`), color tokens, spacing, typography, and 9 core screens.
+- **[Security, Secrets & Enterprise Policy](docs/security-and-secrets.md)** — `policy.json` guardrails, Workspace Trust, 1Password `op://`, `.env`, and `audit.jsonl`.
+- **[Addons, CLI Flags & Keyboard Shortcuts](docs/addons-and-cli.md)** — Startup flags, Jira CLI addon, `addon.json` schema, and global/editor shortcuts.
+- **[Development, CI/CD & Release Guide](docs/development-and-release.md)** — Build/lint/test checks, GitHub Actions workflows, Windows & macOS code signing (`scripts/sign-windows.ps1`).
+- **[Cycle Rules](CYCLE_RULES.md)** & **[IDE Backlog](IDE_BACKLOG.md)** — Autonomous improvement loop rules and feature backlog.
 
 ## Frameworks & Core Dependencies
 
