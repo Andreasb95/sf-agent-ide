@@ -348,6 +348,7 @@ pub struct BilleWorkspace {
     deploy_test_level: String,
     files: Vec<WorkspaceFile>,
     git: GitSummary,
+    code_index: std::sync::Arc<crate::code_index::CodeIndex>,
     busy_task: Option<String>,
     status_note: String,
     sf_op_visible: bool,
@@ -890,6 +891,16 @@ impl BilleWorkspace {
             });
         }
 
+        {
+            let tx_idx = tx.clone();
+            let ws_idx = workspace_root.clone();
+            let files_idx = files.clone();
+            std::thread::spawn(move || {
+                let idx = crate::code_index::CodeIndex::build_for_workspace(&ws_idx, &files_idx);
+                let _ = tx_idx.send(BridgeEvent::CodeIndexReady(idx));
+            });
+        }
+
         #[cfg(windows)]
         cx.defer_in(window, |_, _, _| {
             set_windows_taskbar_icon();
@@ -904,6 +915,7 @@ impl BilleWorkspace {
             deploy_test_level,
             files,
             git: initial_git,
+            code_index: std::sync::Arc::new(crate::code_index::CodeIndex::default()),
             busy_task: None,
             status_note: "Ready".to_string(),
             sf_op_visible: false,
@@ -1185,6 +1197,17 @@ impl BilleWorkspace {
                     cx.notify();
                 });
             }
+            BridgeEvent::CodeIndexReady(idx) => {
+                let arc_idx = std::sync::Arc::new(idx);
+                self.code_index = std::sync::Arc::clone(&arc_idx);
+                for weak_ed in self.open_editors.values() {
+                    if let Some(ed) = weak_ed.upgrade() {
+                        ed.update(cx, |panel, _| {
+                            panel.set_code_index(std::sync::Arc::clone(&arc_idx));
+                        });
+                    }
+                }
+            }
             BridgeEvent::ToolsChecked(statuses) => {
                 let missing_required =
                     crate::tool_installer::has_missing_required_tools(&statuses);
@@ -1380,6 +1403,7 @@ impl BilleWorkspace {
             return;
         }
         let cache = std::sync::Arc::new(self.sf_devtools.read(cx).schema_cache.clone());
+        let code_idx = std::sync::Arc::clone(&self.code_index);
         let stem = wf
             .abs_path
             .file_stem()
@@ -1390,12 +1414,49 @@ impl BilleWorkspace {
         let weak_ed_run = cx.weak_entity();
         let weak_ed_cov = cx.weak_entity();
         let weak_ed_watch = cx.weak_entity();
+        let weak_ed_goto = cx.weak_entity();
         let ed = cx.new(|cx| EditorPanel::new(&self.workspace_root, wf.clone(), window, cx));
         ed.update(cx, |panel, cx| {
             panel.set_schema_cache(cache);
+            panel.set_code_index(code_idx);
             if let Some(cov) = cached_cov {
                 panel.apply_line_coverage(Some(cov), cx);
             }
+            panel.editor.update(cx, |ed_state, _| {
+                ed_state.lsp_mut().show_document = Some(Rc::new(move |params, window, cx| {
+                    if params.external.unwrap_or(false) {
+                        return false;
+                    }
+                    let raw_uri = params.uri.as_str();
+                    if let Some(stripped) = raw_uri.strip_prefix("file:///").or_else(|| raw_uri.strip_prefix("file://")) {
+                        let path = std::path::PathBuf::from(stripped);
+                        let line = params
+                            .selection
+                            .as_ref()
+                            .map(|r| r.start.line as usize + 1)
+                            .unwrap_or(1);
+                        let target = path.to_string_lossy().to_string();
+                        let _ = weak_ed_goto.update(cx, |ws, cx| {
+                            if let Some(found) = ws
+                                .files
+                                .iter()
+                                .find(|f| f.abs_path == path)
+                                .cloned()
+                            {
+                                let abs = found.abs_path.clone();
+                                ws.open_file(found, window, cx);
+                                if let Some(ed) = ws.open_editors.get(&abs).and_then(|w| w.upgrade()) {
+                                    ed.update(cx, |p, cx| p.jump_to_line(line, window, cx));
+                                }
+                            } else {
+                                ws.open_file_and_jump(target, line, window, cx);
+                            }
+                        });
+                        return true;
+                    }
+                    false
+                }));
+            });
             panel.on_run_test = Some(Rc::new(move |target, with_debug, window, cx| {
                 let _ = weak_ed_run.update(cx, |ws, cx| {
                     ws.trigger_run_apex_test_target(target, with_debug, window, cx);

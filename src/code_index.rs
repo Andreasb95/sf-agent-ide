@@ -23,6 +23,33 @@ pub struct IndexedReference {
     pub snippet: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct ApexMethodSig {
+    pub name: String,
+    pub return_type: String,
+    pub params_raw: String,
+    pub is_static: bool,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApexFieldSig {
+    pub name: String,
+    pub field_type: String,
+    pub is_static: bool,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApexClassInfo {
+    pub name: String,
+    pub rel_path: String,
+    pub line: usize,
+    pub super_class: Option<String>,
+    pub methods: Vec<ApexMethodSig>,
+    pub fields: Vec<ApexFieldSig>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CodeIndex {
     pub symbols: Vec<IndexedSymbol>,
@@ -30,6 +57,7 @@ pub struct CodeIndex {
     pub by_file: HashMap<String, Vec<usize>>,
     pub dependencies: HashMap<String, Vec<String>>,
     pub docs_and_specs: Vec<String>,
+    pub apex_classes: HashMap<String, ApexClassInfo>,
 }
 
 impl CodeIndex {
@@ -87,6 +115,12 @@ impl CodeIndex {
         let Ok(content) = fs::read_to_string(&abs) else {
             return;
         };
+        if lower.ends_with(".cls")
+            && let Some(info) = parse_apex_class_info(rel_path, &content)
+        {
+            self.apex_classes
+                .insert(info.name.to_ascii_lowercase(), info);
+        }
         let syms = extract_symbols(&content, kind);
         for sym in syms {
             let head = sym
@@ -171,6 +205,27 @@ impl CodeIndex {
                 self.dependencies.insert(f.rel_path.clone(), vec);
             }
         }
+    }
+
+    pub fn find_apex_class(&self, name: &str) -> Option<&ApexClassInfo> {
+        self.apex_classes.get(&name.trim().to_ascii_lowercase())
+    }
+
+    pub fn resolve_apex_method_return_type(&self, class_name: &str, method_name: &str) -> Option<String> {
+        let mut cur = Some(class_name.to_string());
+        for _ in 0..4 {
+            let cls_name = cur?;
+            let cls = self.find_apex_class(&cls_name)?;
+            if let Some(m) = cls
+                .methods
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(method_name))
+            {
+                return Some(m.return_type.clone());
+            }
+            cur = cls.super_class.clone();
+        }
+        None
     }
 
     pub fn find_definitions(&self, symbol: &str) -> Vec<&IndexedSymbol> {
@@ -277,6 +332,120 @@ impl CodeIndex {
     }
 }
 
+pub fn parse_apex_class_info(rel_path: &str, content: &str) -> Option<ApexClassInfo> {
+    let mut class_name = Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let mut class_line = 1usize;
+    let mut super_class: Option<String> = None;
+    let mut methods = Vec::new();
+    let mut fields = Vec::new();
+    let mut brace_depth: usize = 0;
+
+    for (idx, raw) in content.lines().enumerate() {
+        let trimmed = raw.trim();
+        let line_no = idx + 1;
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') || trimmed.starts_with('@') {
+            brace_depth = brace_depth
+                .saturating_add(trimmed.matches('{').count())
+                .saturating_sub(trimmed.matches('}').count());
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if brace_depth == 0 && (lower.contains(" class ") || lower.starts_with("class ") || lower.contains(" interface ") || lower.starts_with("interface ")) {
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            for (i, tok) in tokens.iter().enumerate() {
+                if (tok.eq_ignore_ascii_case("class") || tok.eq_ignore_ascii_case("interface"))
+                    && let Some(name_tok) = tokens.get(i + 1)
+                {
+                    class_name = name_tok.trim_end_matches('{').to_string();
+                    class_line = line_no;
+                }
+                if tok.eq_ignore_ascii_case("extends")
+                    && let Some(sup) = tokens.get(i + 1)
+                {
+                    super_class = Some(sup.trim_end_matches('{').to_string());
+                }
+            }
+        } else if brace_depth == 1 {
+            let is_static = lower.split_whitespace().any(|t| t == "static");
+            if let Some(paren_idx) = trimmed.find('(')
+                && !lower.starts_with("if ")
+                && !lower.starts_with("for ")
+                && !lower.starts_with("while ")
+                && !lower.starts_with("switch ")
+                && !lower.starts_with("catch ")
+            {
+                let before_paren = trimmed[..paren_idx].trim();
+                let parts: Vec<&str> = before_paren.split_whitespace().collect();
+                if let Some(m_name) = parts.last() {
+                    let clean_m = m_name.trim();
+                    let params_raw = trimmed[paren_idx + 1..]
+                        .split(')')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let ret_type = if parts.len() >= 2 {
+                        let candidate = parts[parts.len() - 2];
+                        if matches!(
+                            candidate.to_ascii_lowercase().as_str(),
+                            "public" | "private" | "protected" | "global" | "static" | "virtual" | "override" | "abstract" | "testmethod"
+                        ) {
+                            class_name.clone()
+                        } else {
+                            candidate.to_string()
+                        }
+                    } else {
+                        class_name.clone()
+                    };
+                    if !clean_m.is_empty() {
+                        methods.push(ApexMethodSig {
+                            name: clean_m.to_string(),
+                            return_type: ret_type,
+                            params_raw,
+                            is_static,
+                            line: line_no,
+                        });
+                    }
+                }
+            } else if trimmed.ends_with(';') || trimmed.contains("{ get;") || trimmed.contains("{get;") {
+                let head = trimmed.split(['=', ';', '{']).next().unwrap_or("").trim();
+                let parts: Vec<&str> = head.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    let f_name = parts[parts.len() - 1].to_string();
+                    let f_type = parts[parts.len() - 2].to_string();
+                    if !f_name.is_empty() && !f_type.eq_ignore_ascii_case("return") {
+                        fields.push(ApexFieldSig {
+                            name: f_name,
+                            field_type: f_type,
+                            is_static,
+                            line: line_no,
+                        });
+                    }
+                }
+            }
+        }
+        brace_depth = brace_depth
+            .saturating_add(trimmed.matches('{').count())
+            .saturating_sub(trimmed.matches('}').count());
+    }
+
+    if class_name.is_empty() {
+        return None;
+    }
+    Some(ApexClassInfo {
+        name: class_name,
+        rel_path: rel_path.to_string(),
+        line: class_line,
+        super_class,
+        methods,
+        fields,
+    })
+}
+
 fn recent_git_history(root: &Path, rel_path: &str) -> Option<String> {
     let output = Command::new("git")
         .args(["log", "-n", "4", "--oneline", "--", rel_path])
@@ -332,6 +501,11 @@ mod tests {
         assert!(related.iter().any(|r| r == "classes/AccountServiceTest.cls"));
         let refs = idx.find_references(&tmp, "AccountService", &files, 10);
         assert!(refs.len() >= 2);
+        let cls = idx.find_apex_class("AccountService").unwrap();
+        assert_eq!(cls.methods.len(), 1);
+        assert_eq!(cls.methods[0].name, "sync");
+        assert_eq!(cls.methods[0].return_type, "void");
+        assert!(cls.methods[0].is_static);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

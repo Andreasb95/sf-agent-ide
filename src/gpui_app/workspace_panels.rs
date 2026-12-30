@@ -11,9 +11,9 @@ use gpui_kit::component::{
     dock::{Panel, PanelEvent},
     h_flex,
     input::{
-        CompletionProvider, DocumentRangeSemanticTokensProvider, Editor, EditorState,
-        HoverProvider, Input, InputEvent, InputState, Position, Rope, RopeExt as _, TabSize,
-        default_context_menu,
+        CompletionProvider, DefinitionProvider, DocumentRangeSemanticTokensProvider, Editor,
+        EditorState, HoverProvider, Input, InputEvent, InputState, Position, Rope, RopeExt as _,
+        TabSize, default_context_menu,
     },
     label::Label,
     scroll::ScrollableElement,
@@ -25,6 +25,7 @@ use gpui_kit::*;
 
 use crate::agent::client::{AiProvider, ChatMessage, LlmClient, LlmConfig};
 use crate::agent::session::{AgentMode, SessionStore};
+use crate::code_index::CodeIndex;
 use crate::harness_bridge::BridgeEvent;
 use crate::lsp_dap::{DiagnosticItem, run_local_diagnostics};
 use crate::sf_devtools::run_local_metadata_preflight;
@@ -346,6 +347,7 @@ pub struct EditorPanel {
     pub diagnostics: Vec<DiagnosticItem>,
     pub schema_cache: Arc<OrgSchemaCache>,
     shared_schema_cache: Arc<std::sync::RwLock<Arc<OrgSchemaCache>>>,
+    shared_code_index: Arc<std::sync::RwLock<Arc<CodeIndex>>>,
     soql_suggestions: Option<SoqlSuggestionResult>,
     pub breakpoints: std::collections::BTreeSet<usize>,
     pub line_coverage: Option<crate::test_suite::ClassLineCoverage>,
@@ -392,6 +394,7 @@ impl EditorPanel {
         diagnostics.extend(run_local_metadata_preflight(workspace_root, &file.rel_path, &content));
         let schema_cache = Arc::new(OrgSchemaCache::default());
         let shared_schema_cache = Arc::new(std::sync::RwLock::new(Arc::clone(&schema_cache)));
+        let shared_code_index = Arc::new(std::sync::RwLock::new(Arc::new(CodeIndex::default())));
         let soql_suggestions = if is_soql_capable_path(&file.rel_path) {
             Some(suggest_soql_at_end(&content, &schema_cache))
         } else {
@@ -401,6 +404,7 @@ impl EditorPanel {
         let rel_for_comp = file.rel_path.clone();
         let ws_for_comp = workspace_root.clone();
         let cache_for_comp = Arc::clone(&shared_schema_cache);
+        let idx_for_comp = Arc::clone(&shared_code_index);
         let editor = cx.new(|cx| {
             let mut ed = EditorState::new(window, cx)
                 .language(lang)
@@ -413,11 +417,18 @@ impl EditorPanel {
                 rel_path: rel_for_comp.clone(),
                 workspace_root: ws_for_comp.clone(),
                 schema_cache: Arc::clone(&cache_for_comp),
+                code_index: Arc::clone(&idx_for_comp),
             }));
             ed.lsp_mut().hover_provider = Some(Rc::new(BilleHoverProvider {
+                rel_path: rel_for_comp.clone(),
+                workspace_root: ws_for_comp.clone(),
+                schema_cache: cache_for_comp,
+                code_index: Arc::clone(&idx_for_comp),
+            }));
+            ed.lsp_mut().definition_provider = Some(Rc::new(BilleDefinitionProvider {
                 rel_path: rel_for_comp,
                 workspace_root: ws_for_comp,
-                schema_cache: cache_for_comp,
+                code_index: idx_for_comp,
             }));
             ed.lsp_mut().semantic_tokens_provider = Some(Rc::new(RainbowBracketsProvider));
             ed
@@ -437,11 +448,12 @@ impl EditorPanel {
                 } else {
                     None
                 };
+                this.refresh_editor_diagnostics(cx);
                 cx.notify();
             }
         });
 
-        Self {
+        let panel = Self {
             file,
             editor,
             dirty: false,
@@ -449,6 +461,7 @@ impl EditorPanel {
             diagnostics,
             schema_cache,
             shared_schema_cache,
+            shared_code_index,
             soql_suggestions,
             breakpoints: std::collections::BTreeSet::new(),
             line_coverage: None,
@@ -458,13 +471,21 @@ impl EditorPanel {
             on_save_watch: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub],
-        }
+        };
+        panel.refresh_editor_diagnostics(cx);
+        panel
     }
 
     pub fn set_schema_cache(&mut self, cache: Arc<OrgSchemaCache>) {
         self.schema_cache = Arc::clone(&cache);
         if let Ok(mut guard) = self.shared_schema_cache.write() {
             *guard = cache;
+        }
+    }
+
+    pub fn set_code_index(&mut self, index: Arc<CodeIndex>) {
+        if let Ok(mut guard) = self.shared_code_index.write() {
+            *guard = index;
         }
     }
 
@@ -505,12 +526,26 @@ impl EditorPanel {
     }
 
     pub fn refresh_editor_diagnostics(&self, cx: &mut Context<Self>) {
+        let local_diags = self.diagnostics.clone();
         let cov = self.line_coverage.clone();
         let bps = self.breakpoints.clone();
         let replay = self.active_replay_line;
         self.editor.update(cx, |ed, cx| {
             if let Some(diags) = ed.diagnostics_mut() {
                 diags.clear();
+                for d in &local_diags {
+                    let z = d.line.saturating_sub(1) as u32;
+                    let sev = if d.severity.eq_ignore_ascii_case("error") {
+                        DiagnosticSeverity::Error
+                    } else {
+                        DiagnosticSeverity::Warning
+                    };
+                    diags.push(
+                        Diagnostic::new(Position::new(z, 0)..Position::new(z, 120), d.message.clone())
+                            .with_severity(sev)
+                            .with_source("apex-local"),
+                    );
+                }
                 if let Some(ref c) = cov {
                     for &ln in &c.uncovered {
                         let z = ln.saturating_sub(1) as u32;
@@ -857,6 +892,7 @@ struct BilleCompletionProvider {
     rel_path: String,
     workspace_root: PathBuf,
     schema_cache: Arc<std::sync::RwLock<Arc<OrgSchemaCache>>>,
+    code_index: Arc<std::sync::RwLock<Arc<CodeIndex>>>,
 }
 
 impl CompletionProvider for BilleCompletionProvider {
@@ -896,12 +932,18 @@ impl CompletionProvider for BilleCompletionProvider {
             .read()
             .map(|g| Arc::clone(&*g))
             .unwrap_or_default();
+        let code_idx = self
+            .code_index
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_default();
         let items = build_code_completions(
             &self.rel_path,
             &self.workspace_root,
             &before,
             &full_text,
             &cache,
+            &code_idx,
             replace_range,
         );
         Task::ready(Ok(lsp_types::CompletionResponse::Array(items)))
@@ -1396,18 +1438,30 @@ fn resolve_receiver_chain_type(
     full_text: &str,
     chain: &str,
     schema_cache: &OrgSchemaCache,
+    code_index: &CodeIndex,
 ) -> String {
     let parts: Vec<&str> = chain.split('.').filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return String::new();
     }
-    let base = parts[0];
-    let mut current_type = infer_receiver_type(full_text, base).unwrap_or_else(|| base.to_string());
-    for field in &parts[1..] {
-        if let Some(ft) = resolve_field_apex_type(workspace_root, &current_type, field, schema_cache) {
+    let base_raw = parts[0].split('(').next().unwrap_or(parts[0]);
+    let mut current_type = infer_receiver_type(full_text, base_raw).unwrap_or_else(|| base_raw.to_string());
+    for seg in &parts[1..] {
+        let clean = seg.split('(').next().unwrap_or(seg);
+        if seg.contains('(')
+            && let Some(ret) = code_index.resolve_apex_method_return_type(&current_type, clean)
+        {
+            current_type = ret;
+            continue;
+        }
+        if let Some(ft) = resolve_field_apex_type(workspace_root, &current_type, clean, schema_cache) {
             current_type = ft;
+        } else if let Some(cls) = code_index.find_apex_class(&current_type)
+            && let Some(f) = cls.fields.iter().find(|f| f.name.eq_ignore_ascii_case(clean))
+        {
+            current_type = f.field_type.clone();
         } else {
-            return field.to_string();
+            return clean.to_string();
         }
     }
     current_type
@@ -1417,6 +1471,7 @@ struct BilleHoverProvider {
     rel_path: String,
     workspace_root: PathBuf,
     schema_cache: Arc<std::sync::RwLock<Arc<OrgSchemaCache>>>,
+    code_index: Arc<std::sync::RwLock<Arc<CodeIndex>>>,
 }
 
 impl HoverProvider for BilleHoverProvider {
@@ -1455,6 +1510,11 @@ impl HoverProvider for BilleHoverProvider {
             .read()
             .map(|g| Arc::clone(&*g))
             .unwrap_or_default();
+        let code_idx = self
+            .code_index
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_default();
 
         let mut markdown: Option<String> = None;
 
@@ -1465,18 +1525,32 @@ impl HoverProvider for BilleHoverProvider {
             while chain_start > 0
                 && (bytes[chain_start - 1].is_ascii_alphanumeric()
                     || bytes[chain_start - 1] == b'_'
-                    || bytes[chain_start - 1] == b'.')
+                    || bytes[chain_start - 1] == b'.'
+                    || bytes[chain_start - 1] == b'('
+                    || bytes[chain_start - 1] == b')')
             {
                 chain_start -= 1;
             }
             let chain = &full[chain_start..chain_end];
-            let recv_type = resolve_receiver_chain_type(&self.workspace_root, &full, chain, &cache);
+            let recv_type = resolve_receiver_chain_type(&self.workspace_root, &full, chain, &cache, &code_idx);
 
             if let Some((_, sig, _)) = apex_members_for_type(&recv_type)
                 .iter()
                 .find(|(m, _, _)| *m == word)
             {
                 markdown = Some(format!("```apex\n{sig}\n```\nMember of `{recv_type}`"));
+            } else if let Some(cls) = code_idx.find_apex_class(&recv_type) {
+                if let Some(m) = cls.methods.iter().find(|m| m.name.eq_ignore_ascii_case(word)) {
+                    markdown = Some(format!(
+                        "```apex\n{} {}({})\n```\nDefined in `{}:{}`",
+                        m.return_type, m.name, m.params_raw, cls.rel_path, m.line
+                    ));
+                } else if let Some(f) = cls.fields.iter().find(|f| f.name.eq_ignore_ascii_case(word)) {
+                    markdown = Some(format!(
+                        "```apex\n{} {}\n```\nField in `{}:{}`",
+                        f.field_type, f.name, cls.rel_path, f.line
+                    ));
+                }
             } else if let Some((_, schema)) = cache
                 .sobjects
                 .iter()
@@ -1517,9 +1591,18 @@ impl HoverProvider for BilleHoverProvider {
             markdown = Some(format!("```apex\n{sig}\n```\nDefined in `{}`", self.rel_path));
         }
 
-        // 4. Check SObject in OrgSchemaCache or local variable type
+        // 4. Check project Apex class in CodeIndex, SObject in OrgSchemaCache, or local variable type
         if markdown.is_none() {
-            if let Some(inferred) = infer_receiver_type(&full, word) {
+            if let Some(cls) = code_idx.find_apex_class(word) {
+                markdown = Some(format!(
+                    "**{}** (Apex Class — {} methods, {} fields)\n\n`{}:{}`",
+                    cls.name,
+                    cls.methods.len(),
+                    cls.fields.len(),
+                    cls.rel_path,
+                    cls.line
+                ));
+            } else if let Some(inferred) = infer_receiver_type(&full, word) {
                 markdown = Some(format!("`{inferred} {word}` (local variable)"));
             } else if let Some((name, schema)) = cache
                 .sobjects
@@ -1547,12 +1630,126 @@ impl HoverProvider for BilleHoverProvider {
     }
 }
 
+struct BilleDefinitionProvider {
+    rel_path: String,
+    workspace_root: PathBuf,
+    code_index: Arc<std::sync::RwLock<Arc<CodeIndex>>>,
+}
+
+impl DefinitionProvider for BilleDefinitionProvider {
+    fn definitions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Task<Result<Vec<lsp_types::LocationLink>>> {
+        let len = text.len();
+        let clamped = offset.min(len);
+        let full = text.to_string();
+        let bytes = full.as_bytes();
+        let mut word_start = clamped;
+        while word_start > 0
+            && (bytes[word_start - 1].is_ascii_alphanumeric() || bytes[word_start - 1] == b'_')
+        {
+            word_start -= 1;
+        }
+        let mut word_end = clamped;
+        while word_end < bytes.len()
+            && (bytes[word_end].is_ascii_alphanumeric() || bytes[word_end] == b'_')
+        {
+            word_end += 1;
+        }
+        if word_start >= word_end {
+            return Task::ready(Ok(Vec::new()));
+        }
+        let word = &full[word_start..word_end];
+        let origin_range = Some(lsp_types::Range {
+            start: text.offset_to_position(word_start),
+            end: text.offset_to_position(word_end),
+        });
+
+        let code_idx = self
+            .code_index
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_default();
+
+        let mut target: Option<(String, usize)> = None;
+
+        // 1. Check `Receiver.member`
+        if word_start > 0 && bytes[word_start - 1] == b'.' {
+            let chain_end = word_start - 1;
+            let mut chain_start = chain_end;
+            while chain_start > 0
+                && (bytes[chain_start - 1].is_ascii_alphanumeric()
+                    || bytes[chain_start - 1] == b'_'
+                    || bytes[chain_start - 1] == b'.')
+            {
+                chain_start -= 1;
+            }
+            let base = full[chain_start..chain_end]
+                .split('.')
+                .next()
+                .unwrap_or("");
+            let recv_type = infer_receiver_type(&full, base).unwrap_or_else(|| base.to_string());
+            if let Some(cls) = code_idx.find_apex_class(&recv_type) {
+                if let Some(m) = cls.methods.iter().find(|m| m.name.eq_ignore_ascii_case(word)) {
+                    target = Some((cls.rel_path.clone(), m.line));
+                } else if let Some(f) = cls.fields.iter().find(|f| f.name.eq_ignore_ascii_case(word)) {
+                    target = Some((cls.rel_path.clone(), f.line));
+                }
+            }
+        }
+
+        // 2. Check Apex class or indexed symbol across workspace
+        if target.is_none() {
+            if let Some(cls) = code_idx.find_apex_class(word) {
+                target = Some((cls.rel_path.clone(), cls.line));
+            } else if let Some(sym) = code_idx.find_definitions(word).into_iter().next() {
+                target = Some((sym.rel_path.clone(), sym.line));
+            }
+        }
+
+        // 3. Fallback: method/declaration inside current file
+        if target.is_none() {
+            for (idx, line) in full.lines().enumerate() {
+                let t = line.trim();
+                if (t.contains(&format!(" {word}(")) || t.contains(&format!(" {word} ")) || t.contains(&format!(" {word};")))
+                    && !t.starts_with("//")
+                {
+                    target = Some((self.rel_path.clone(), idx + 1));
+                    break;
+                }
+            }
+        }
+
+        let Some((rel, line_no)) = target else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let abs = self.workspace_root.join(&rel);
+        let uri_str = format!("file:///{}", abs.to_string_lossy().replace('\\', "/"));
+        let Ok(uri) = uri_str.parse::<lsp_types::Uri>() else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let pos = lsp_types::Position::new(line_no.saturating_sub(1) as u32, 0);
+        let range = lsp_types::Range::new(pos, pos);
+        Task::ready(Ok(vec![lsp_types::LocationLink {
+            origin_selection_range: origin_range,
+            target_uri: uri,
+            target_range: range,
+            target_selection_range: range,
+        }]))
+    }
+}
+
 fn build_code_completions(
     rel_path: &str,
     workspace_root: &std::path::Path,
     before_cursor: &str,
     full_text: &str,
     schema_cache: &OrgSchemaCache,
+    code_index: &CodeIndex,
     replace_range: lsp_types::Range,
 ) -> Vec<lsp_types::CompletionItem> {
     use lsp_types::CompletionItemKind as Kind;
@@ -1587,13 +1784,37 @@ fn build_code_completions(
             .map(|i| i + 1)
             .unwrap_or(0);
         let chain = &without_dot[recv_start..];
-        let effective_type = resolve_receiver_chain_type(workspace_root, full_text, chain, schema_cache);
+        let effective_type = resolve_receiver_chain_type(workspace_root, full_text, chain, schema_cache, code_index);
         let q = current_word.to_ascii_lowercase();
 
         for (name, detail, ins) in apex_members_for_type(effective_type.as_str()) {
             if q.is_empty() || name.to_ascii_lowercase().contains(&q) {
                 push_item(mk_completion(name, Kind::METHOD, detail, Some(ins), replace_range));
             }
+        }
+
+        // Include cross-file Apex class methods & fields from CodeIndex (walking super_class)
+        let mut cur_cls_name = Some(effective_type.clone());
+        for _ in 0..4 {
+            let Some(cn) = cur_cls_name else { break };
+            let Some(cls_info) = code_index.find_apex_class(&cn) else { break };
+            for m in &cls_info.methods {
+                if q.is_empty() || m.name.to_ascii_lowercase().contains(&q) {
+                    let sig = format!("{} {}({})", m.return_type, m.name, m.params_raw);
+                    let ins = if m.params_raw.is_empty() {
+                        format!("{}()", m.name)
+                    } else {
+                        format!("{}($0)", m.name)
+                    };
+                    push_item(mk_completion(&m.name, Kind::METHOD, &sig, Some(&ins), replace_range));
+                }
+            }
+            for f in &cls_info.fields {
+                if q.is_empty() || f.name.to_ascii_lowercase().contains(&q) {
+                    push_item(mk_completion(&f.name, Kind::FIELD, &f.field_type, Some(&f.name), replace_range));
+                }
+            }
+            cur_cls_name = cls_info.super_class.clone();
         }
 
         // Also include local custom fields from force-app/**/objects/<SObject>/fields/*.field-meta.xml
@@ -1756,6 +1977,21 @@ fn build_code_completions(
     }
 
     let q = current_word.to_ascii_lowercase();
+
+    // 2b. Cross-file Apex classes from CodeIndex
+    if is_apex {
+        for cls in code_index.apex_classes.values() {
+            if cls.name.to_ascii_lowercase().contains(&q) {
+                push_item(mk_completion(
+                    &cls.name,
+                    Kind::CLASS,
+                    &format!("Apex Class ({})", cls.rel_path),
+                    Some(&cls.name),
+                    replace_range,
+                ));
+            }
+        }
+    }
 
     // 3. Language keywords & standard types
     let keywords: &[(&str, Kind, &str)] = if is_apex {

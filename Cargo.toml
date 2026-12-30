@@ -1,6 +1,6 @@
 [package]
 name = "sf-agent-ide"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Bille's IDE — Agent-first Salesforce & Polyglot IDE built with Rust and GPUI (gpui-kit)"
