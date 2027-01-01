@@ -166,7 +166,7 @@ impl Render for EventStreamPanel {
                             .text_xs()
                             .text_color(teal()),
                     )
-                    .child(div().w(px(220.0)).child(Input::new(&self.search_input).xsmall()))
+                    .child(div().flex_1().min_w(px(140.0)).max_w(px(280.0)).child(Input::new(&self.search_input).xsmall()))
                     .children(EventFilter::ALL_FILTERS.iter().copied().map(|f| {
                         let active = self.filter == f;
                         let mut btn = Button::new(SharedString::from(format!("ev-filter-{}", f.label())))

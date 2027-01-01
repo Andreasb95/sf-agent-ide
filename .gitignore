@@ -1,4 +1,5 @@
 /target/
+/sf-lsp/target/
 /.billes-ide/
 **/*.rs.bk
 *.pdb

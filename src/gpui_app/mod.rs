@@ -1,4 +1,5 @@
 pub mod devtools_panels;
+pub mod sf_lsp_bridge;
 pub mod theme;
 pub mod workspace_panels;
 
@@ -49,7 +50,7 @@ use crate::addons::{
     ADDON_JIRA_CLI, AddonsPanel, JiraStoriesPanel, SETTING_FACTORY_BRIDGE,
 };
 use devtools_panels::{GitCockpitPanel, SfDevToolsPanel, SourceControlPanel};
-use theme::{apply_billes_dark_theme, danger_col, success_col, warning_col};
+use theme::{LayoutTier, apply_billes_dark_theme, danger_col, success_col, warning_col};
 use workspace_panels::{
     AgentChatPanel, EditorDeployOrg, EditorPanel, EditorRetrieveOrg, EditorRunTestClass,
     EditorRunTestDebug, EditorRunTestMethod, EditorToggleBreakpoint, EditorValidateOrg,
@@ -391,6 +392,9 @@ pub struct BilleWorkspace {
     tool_installing: Option<crate::tool_installer::ToolKind>,
     setup_status_message: Option<String>,
     setup_error_message: Option<String>,
+    last_layout_tier: Option<LayoutTier>,
+    sf_lsp: std::sync::Arc<sf_lsp_bridge::SfLspBridge>,
+    _lsp_pump: Task<()>,
     _bridge_pump: Task<()>,
 }
 
@@ -774,8 +778,18 @@ impl BilleWorkspace {
         let mut active_editor_path = None;
         let mut center_tabs = DockLayout::tabs();
 
+        let sf_lsp = std::sync::Arc::new(sf_lsp_bridge::SfLspBridge::new(workspace_root.clone()));
+
         if let Some(wf) = initial_file {
-            let ed = cx.new(|cx| EditorPanel::new(&workspace_root, wf.clone(), window, cx));
+            let ed = cx.new(|cx| {
+                EditorPanel::new(
+                    &workspace_root,
+                    wf.clone(),
+                    Some(std::sync::Arc::clone(&sf_lsp)),
+                    window,
+                    cx,
+                )
+            });
             let diags = ed.read(cx).diagnostics.clone();
             problems.update(cx, |p, cx| {
                 p.items = diags;
@@ -881,6 +895,50 @@ impl BilleWorkspace {
         }
 
         let bridge_pump = Self::spawn_bridge_pump(rx, window, cx);
+        let lsp_pump = {
+            let lsp_ref = std::sync::Arc::clone(&sf_lsp);
+            cx.spawn(async move |weak, cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let updates = lsp_ref.poll_diagnostics();
+                if updates.is_empty() {
+                    continue;
+                }
+                let ok = weak.update(cx, |ws, cx| {
+                    for (norm_uri, diags) in updates {
+                        for (path, weak_ed) in &ws.open_editors {
+                            let ed_uri = sf_lsp_bridge::SfLspBridge::normalize_uri(
+                                &crate::lsp_dap::path_to_file_uri(path),
+                            );
+                            if ed_uri == norm_uri
+                                && let Some(ed) = weak_ed.upgrade()
+                            {
+                                ed.update(cx, |panel, cx| {
+                                    panel.lsp_diagnostics = diags.clone();
+                                    panel.refresh_editor_diagnostics(cx);
+                                });
+                            }
+                        }
+                    }
+                    ws.problems.update(cx, |p, cx| {
+                        let mut merged = Vec::new();
+                        for weak_ed in ws.open_editors.values() {
+                            if let Some(ed) = weak_ed.upgrade() {
+                                let rd = ed.read(cx);
+                                merged.extend(rd.diagnostics.clone());
+                                merged.extend(rd.lsp_diagnostics.clone());
+                            }
+                        }
+                        p.items = merged;
+                        cx.notify();
+                    });
+                });
+                if ok.is_err() {
+                    break;
+                }
+            })
+        };
 
         {
             let tx_tools = tx.clone();
@@ -958,6 +1016,9 @@ impl BilleWorkspace {
             tool_installing: None,
             setup_status_message: None,
             setup_error_message: None,
+            last_layout_tier: None,
+            sf_lsp,
+            _lsp_pump: lsp_pump,
             _bridge_pump: bridge_pump,
         }
     }
@@ -1117,6 +1178,7 @@ impl BilleWorkspace {
                 }
                 self.agent_chat.update(cx, |chat, cx| {
                     chat.busy = false;
+                    chat.run_started = None;
                     chat.sessions.save_for_workspace(&chat.workspace_root);
                     cx.notify();
                 });
@@ -1415,7 +1477,8 @@ impl BilleWorkspace {
         let weak_ed_cov = cx.weak_entity();
         let weak_ed_watch = cx.weak_entity();
         let weak_ed_goto = cx.weak_entity();
-        let ed = cx.new(|cx| EditorPanel::new(&self.workspace_root, wf.clone(), window, cx));
+        let sf_lsp_opt = Some(std::sync::Arc::clone(&self.sf_lsp));
+        let ed = cx.new(|cx| EditorPanel::new(&self.workspace_root, wf.clone(), sf_lsp_opt, window, cx));
         ed.update(cx, |panel, cx| {
             panel.set_schema_cache(cache);
             panel.set_code_index(code_idx);
@@ -2907,8 +2970,40 @@ impl BilleWorkspace {
 }
 
 impl Render for BilleWorkspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let tier = LayoutTier::from_width(window.viewport_size().width);
+        if self.last_layout_tier != Some(tier) {
+            self.last_layout_tier = Some(tier);
+            let dock_area = self.dock_area.clone();
+            window.defer(cx, move |window, cx| {
+                dock_area.update(cx, |area, cx| match tier {
+                    LayoutTier::Narrow => {
+                        if area.is_dock_open(DockPlacement::Right) {
+                            area.toggle_dock(DockPlacement::Right, window, cx);
+                        }
+                        if area.is_dock_open(DockPlacement::Bottom) {
+                            area.toggle_dock(DockPlacement::Bottom, window, cx);
+                        }
+                        area.set_dock_size(DockPlacement::Left, px(220.0), window, cx);
+                    }
+                    LayoutTier::Medium => {
+                        if !area.is_dock_open(DockPlacement::Left) {
+                            area.toggle_dock(DockPlacement::Left, window, cx);
+                        }
+                        area.set_dock_size(DockPlacement::Left, px(260.0), window, cx);
+                        area.set_dock_size(DockPlacement::Right, px(340.0), window, cx);
+                    }
+                    LayoutTier::Wide => {
+                        if !area.is_dock_open(DockPlacement::Left) {
+                            area.toggle_dock(DockPlacement::Left, window, cx);
+                        }
+                        area.set_dock_size(DockPlacement::Left, px(280.0), window, cx);
+                        area.set_dock_size(DockPlacement::Right, px(400.0), window, cx);
+                    }
+                });
+            });
+        }
         let ws_name = self
             .workspace_root
             .file_name()
@@ -3083,11 +3178,16 @@ impl Render for BilleWorkspace {
                 TitleBar::new().child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_2()
                         .items_center()
                         .justify_between()
                         .px_3()
                         .child(
                             h_flex()
+                                .min_w_0()
+                                .flex_wrap()
                                 .gap_2()
                                 .items_center()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3426,7 +3526,9 @@ impl Render for BilleWorkspace {
                         .absolute()
                         .bottom(px(36.0))
                         .right(px(16.0))
-                        .w(px(400.0))
+                        .w_full()
+                        .max_w(px(400.0))
+                        .min_w(px(220.0))
                         .gap_2()
                         .p_3()
                         .rounded_md()

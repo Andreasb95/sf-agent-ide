@@ -274,6 +274,88 @@ impl LlmClient {
         }
     }
 
+    /// Fetch the models actually available for the configured provider.
+    pub fn list_models(config: &LlmConfig) -> Result<Vec<String>, String> {
+        let agent = Self::http_agent();
+        let base = config.effective_base_url().to_string();
+        let key_err = || format!("Missing API key for {}", config.provider.label());
+        let get_json = |req: ureq::Request| -> Result<Value, String> {
+            req.call()
+                .map_err(format_ureq_err)?
+                .into_json::<Value>()
+                .map_err(|e| format!("Invalid JSON: {e}"))
+        };
+        let mut out: Vec<String> = match config.provider {
+            AiProvider::OpenAi => {
+                let key = config.resolve_api_key().ok_or_else(key_err)?;
+                let v = get_json(
+                    agent
+                        .get(&format!("{base}/models"))
+                        .set("Authorization", &format!("Bearer {key}")),
+                )?;
+                const SKIP: &[&str] = &[
+                    "embedding", "whisper", "tts", "dall-e", "moderation", "audio",
+                    "realtime", "image", "transcribe", "davinci", "babbage",
+                ];
+                v["data"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|m| m["id"].as_str())
+                            .filter(|id| !SKIP.iter().any(|s| id.contains(s)))
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            AiProvider::Anthropic => {
+                let key = config.resolve_api_key().ok_or_else(key_err)?;
+                let v = get_json(
+                    agent
+                        .get(&format!("{base}/models?limit=100"))
+                        .set("x-api-key", &key)
+                        .set("anthropic-version", "2023-06-01"),
+                )?;
+                v["data"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|m| m["id"].as_str()).map(String::from).collect())
+                    .unwrap_or_default()
+            }
+            AiProvider::Gemini => {
+                let key = config.resolve_api_key().ok_or_else(key_err)?;
+                let v = get_json(agent.get(&format!("{base}/models?pageSize=200&key={key}")))?;
+                v["models"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter(|m| {
+                                m["supportedGenerationMethods"]
+                                    .as_array()
+                                    .map(|g| g.iter().any(|x| x == "generateContent"))
+                                    .unwrap_or(false)
+                            })
+                            .filter_map(|m| m["name"].as_str())
+                            .map(|n| n.trim_start_matches("models/").to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            AiProvider::Ollama => {
+                let v = get_json(agent.get(&format!("{base}/api/tags")))?;
+                v["models"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|m| m["name"].as_str()).map(String::from).collect())
+                    .unwrap_or_default()
+            }
+            AiProvider::CliHarness => {
+                return Err("CLI Harness has no model list".to_string());
+            }
+        };
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     pub fn test_connection(config: &LlmConfig) -> Result<String, String> {
         if config.provider == AiProvider::CliHarness {
             return Ok("CLI Harness selected (local node dist/cli.js fallback)".to_string());

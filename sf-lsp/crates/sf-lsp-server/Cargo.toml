@@ -1,0 +1,23 @@
+[package]
+name = "sf-lsp-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sf-lsp"
+path = "src/main.rs"
+
+[dependencies]
+sf-lsp-parser.workspace = true
+sf-lsp-index.workspace = true
+sf-lsp-analysis.workspace = true
+tower-lsp.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+rayon.workspace = true
+dashmap.workspace = true
+ropey.workspace = true
+tree-sitter.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

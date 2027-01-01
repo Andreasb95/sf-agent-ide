@@ -58,8 +58,8 @@ impl LanguageRegistry {
         Self {
             languages: vec![
                 // Salesforce
-                def("apex", "Apex", "Salesforce", vec!["cls", "trigger", "apex"], "tree-sitter-apex", Some("apex-jorje-lsp"), vec!["--stdio"], Some("prettier-plugin-apex")),
-                def("soql", "SOQL / SOSL", "Salesforce", vec!["soql", "sosl"], "tree-sitter-soql", None, vec![], None),
+                def("apex", "Apex", "Salesforce", vec!["cls", "trigger", "apex"], "tree-sitter-apex", Some("sf-lsp"), vec![], Some("prettier-plugin-apex")),
+                def("soql", "SOQL / SOSL", "Salesforce", vec!["soql", "sosl"], "tree-sitter-soql", Some("sf-lsp"), vec![], None),
                 // Web
                 def("typescript", "TypeScript / LWC", "Web", vec!["ts", "tsx"], "tree-sitter-typescript", Some("typescript-language-server"), vec!["--stdio"], Some("prettier")),
                 def("javascript", "JavaScript", "Web", vec!["js", "jsx", "mjs", "cjs"], "tree-sitter-javascript", Some("typescript-language-server"), vec!["--stdio"], Some("prettier")),

@@ -17,7 +17,7 @@ use super::harness_updater::{
 };
 use super::protocol::HarnessCommand;
 use super::store::{HarnessStore, StoreUiAction};
-use crate::gpui_app::theme::{danger_col, success_col, teal, warning_col};
+use crate::gpui_app::theme::{LayoutTier, danger_col, success_col, teal, ui_theme, warning_col};
 
 const DEFAULT_PROVIDERS: &[&str] = &["auto", "gemini", "anthropic", "openai", "copilot"];
 const DEFAULT_MODELS: &[&str] = &[
@@ -175,8 +175,10 @@ impl Panel for ConfigSandboxPanel {
 }
 
 impl Render for ConfigSandboxPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let t = ui_theme();
+        let is_narrow = LayoutTier::from_width(window.viewport_size().width) == LayoutTier::Narrow;
         let state = self.store.read(cx).state.clone();
         let cfg = state.config.clone();
 
@@ -294,17 +296,17 @@ impl Render for ConfigSandboxPanel {
 
         v_flex()
             .size_full()
-            .bg(theme.background)
+            .bg(t.bg_base)
             // Top Header
             .child(
                 h_flex()
-                    .px_4()
-                    .py_2p5()
+                    .px(t.pad_x)
+                    .py(t.pad_y)
                     .justify_between()
                     .items_center()
                     .border_b_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar)
+                    .border_color(t.border_subtle)
+                    .bg(t.bg_panel)
                     .child(
                         h_flex()
                             .gap_2()
@@ -567,30 +569,26 @@ impl Render for ConfigSandboxPanel {
                         )
                     }),
             )
-            // Two-column configuration body
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_3()
-                    .p_3()
-                    // Left Column: Models & Routing
+            // Two-column configuration body (stacks vertically on narrow viewports)
+            .child({
+                let left_col = v_flex()
+                    .when(!is_narrow, |d| d.flex_1().h_full())
+                    .min_w_0()
+                    .max_w(t.max_prose_width)
+                    .px(t.pad_x)
+                    .py(t.pad_y)
+                    .gap(t.section_gap)
+                    .rounded_md()
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.bg_panel)
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .h_full()
-                            .p_3()
-                            .gap_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.sidebar)
-                            .overflow_y_scrollbar()
-                            .child(
-                                Label::new("MODELS & ROUTING")
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(teal()),
+                                div()
+                                    .text_size(t.header_size)
+                                    .font_weight(t.header_weight)
+                                    .line_height(t.header_line_height)
+                                    .text_color(t.accent_teal)
+                                    .child("Models & Routing"),
                             )
                             .child(
                                 v_flex()
@@ -710,25 +708,26 @@ impl Render for ConfigSandboxPanel {
                                                     .text_color(theme.muted_foreground)
                                             }))
                                     })),
-                            ),
-                    )
-                    // Right Column: Sandbox & Guardrails
+                            )
+                    ;
+                let right_col = v_flex()
+                    .when(!is_narrow, |d| d.flex_1().h_full())
+                    .min_w_0()
+                    .max_w(t.max_prose_width)
+                    .px(t.pad_x)
+                    .py(t.pad_y)
+                    .gap(t.section_gap)
+                    .rounded_md()
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.bg_panel)
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .h_full()
-                            .p_3()
-                            .gap_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.sidebar)
-                            .overflow_y_scrollbar()
-                            .child(
-                                Label::new("SANDBOX & EXECUTION ISOLATION")
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(warning_col()),
+                                div()
+                                    .text_size(t.header_size)
+                                    .font_weight(t.header_weight)
+                                    .line_height(t.header_line_height)
+                                    .text_color(t.warning)
+                                    .child("Sandbox & Execution Isolation"),
                             )
                             .child(
                                 v_flex()
@@ -812,8 +811,32 @@ impl Render for ConfigSandboxPanel {
                                         .text_xs()
                                         .text_color(theme.muted_foreground),
                                     ),
-                            ),
-                    ),
-            )
+                            )
+                ;
+                if is_narrow {
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .gap(t.section_gap)
+                        .px(t.pad_x)
+                        .py(t.pad_y)
+                        .overflow_y_scrollbar()
+                        .child(left_col)
+                        .child(right_col)
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .gap(t.section_gap)
+                        .px(t.pad_x)
+                        .py(t.pad_y)
+                        .child(left_col.overflow_y_scrollbar())
+                        .child(right_col.overflow_y_scrollbar())
+                        .into_any_element()
+                }
+            })
     }
 }

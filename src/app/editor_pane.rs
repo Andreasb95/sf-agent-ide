@@ -5,6 +5,34 @@ use crate::editor::{
 };
 
 impl SfAgentIdeApp {
+    pub(super) fn find_sf_lsp_bin() -> Option<PathBuf> {
+        if let Ok(env_bin) = std::env::var("SF_LSP_BIN") {
+            let p = PathBuf::from(env_bin);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let exe_name = if cfg!(windows) { "sf-lsp.exe" } else { "sf-lsp" };
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for candidate in [
+            manifest_dir.join("sf-lsp").join("target").join("release").join(exe_name),
+            manifest_dir.join("sf-lsp").join("target").join("debug").join(exe_name),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     pub(super) fn find_apex_lsp_jar() -> Option<PathBuf> {
         if let Ok(env_jar) = std::env::var("APEX_LSP_JAR") {
             let p = PathBuf::from(env_jar);
@@ -56,20 +84,28 @@ impl SfAgentIdeApp {
                 let direct = LspClient::spawn(cmd, &lang.server_args, &self.workspace_root);
                 let result = match direct {
                     Ok(client) => Ok((client, cmd.to_string())),
-                    Err(err) if lang_id == "apex" => {
-                        if let Some(jar_path) = Self::find_apex_lsp_jar() {
-                            let jar_str = jar_path.to_string_lossy().to_string();
-                            let args = [
-                                "-Xmx2048M",
-                                "-Ddebug.internal.errors=true",
-                                "-Ddebug.semantic.errors=false",
-                                "-Ddebug.completion.statistics=false",
-                                "-Dlwc.typegeneration.disabled=true",
-                                "-jar",
-                                jar_str.as_str(),
-                            ];
-                            LspClient::spawn("java", &args, &self.workspace_root)
-                                .map(|c| (c, "java -jar apex-jorje-lsp.jar".to_string()))
+                    Err(err) if lang_id == "apex" || lang_id == "soql" => {
+                        if let Some(sf_bin) = Self::find_sf_lsp_bin() {
+                            let sf_str = sf_bin.to_string_lossy().to_string();
+                            LspClient::spawn(&sf_str, &[], &self.workspace_root)
+                                .map(|c| (c, sf_str))
+                        } else if lang_id == "apex" {
+                            if let Some(jar_path) = Self::find_apex_lsp_jar() {
+                                let jar_str = jar_path.to_string_lossy().to_string();
+                                let args = [
+                                    "-Xmx2048M",
+                                    "-Ddebug.internal.errors=true",
+                                    "-Ddebug.semantic.errors=false",
+                                    "-Ddebug.completion.statistics=false",
+                                    "-Dlwc.typegeneration.disabled=true",
+                                    "-jar",
+                                    jar_str.as_str(),
+                                ];
+                                LspClient::spawn("java", &args, &self.workspace_root)
+                                    .map(|c| (c, "java -jar apex-jorje-lsp.jar".to_string()))
+                            } else {
+                                Err(err)
+                            }
                         } else {
                             Err(err)
                         }

@@ -106,7 +106,7 @@ impl Render for QuarantineInspectorPanel {
             .child(
                 // Left list of quarantined items
                 v_flex()
-                    .w(px(300.0))
+                    .flex_1().min_w(px(180.0)).max_w(px(320.0))
                     .h_full()
                     .border_r_1()
                     .border_color(theme.border)

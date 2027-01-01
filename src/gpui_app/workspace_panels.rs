@@ -16,6 +16,7 @@ use gpui_kit::component::{
         TabSize, default_context_menu,
     },
     label::Label,
+    menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement,
     tree::{TreeItem, TreeState, tree},
     v_flex,
@@ -36,7 +37,7 @@ use crate::workspace::{
     ExplorerNode, SfFileKind, WorkspaceFile, build_explorer_tree_with_options,
 };
 
-use super::theme::{cobalt, danger_col, success_col, teal, warning_col};
+use super::theme::{UiTheme, cobalt, danger_col, success_col, teal, ui_theme, warning_col};
 
 actions!(
     billes_editor,
@@ -179,21 +180,29 @@ impl Panel for ExplorerPanel {
 impl Render for ExplorerPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let t = ui_theme();
         let file_index = Rc::clone(&self.file_index);
         let on_open_file = std::rc::Rc::clone(&self.on_open_file);
 
         v_flex()
             .size_full()
-            .bg(theme.sidebar)
+            .bg(t.bg_panel)
             .child(
                 h_flex()
-                    .px_3()
-                    .py_2()
+                    .px(t.pad_x)
+                    .py(t.pad_y)
                     .justify_between()
                     .items_center()
                     .border_b_1()
-                    .border_color(theme.border)
-                    .child(Label::new("EXPLORER").text_xs().font_semibold().text_color(theme.muted_foreground))
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .text_size(t.header_size)
+                            .font_weight(t.header_weight)
+                            .line_height(t.header_line_height)
+                            .text_color(t.text_primary)
+                            .child("Explorer"),
+                    )
                     .child(
                         h_flex()
                             .gap_1()
@@ -345,9 +354,11 @@ pub struct EditorPanel {
     pub dirty: bool,
     pub is_active_tab: bool,
     pub diagnostics: Vec<DiagnosticItem>,
+    pub lsp_diagnostics: Vec<DiagnosticItem>,
     pub schema_cache: Arc<OrgSchemaCache>,
     shared_schema_cache: Arc<std::sync::RwLock<Arc<OrgSchemaCache>>>,
     shared_code_index: Arc<std::sync::RwLock<Arc<CodeIndex>>>,
+    sf_lsp: Option<Arc<super::sf_lsp_bridge::SfLspBridge>>,
     soql_suggestions: Option<SoqlSuggestionResult>,
     pub breakpoints: std::collections::BTreeSet<usize>,
     pub line_coverage: Option<crate::test_suite::ClassLineCoverage>,
@@ -385,10 +396,18 @@ impl EditorPanel {
     pub fn new(
         workspace_root: &PathBuf,
         file: WorkspaceFile,
+        sf_lsp: Option<Arc<super::sf_lsp_bridge::SfLspBridge>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let content = std::fs::read_to_string(&file.abs_path).unwrap_or_default();
+        if let Some(ref bridge) = sf_lsp {
+            bridge.notify_open_or_change(&file.abs_path, &file.rel_path, &content);
+        }
+        let lsp_diagnostics = sf_lsp
+            .as_ref()
+            .map(|b| b.diagnostics_for_path(&file.abs_path))
+            .unwrap_or_default();
         let lang = language_for_file(&file);
         let mut diagnostics = run_local_diagnostics(&file.rel_path, &content);
         diagnostics.extend(run_local_metadata_preflight(workspace_root, &file.rel_path, &content));
@@ -436,10 +455,14 @@ impl EditorPanel {
 
         let ws_root = workspace_root.clone();
         let rel_path = file.rel_path.clone();
+        let abs_path = file.abs_path.clone();
         let sub = cx.subscribe_in(&editor, window, move |this, ed, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.dirty = true;
                 let text = ed.read(cx).value().to_string();
+                if let Some(ref bridge) = this.sf_lsp {
+                    bridge.notify_open_or_change(&abs_path, &rel_path, &text);
+                }
                 let mut diags = run_local_diagnostics(&rel_path, &text);
                 diags.extend(run_local_metadata_preflight(&ws_root, &rel_path, &text));
                 this.diagnostics = diags;
@@ -459,9 +482,11 @@ impl EditorPanel {
             dirty: false,
             is_active_tab: true,
             diagnostics,
+            lsp_diagnostics,
             schema_cache,
             shared_schema_cache,
             shared_code_index,
+            sf_lsp,
             soql_suggestions,
             breakpoints: std::collections::BTreeSet::new(),
             line_coverage: None,
@@ -527,6 +552,7 @@ impl EditorPanel {
 
     pub fn refresh_editor_diagnostics(&self, cx: &mut Context<Self>) {
         let local_diags = self.diagnostics.clone();
+        let lsp_diags = self.lsp_diagnostics.clone();
         let cov = self.line_coverage.clone();
         let bps = self.breakpoints.clone();
         let replay = self.active_replay_line;
@@ -544,6 +570,19 @@ impl EditorPanel {
                         Diagnostic::new(Position::new(z, 0)..Position::new(z, 120), d.message.clone())
                             .with_severity(sev)
                             .with_source("apex-local"),
+                    );
+                }
+                for d in &lsp_diags {
+                    let z = d.line.saturating_sub(1) as u32;
+                    let sev = if d.severity.eq_ignore_ascii_case("error") {
+                        DiagnosticSeverity::Error
+                    } else {
+                        DiagnosticSeverity::Warning
+                    };
+                    diags.push(
+                        Diagnostic::new(Position::new(z, 0)..Position::new(z, 120), d.message.clone())
+                            .with_severity(sev)
+                            .with_source("sf-lsp"),
                     );
                 }
                 if let Some(ref c) = cov {
@@ -2537,23 +2576,37 @@ impl Panel for ProblemsPanel {
     }
 }
 impl Render for ProblemsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+    fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = ui_theme();
         v_flex()
             .size_full()
-            .p_3()
-            .gap_1()
+            .bg(t.bg_panel)
+            .px(t.pad_x)
+            .py(t.pad_y)
+            .gap(px(8.0))
             .overflow_y_scrollbar()
-            .when(self.items.is_empty(), |el| {
-                el.child(Label::new("No problems detected in open buffers.").text_color(success_col()).text_xs())
-            })
-            .children(self.items.iter().map(|d| {
-                let col = if d.severity == "error" { danger_col() } else { warning_col() };
-                Label::new(format!("[{}] {}:{} — {}", d.severity, d.file, d.line, d.message))
-                    .text_xs()
-                    .text_color(col)
-            }))
-            .bg(theme.sidebar)
+            .child(
+                v_flex()
+                    .max_w(t.max_prose_width)
+                    .gap(px(8.0))
+                    .when(self.items.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(t.secondary_size)
+                                .line_height(t.secondary_line_height)
+                                .text_color(t.success)
+                                .child("No problems detected in open buffers."),
+                        )
+                    })
+                    .children(self.items.iter().map(|d| {
+                        let col = if d.severity == "error" { t.danger } else { t.warning };
+                        div()
+                            .text_size(t.secondary_size)
+                            .line_height(t.secondary_line_height)
+                            .text_color(col)
+                            .child(format!("[{}] {}:{} — {}", d.severity, d.file, d.line, d.message))
+                    })),
+            )
     }
 }
 
@@ -3111,7 +3164,7 @@ impl Render for TestSuitePanel {
                     .items_center()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(div().w(px(180.0)).child(Input::new(&self.filter_input).xsmall()))
+                    .child(div().flex_1().min_w(px(120.0)).max_w(px(240.0)).child(Input::new(&self.filter_input).xsmall()))
                     .child(
                         Button::new("flt-fw-all")
                             .xsmall()
@@ -3472,11 +3525,67 @@ pub struct AgentChatPanel {
     pub prompt_input: Entity<InputState>,
     pub tx: Sender<BridgeEvent>,
     pub busy: bool,
+    pub run_started: Option<std::time::Instant>,
+    pub models: Vec<(AiProvider, String)>,
+    pub models_loading: bool,
+    pub models_error: Option<String>,
+    scroll_handle: ScrollHandle,
+    last_scroll_key: (usize, usize, bool),
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl AgentChatPanel {
+    /// Query the provider for the models that are really available.
+    pub fn fetch_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.models_loading = true;
+        self.models_error = None;
+        cx.notify();
+        // Probe every provider; only those that are set up and respond are kept.
+        let current = self.llm_config.clone();
+        let cfgs: Vec<LlmConfig> = AiProvider::all()
+            .into_iter()
+            .filter(|p| *p != AiProvider::CliHarness)
+            .map(|p| {
+                if p == current.provider {
+                    current.clone()
+                } else {
+                    LlmConfig {
+                        provider: p,
+                        model: p.default_model().to_string(),
+                        base_url: p.default_base_url().to_string(),
+                        api_key_env: p.default_key_env().to_string(),
+                        session_api_key: String::new(),
+                    }
+                }
+            })
+            .collect();
+        cx.spawn_in(window, async move |weak_this, window| {
+            let found = window
+                .background_executor()
+                .spawn(async move {
+                    let handles: Vec<_> = cfgs
+                        .into_iter()
+                        .map(|c| std::thread::spawn(move || (c.provider, LlmClient::list_models(&c))))
+                        .collect();
+                    let mut out: Vec<(AiProvider, String)> = Vec::new();
+                    for h in handles {
+                        if let Ok((p, Ok(list))) = h.join() {
+                            out.extend(list.into_iter().map(|m| (p, m)));
+                        }
+                    }
+                    out
+                })
+                .await;
+            let _ = weak_this.update(window, |this, cx| {
+                this.models_loading = false;
+                this.models = found;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn new(
         workspace_root: PathBuf,
         selected_org: String,
@@ -3492,7 +3601,7 @@ impl AgentChatPanel {
                 this.dispatch(window, cx);
             }
         });
-        Self {
+        let mut this = Self {
             workspace_root,
             selected_org,
             sessions,
@@ -3500,9 +3609,17 @@ impl AgentChatPanel {
             prompt_input,
             tx,
             busy: false,
+            run_started: None,
+            models: Vec::new(),
+            models_loading: false,
+            models_error: None,
+            scroll_handle: ScrollHandle::new(),
+            last_scroll_key: (0, 0, false),
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub],
-        }
+        };
+        this.fetch_models(window, cx);
+        this
     }
 
     pub fn dispatch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3514,7 +3631,27 @@ impl AgentChatPanel {
         self.sessions.active_mut().messages.push(("User".to_string(), prompt.clone()));
         self.sessions.save_for_workspace(&self.workspace_root);
         self.busy = true;
+        self.run_started = Some(std::time::Instant::now());
         cx.notify();
+        // Tick so the elapsed timer / thinking indicator stays live.
+        cx.spawn_in(window, async move |weak_this, window| {
+            loop {
+                window
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(400))
+                    .await;
+                let keep = weak_this
+                    .update(window, |this, cx| {
+                        cx.notify();
+                        this.busy
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         let cfg = self.llm_config.clone();
         let tx = self.tx.clone();
@@ -3551,24 +3688,185 @@ impl Panel for AgentChatPanel {
     }
 }
 
+fn render_inline_line(line: &str, mono_font: &SharedString, t: &UiTheme) -> AnyElement {
+    if !line.contains('`') {
+        return div()
+            .text_size(t.body_size)
+            .line_height(t.body_line_height)
+            .font_weight(t.body_weight)
+            .text_color(t.text_primary)
+            .child(line.to_string())
+            .into_any_element();
+    }
+    let mut row = h_flex().flex_wrap().items_baseline().gap_x(px(4.0)).gap_y(px(2.0));
+    for (idx, part) in line.split('`').enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx % 2 == 1 {
+            row = row.child(
+                div()
+                    .bg(t.inline_code_bg)
+                    .rounded(px(4.0))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .font_family(mono_font.clone())
+                    .text_size(t.mono_size)
+                    .line_height(t.mono_line_height)
+                    .text_color(t.text_primary)
+                    .child(part.to_string()),
+            );
+        } else {
+            for word in part.split_whitespace() {
+                row = row.child(
+                    div()
+                        .text_size(t.body_size)
+                        .line_height(t.body_line_height)
+                        .font_weight(t.body_weight)
+                        .text_color(t.text_primary)
+                        .child(word.to_string()),
+                );
+            }
+        }
+    }
+    row.into_any_element()
+}
+
+fn render_chat_prose(text: &str, mono_font: &SharedString, t: &UiTheme) -> AnyElement {
+    let mut col = v_flex().gap(px(8.0));
+    let mut in_code = false;
+    let mut code_lang = String::new();
+    let mut code_lines: Vec<&str> = Vec::new();
+    let mut para_lines: Vec<&str> = Vec::new();
+
+    let flush_para = |col: Div, lines: &mut Vec<&str>| -> Div {
+        if lines.is_empty() {
+            return col;
+        }
+        let mut next = col;
+        for line in lines.drain(..) {
+            let trimmed = line.trim_end();
+            if !trimmed.is_empty() {
+                next = next.child(render_inline_line(trimmed, mono_font, t));
+            }
+        }
+        next
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if in_code {
+                let code_body = code_lines.join("\n");
+                let mut block = v_flex()
+                    .bg(t.bg_base)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .rounded(px(6.0))
+                    .p(px(12.0))
+                    .gap(px(6.0))
+                    .overflow_x_scrollbar();
+                if !code_lang.is_empty() {
+                    block = block.child(
+                        div()
+                            .text_size(t.tertiary_size)
+                            .line_height(t.tertiary_line_height)
+                            .text_color(t.text_muted)
+                            .child(code_lang.clone()),
+                    );
+                }
+                block = block.child(
+                    div()
+                        .font_family(mono_font.clone())
+                        .text_size(t.mono_size)
+                        .line_height(t.mono_line_height)
+                        .text_color(t.text_primary)
+                        .child(code_body),
+                );
+                col = col.child(block);
+                code_lines.clear();
+                code_lang.clear();
+                in_code = false;
+            } else {
+                col = flush_para(col, &mut para_lines);
+                code_lang = rest.trim().to_string();
+                in_code = true;
+            }
+        } else if in_code {
+            code_lines.push(line);
+        } else {
+            para_lines.push(line);
+        }
+    }
+
+    if in_code && !code_lines.is_empty() {
+        col = col.child(
+            v_flex()
+                .bg(t.bg_base)
+                .border_1()
+                .border_color(t.border_subtle)
+                .rounded(px(6.0))
+                .p(px(12.0))
+                .overflow_x_scrollbar()
+                .child(
+                    div()
+                        .font_family(mono_font.clone())
+                        .text_size(t.mono_size)
+                        .line_height(t.mono_line_height)
+                        .text_color(t.text_primary)
+                        .child(code_lines.join("\n")),
+                ),
+        );
+    } else {
+        col = flush_para(col, &mut para_lines);
+    }
+
+    col.into_any_element()
+}
+
 impl Render for AgentChatPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let t = ui_theme();
+        let mono_font = theme.mono_font_family.clone();
         let mode = self.sessions.active().mode;
         let messages = self.sessions.active().messages.clone();
+        let input_focused = self.prompt_input.read(cx).focus_handle(cx).is_focused(window);
+        let scroll_key = (
+            messages.len(),
+            messages.last().map(|(_, t)| t.len()).unwrap_or(0),
+            self.busy,
+        );
+        if scroll_key != self.last_scroll_key {
+            self.last_scroll_key = scroll_key;
+            self.scroll_handle.scroll_to_bottom();
+        }
 
         v_flex()
             .size_full()
-            .bg(theme.sidebar)
+            .bg(t.bg_panel)
+            .text_color(t.text_primary)
             .child(
                 h_flex()
-                    .px_3()
-                    .py_2()
+                    .px(t.pad_x)
+                    .py(t.pad_y)
+                    .gap_2()
+                    .flex_wrap()
                     .justify_between()
                     .items_center()
                     .border_b_1()
-                    .border_color(theme.border)
-                    .child(Label::new("AGENT CHAT").text_xs().font_semibold())
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(t.header_size)
+                            .font_weight(t.header_weight)
+                            .line_height(t.header_line_height)
+                            .text_color(t.text_primary)
+                            .child("Agent Chat"),
+                    )
                     .child(
                         h_flex()
                             .gap_1()
@@ -3591,21 +3889,34 @@ impl Render for AgentChatPanel {
             )
             .child(
                 v_flex()
+                    .id("agent-chat-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
-                    .p_3()
-                    .gap_2()
-                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .p(px(12.0))
+                    .gap(px(16.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .vertical_scrollbar(&self.scroll_handle)
                     .when(messages.is_empty(), |el| {
                         el.child(
                             v_flex()
-                                .py_6()
-                                .gap_2()
+                                .py(px(24.0))
+                                .px(t.pad_x)
+                                .gap(px(12.0))
                                 .items_center()
-                                .child(Label::new("Ready for Apex, LWC, SOQL, or Flow tasks").text_xs().text_color(theme.muted_foreground))
+                                .child(
+                                    div()
+                                        .text_size(t.secondary_size)
+                                        .line_height(t.secondary_line_height)
+                                        .text_color(t.text_secondary)
+                                        .child("Ready for Apex, LWC, SOQL, or Flow tasks"),
+                                )
                                 .child(
                                     h_flex()
-                                        .gap_1()
+                                        .gap(px(8.0))
                                         .child(
                                             Button::new("qa-explain")
                                                 .xsmall()
@@ -3629,45 +3940,200 @@ impl Render for AgentChatPanel {
                                 ),
                         )
                     })
-                    .children(messages.iter().map(|(role, text)| {
+                    .children(messages.iter().enumerate().map(|(idx, (role, text))| {
                         let is_user = role == "User";
-                        v_flex()
-                            .p_2()
-                            .rounded_md()
-                            .bg(if is_user { theme.muted } else { theme.background })
-                            .border_1()
-                            .border_color(theme.border)
-                            .gap_1()
-                            .child(Label::new(role.clone()).text_xs().font_semibold().text_color(if is_user { theme.primary } else { teal() }))
-                            .child(Label::new(text.clone()).text_xs())
-                    })),
+                        if is_user {
+                            v_flex()
+                                .bg(t.bg_elevated)
+                                .rounded(px(8.0))
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .gap(px(6.0))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(t.secondary_size)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .line_height(t.secondary_line_height)
+                                                .text_color(t.text_secondary)
+                                                .child("You"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.tertiary_size)
+                                                .line_height(t.tertiary_line_height)
+                                                .text_color(t.text_muted)
+                                                .child(format!("#{}", idx + 1)),
+                                        ),
+                                )
+                                .child(render_chat_prose(text, &mono_font, &t))
+                        } else {
+                            v_flex()
+                                .bg(t.bg_panel)
+                                .px(px(4.0))
+                                .py(px(4.0))
+                                .gap(px(8.0))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(t.secondary_size)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .line_height(t.secondary_line_height)
+                                                .text_color(t.text_secondary)
+                                                .child(role.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.tertiary_size)
+                                                .line_height(t.tertiary_line_height)
+                                                .text_color(t.text_muted)
+                                                .child(self.llm_config.effective_model().to_string()),
+                                        ),
+                                )
+                                .child(render_chat_prose(text, &mono_font, &t))
+                        }
+                    }))
+                    .when(self.busy, |el| {
+                        let secs = self.run_started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+                        let dots = ".".repeat(((secs * 2.5) as usize % 3) + 1);
+                        let phase = if secs < 1.0 {
+                            "Sending request".to_string()
+                        } else if secs < 90.0 {
+                            format!("Waiting for {}", self.llm_config.effective_model())
+                        } else {
+                            "Still waiting (request may time out)".to_string()
+                        };
+                        el.child(
+                            v_flex()
+                                .bg(t.bg_elevated)
+                                .rounded(px(8.0))
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .gap(px(6.0))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(t.secondary_size)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .line_height(t.secondary_line_height)
+                                                .text_color(t.accent_teal)
+                                                .child(format!("Agent is thinking{dots}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.tertiary_size)
+                                                .line_height(t.tertiary_line_height)
+                                                .text_color(t.text_muted)
+                                                .child(format!("{secs:.0}s")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.secondary_size)
+                                        .line_height(t.secondary_line_height)
+                                        .text_color(t.text_secondary)
+                                        .child(format!("{phase} · {} · {:?}", self.llm_config.provider.label(), mode)),
+                                ),
+                        )
+                    }),
             )
             .child(
                 v_flex()
-                    .p_3()
-                    .gap_2()
+                    .p(px(12.0))
+                    .gap(px(10.0))
                     .border_t_1()
-                    .border_color(theme.border)
-                    .child(Input::new(&self.prompt_input))
+                    .border_color(t.border_subtle)
                     .child(
+                        div()
+                            .bg(t.bg_elevated)
+                            .rounded(px(8.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .border_1()
+                            .border_color(if input_focused { t.border_focus } else { t.border_subtle })
+                            .child(Input::new(&self.prompt_input).appearance(false)),
+                    )
+                    .child({
+                        let weak = cx.weak_entity();
+                        let models = self.models.clone();
+                        let cur_p = self.llm_config.provider;
+                        let cur_m = self.llm_config.model.clone();
+                        let trigger = if self.models_loading {
+                            "Loading models...".to_string()
+                        } else if models.is_empty() {
+                            "No models available".to_string()
+                        } else {
+                            format!("{} · {} ▾", cur_p.label(), cur_m)
+                        };
                         h_flex()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_2()
                             .justify_between()
                             .items_center()
                             .child(
-                                Button::new("prov-cycle")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(format!("{} · {}", self.llm_config.provider.label(), self.llm_config.model))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let all = AiProvider::all();
-                                        let idx = all.iter().position(|p| *p == this.llm_config.provider).unwrap_or(0);
-                                        let next = all[(idx + 1) % all.len()];
-                                        this.llm_config.provider = next;
-                                        this.llm_config.model = next.default_model().to_string();
-                                        this.llm_config.base_url = next.default_base_url().to_string();
-                                        this.llm_config.api_key_env = next.default_key_env().to_string();
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("model-dropdown")
+                                            .xsmall()
+                                            .ghost()
+                                            .max_w_full()
+                                            .overflow_hidden()
+                                            .label(trigger)
+                                            .dropdown_menu(move |menu, _, _| {
+                                                let mut menu = menu.min_w(px(280.)).max_h(px(320.)).scrollable(true);
+                                                let mut last: Option<AiProvider> = None;
+                                                for (p, m) in models.iter() {
+                                                    if last != Some(*p) {
+                                                        menu = menu.item(PopupMenuItem::label(p.label()));
+                                                        last = Some(*p);
+                                                    }
+                                                    let prov = *p;
+                                                    let name = m.clone();
+                                                    let weak = weak.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(m.clone())
+                                                            .checked(prov == cur_p && *m == cur_m)
+                                                            .on_click(move |_, _, cx| {
+                                                                let name = name.clone();
+                                                                let _ = weak.update(cx, |this, cx| {
+                                                                    if this.llm_config.provider != prov {
+                                                                        this.llm_config.provider = prov;
+                                                                        this.llm_config.base_url = prov.default_base_url().to_string();
+                                                                        this.llm_config.api_key_env = prov.default_key_env().to_string();
+                                                                        this.llm_config.session_api_key.clear();
+                                                                    }
+                                                                    this.llm_config.model = name;
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    );
+                                                }
+                                                menu
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("models-refresh")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Refresh")
+                                            .on_click(cx.listener(|this, _, window, cx| this.fetch_models(window, cx))),
+                                    ),
                             )
                             .child(
                                 Button::new("agent-send")
@@ -3677,8 +4143,8 @@ impl Render for AgentChatPanel {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.dispatch(window, cx);
                                     })),
-                            ),
-                    ),
+                            )
+                    }),
             )
     }
 }

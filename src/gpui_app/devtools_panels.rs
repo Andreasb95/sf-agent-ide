@@ -590,7 +590,7 @@ impl SfDevToolsPanel {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().w(px(260.0)).child(Input::new(&self.describe_input)))
+                    .child(div().flex_1().min_w(px(160.0)).max_w(px(320.0)).child(Input::new(&self.describe_input)))
                     .child(
                         Button::new("describe-btn")
                             .primary()
@@ -694,7 +694,7 @@ impl SfDevToolsPanel {
             .p_4()
             .child(
                 v_flex()
-                    .w(px(320.0))
+                    .flex_1().min_w(px(180.0)).max_w(px(340.0))
                     .h_full()
                     .gap_2()
                     .border_1()
@@ -1008,7 +1008,7 @@ impl SfDevToolsPanel {
             .p_4()
             .child(
                 v_flex()
-                    .w(px(280.0))
+                    .flex_1().min_w(px(180.0)).max_w(px(320.0))
                     .h_full()
                     .gap_2()
                     .border_1()
@@ -1745,9 +1745,9 @@ impl GitCockpitPanel {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().w(px(180.0)).child(Input::new(&self.base_ref_input)))
+                    .child(div().flex_1().min_w(px(120.0)).max_w(px(220.0)).child(Input::new(&self.base_ref_input)))
                     .child(Label::new("..").text_xs().text_color(theme.muted_foreground))
-                    .child(div().w(px(180.0)).child(Input::new(&self.target_ref_input)))
+                    .child(div().flex_1().min_w(px(120.0)).max_w(px(220.0)).child(Input::new(&self.target_ref_input)))
                     .child(
                         Button::new("gc-compute-delta")
                             .primary()

@@ -289,7 +289,7 @@ impl Render for EvalsPanel {
                     )
                     .child(
                         v_flex()
-                            .w(px(360.0))
+                            .flex_1().min_w(px(200.0)).max_w(px(380.0))
                             .h_full()
                             .p_3()
                             .gap_2()

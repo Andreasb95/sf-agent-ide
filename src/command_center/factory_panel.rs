@@ -608,7 +608,7 @@ impl Render for FactoryPanel {
                     // Right Factory Telemetry Sidebar
                     .child(
                         v_flex()
-                            .w(px(270.0))
+                            .flex_1().min_w(px(180.0)).max_w(px(300.0))
                             .h_full()
                             .gap_2p5()
                             .child(
@@ -700,7 +700,7 @@ impl Render for FactoryPanel {
                     .border_t_1()
                     .border_color(theme.border)
                     .bg(hsla(220.0 / 360.0, 0.22, 0.10, 1.0))
-                    .child(div().w(px(220.0)).child(Input::new(&self.title_input).xsmall()))
+                    .child(div().flex_1().min_w(px(140.0)).max_w(px(280.0)).child(Input::new(&self.title_input).xsmall()))
                     .child(div().flex_1().child(Input::new(&self.request_input).xsmall()))
                     .child(
                         Button::new("factory-enqueue-btn")

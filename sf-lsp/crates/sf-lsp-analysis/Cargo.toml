@@ -1,0 +1,12 @@
+[package]
+name = "sf-lsp-analysis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sf-lsp-parser.workspace = true
+sf-lsp-index.workspace = true
+tower-lsp.workspace = true
+ropey.workspace = true
+tree-sitter.workspace = true
