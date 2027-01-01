@@ -4,7 +4,7 @@ use gpui_kit::*;
 /// Applies Bille's IDE "Precision Futurism" dark palette to GPUI Kit's global theme.
 pub fn apply_billes_dark_theme(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
-    let theme = Theme::global_mut(cx);
+    Theme::update(cx, |theme| {
     theme.colors.background = rgb(0x0D0E11).into();
     theme.colors.foreground = rgb(0xE3E2E6).into();
     theme.colors.title_bar = rgb(0x121316).into();
@@ -19,6 +19,7 @@ pub fn apply_billes_dark_theme(cx: &mut App) {
     theme.colors.accent_foreground = rgb(0xE3E2E6).into();
     theme.font_size = px(13.0);
     theme.mono_font_size = px(12.5);
+    });
 }
 
 pub fn cobalt() -> Hsla {
